@@ -195,14 +195,6 @@
                 </p>
               }
             </div>
-            @if (!embedded()) {
-              <app-route-map
-                [lifts]="p.map.lifts"
-                [chosen]="best.osm.name"
-                [route]="best.osm.route?.points ?? null"
-                [label]="'Map of ' + p.resort + ' with the ' + best.day.name + ' lift and its ski route'"
-              />
-            }
           </div>
           @if (embedded() && showMap()) {
             <figure class="lifts-map">

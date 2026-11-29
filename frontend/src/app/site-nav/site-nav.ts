@@ -71,7 +71,7 @@ import { filter } from 'rxjs';
       position: absolute;
       right: 0;
       top: calc(100% + 0.6rem);
-      z-index: 1000; /* above the Leaflet map */
+      z-index: 1000; /* above the maps */
       min-width: 12rem;
       margin: 0;
       padding: 0.4rem 0;

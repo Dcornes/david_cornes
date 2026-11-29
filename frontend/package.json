@@ -22,7 +22,6 @@
     "@angular/forms": "^22.2.0",
     "@angular/platform-browser": "^22.2.0",
     "@angular/router": "^22.2.0",
-    "leaflet": "^1.9.4",
     "mapbox-gl": "^3.36.0",
     "rxjs": "~7.8.0",
     "tslib": "^2.3.0"
@@ -31,7 +30,7 @@
     "@angular/build": "^22.2.2",
     "@angular/cli": "^22.2.2",
     "@angular/compiler-cli": "^22.2.0",
-    "@types/leaflet": "^1.9.12",
+    "@types/geojson": "^7946.0.16",
     "jsdom": "^30.0.0",
     "prettier": "^3.8.1",
     "typescript": "~6.0.2",
