@@ -1,6 +1,6 @@
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
-import { FeedStatus, MarketSnapshot } from './market-stream';
+import { FeedStatus, MarketSnapshot } from '../shared/markets/market-stream';
 import { MarketsPage } from './markets-page';
 
 /** Stands in for the browser's EventSource so tests can push messages. */

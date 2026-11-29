@@ -1,4 +1,4 @@
-import { BestPrice, ExchangeQuote, MarketSnapshot } from './market-stream';
+import { BestPrice, ExchangeQuote, MarketSnapshot } from '../shared/markets/market-stream';
 
 /**
  * A snapshot without the exchanges whose prices were converted with an exchange rate,

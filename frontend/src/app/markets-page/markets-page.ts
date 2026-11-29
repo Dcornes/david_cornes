@@ -2,8 +2,8 @@ import { DatePipe } from '@angular/common';
 import { Component, computed, inject, OnInit, signal } from '@angular/core';
 import { RouterLink } from '@angular/router';
 import { SiteNav } from '../site-nav/site-nav';
-import { Direction, FeedState, MarketSnapshot, MarketStream } from './market-stream';
-import { TimeZonePipe } from './time-zone.pipe';
+import { Direction, FeedState, MarketSnapshot, MarketStream } from '../shared/markets/market-stream';
+import { TimeZonePipe } from '../shared/time-zone.pipe';
 import { withoutConverted } from './without-converted';
 
 /** Where the viewer's "show converted prices" choice is remembered (this browser only). */
@@ -29,7 +29,7 @@ const FEED_LABELS: Record<FeedView, string> = {
   imports: [DatePipe, RouterLink, SiteNav, TimeZonePipe],
   providers: [MarketStream],
   selector: 'app-markets-page',
-  styleUrl: './markets-page.css',
+  styleUrls: ['../shared/markets/markets.css', './markets-page.css'],
   templateUrl: './markets-page.html',
 })
 export class MarketsPage implements OnInit {

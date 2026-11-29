@@ -3,9 +3,9 @@ import json
 
 from fastapi.testclient import TestClient
 
-from app import quotes
+from app import quotes, streaming
 from app.main import app
-from app.quotes import QuoteBroadcaster, event_stream
+from app.streaming import QuoteBroadcaster, event_stream, sse
 
 SNAPSHOT = {"symbol": "BTC-USDT", "exchanges": [], "best_bid": None, "best_ask": None, "spread": None, "crossed": False}
 
@@ -65,7 +65,7 @@ def test_stream_pauses_after_max_time() -> None:
 
 
 def test_slow_subscriber_gets_full_snapshots_instead_of_a_gap(monkeypatch) -> None:
-    monkeypatch.setattr(quotes, "QUEUE_SIZE", 3)
+    monkeypatch.setattr(streaming, "QUEUE_SIZE", 3)
     source = QuoteBroadcaster(min_interval=0)  # no rate limit, to fill the queue
     source.publish_status([{"exchange": "OKX", "state": "live"}])
     queue = source.subscribe()
@@ -75,7 +75,7 @@ def test_slow_subscriber_gets_full_snapshots_instead_of_a_gap(monkeypatch) -> No
     backlog = [queue.get_nowait() for _ in range(queue.qsize())]
     assert len(backlog) == 2
     assert backlog[0].startswith("event: status")
-    assert backlog[1] == quotes.sse({**SNAPSHOT, "spread": "4"})  # full snapshot of the newest state
+    assert backlog[1] == sse({**SNAPSHOT, "spread": "4"})  # full snapshot of the newest state
 
 
 def test_first_send_is_full_then_only_changes() -> None:
@@ -87,7 +87,7 @@ def test_first_send_is_full_then_only_changes() -> None:
     source.publish({**first, "exchanges": [quote("OKX", "2.5", "4")]})
 
     full, update, removal = (queue.get_nowait() for _ in range(3))
-    assert full == quotes.sse(first)
+    assert full == sse(first)
     assert update.startswith("event: update\n")
     assert parse(update)["changed"] == [quote("OKX", "2.5", "4")]  # Kraken didn't change, so isn't sent
     assert parse(update)["spread"] == "0.5"
@@ -159,8 +159,8 @@ def test_latest_is_always_newest_even_before_it_is_sent() -> None:
 
 def test_message_is_built_once_for_all_subscribers(monkeypatch) -> None:
     calls = []
-    real_sse = quotes.sse
-    monkeypatch.setattr(quotes, "sse", lambda data: calls.append(1) or real_sse(data))
+    real_sse = sse
+    monkeypatch.setattr(streaming, "sse", lambda data: calls.append(1) or real_sse(data))
 
     source = QuoteBroadcaster(min_interval=0)
     queues = [source.subscribe() for _ in range(5)]
@@ -269,7 +269,7 @@ def test_exchange_feeds_run_only_while_someone_watches(monkeypatch) -> None:
     monkeypatch.setattr(quotes, "run_market_data", fake_feeds)
 
     async def scenario():
-        source = quotes.QuoteBroadcaster()
+        source = QuoteBroadcaster()
         task = asyncio.create_task(quotes.run_market_data_on_demand(["BTC-USD"], source, idle_stop=0.05, check=0.01))
         await asyncio.sleep(0.05)
         assert started == []  # nobody watching: no feeds

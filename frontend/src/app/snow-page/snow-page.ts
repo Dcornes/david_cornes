@@ -2,7 +2,7 @@ import { DatePipe, NgTemplateOutlet } from '@angular/common';
 import { Component, computed, DestroyRef, inject, input, OnInit, signal } from '@angular/core';
 import { DomSanitizer, SafeResourceUrl } from '@angular/platform-browser';
 import { RouterLink } from '@angular/router';
-import { TimeZonePipe } from '../markets-page/time-zone.pipe';
+import { TimeZonePipe } from '../shared/time-zone.pipe';
 import { SiteNav } from '../site-nav/site-nav';
 
 export interface Stat {

@@ -1,4 +1,4 @@
-import { ExchangeQuote, MarketSnapshot } from './market-stream';
+import { ExchangeQuote, MarketSnapshot } from '../shared/markets/market-stream';
 import { withoutConverted } from './without-converted';
 
 function quote(exchange: string, bid: string, ask: string, extra: Partial<ExchangeQuote> = {}): ExchangeQuote {

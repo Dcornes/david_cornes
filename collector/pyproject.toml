@@ -8,10 +8,11 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "market-data"
 version = "0.1.0"
-requires-python = ">=3.10"
+requires-python = ">=3.11"  # market_compare needs it
 # Only what the streams and MarketDataHandler need. The OKX account client
 # (python-okx) is collector-only and stays in requirements.txt.
 dependencies = [
+    "market-compare",  # ../market_compare: best bid/ask, spread, crossed (shared with prediction_markets)
     "websockets>=13",
     "httpx>=0.27",
     "python-dotenv>=1.0",

@@ -16,6 +16,8 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Literal
 
+import market_compare
+
 from .binance.order_book_stream import EXCHANGE as BINANCE
 from .binance.order_book_stream import stream_order_books as binance_stream
 from .bitfinex.order_book_stream import EXCHANGE as BITFINEX
@@ -145,12 +147,20 @@ class BestBidOffer:
 
     @property
     def spread(self) -> Decimal:
-        return self.ask_price - self.bid_price
+        return market_compare.spread(self._bid, self._ask)
 
     @property
     def is_crossed(self) -> bool:
         """True when one exchange's bid is above another's ask (a possible arbitrage)."""
-        return self.bid_price > self.ask_price
+        return market_compare.crossed(self._bid, self._ask)
+
+    @property
+    def _bid(self) -> market_compare.Side:
+        return market_compare.Side(self.bid_price, self.bid_quantity, self.bid_exchange)
+
+    @property
+    def _ask(self) -> market_compare.Side:
+        return market_compare.Side(self.ask_price, self.ask_quantity, self.ask_exchange)
 
     def __str__(self) -> str:
         """e.g. 'BTC-USDT  bid 74855.63 x 0.02 (Binance.US)  |  ask 74855.64 x 0.03 (OKX)  spread 0.01'"""
@@ -261,17 +271,18 @@ class MarketDataHandler:
         quotes = self._quotes.get("-".join(split_symbol(symbol)))
         if not quotes:
             return None
-        # On a price tie, prefer the exchange offering the larger quantity.
-        bid = max(quotes.values(), key=lambda q: (q.bid_price, q.bid_quantity))
-        ask = min(quotes.values(), key=lambda q: (q.ask_price, -q.ask_quantity))
+        # Compared the same way as the prediction markets page (market_compare): on a price
+        # tie, the exchange offering the larger quantity.
+        bid = market_compare.best_bid(market_compare.Side(q.bid_price, q.bid_quantity, q.exchange) for q in quotes.values())
+        ask = market_compare.best_ask(market_compare.Side(q.ask_price, q.ask_quantity, q.exchange) for q in quotes.values())
         return BestBidOffer(
-            symbol=bid.symbol,
-            bid_price=bid.bid_price,
-            bid_quantity=bid.bid_quantity,
-            bid_exchange=bid.exchange,
-            ask_price=ask.ask_price,
-            ask_quantity=ask.ask_quantity,
-            ask_exchange=ask.exchange,
+            symbol=next(iter(quotes.values())).symbol,
+            bid_price=bid.price,
+            bid_quantity=bid.quantity,
+            bid_exchange=bid.venue,
+            ask_price=ask.price,
+            ask_quantity=ask.quantity,
+            ask_exchange=ask.venue,
         )
 
     def remove_exchange(self, exchange: str) -> None:

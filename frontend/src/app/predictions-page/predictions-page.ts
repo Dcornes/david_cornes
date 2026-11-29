@@ -1,8 +1,8 @@
 import { DatePipe, DecimalPipe } from '@angular/common';
 import { Component, computed, inject, OnInit, signal } from '@angular/core';
 import { RouterLink } from '@angular/router';
-import { Direction, FeedState, MarketSnapshot, MarketStream } from '../markets-page/market-stream';
-import { TimeZonePipe } from '../markets-page/time-zone.pipe';
+import { Direction, FeedState, MarketSnapshot, MarketStream } from '../shared/markets/market-stream';
+import { TimeZonePipe } from '../shared/time-zone.pipe';
 import { SiteNav } from '../site-nav/site-nav';
 
 /** Which game is being compared, sent as a `game` event (null while none is found). */
@@ -33,7 +33,7 @@ const FEED_LABELS: Record<FeedView, string> = {
   imports: [DatePipe, DecimalPipe, RouterLink, SiteNav, TimeZonePipe],
   providers: [MarketStream],
   selector: 'app-predictions-page',
-  styleUrls: ['../markets-page/markets-page.css', './predictions-page.css'],
+  styleUrls: ['../shared/markets/markets.css', './predictions-page.css'],
   templateUrl: './predictions-page.html',
 })
 export class PredictionsPage implements OnInit {

@@ -1,4 +1,4 @@
-/* The layout and tables come from the live markets page (markets-page.css). */
+/* The layout and tables are shared with the live markets page (shared/markets/markets.css). */
 .game {
   padding-top: 2rem;
 }

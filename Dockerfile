@@ -16,6 +16,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     STATIC_DIR=/app/static
 
 COPY backend/requirements.txt ./
+# Best bid/ask, spread and crossed, shared by market_data and prediction_markets.
+COPY market_compare/pyproject.toml /market_compare/pyproject.toml
+COPY market_compare/market_compare /market_compare/market_compare
 # The live markets page uses the collector's market_data package (exchange streams + MarketDataHandler).
 # Only its code is copied; collector/.env never enters the image (see .dockerignore).
 COPY collector/pyproject.toml /collector/pyproject.toml
@@ -29,7 +32,7 @@ COPY lifts/lift_vertical /lifts/lift_vertical
 # The prediction markets page uses prediction_markets (Kalshi and Polymarket prices).
 COPY prediction_markets/pyproject.toml /prediction_markets/pyproject.toml
 COPY prediction_markets/prediction_markets /prediction_markets/prediction_markets
-RUN pip install --no-cache-dir -r requirements.txt /collector /snow /lifts /prediction_markets
+RUN pip install --no-cache-dir -r requirements.txt /market_compare /collector /snow /lifts /prediction_markets
 
 COPY backend/app ./app
 COPY --from=frontend /frontend/dist/frontend/browser ./static

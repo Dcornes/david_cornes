@@ -1,2 +1,3 @@
+-e ../market_compare
 -e .
 pytest>=8

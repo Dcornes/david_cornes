@@ -19,7 +19,7 @@ from fastapi import APIRouter
 from fastapi.responses import StreamingResponse
 from prediction_markets import compare, kalshi, polymarket
 
-from app.quotes import QuoteBroadcaster, event_stream, price_changed, run_while_watched, sse
+from app.streaming import QuoteBroadcaster, event_stream, price_changed, run_while_watched, sse
 
 log = logging.getLogger(__name__)
 
