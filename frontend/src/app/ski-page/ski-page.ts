@@ -54,7 +54,7 @@ export function featuresFor(resort: SkiResort | null): { key: Feature; label: st
   }
   return [
     { key: 'snow', label: 'Snow' },
-    ...(resort.map ? [{ key: 'map' as const, label: resort.heat ? 'Heat map' : 'Map' }] : []),
+    ...(resort.map ? [{ key: 'map' as const, label: resort.heat ? 'Powder heat map' : 'Map' }] : []),
     { key: 'webcams', label: 'Webcams' },
     ...(resort.lifts ? [{ key: 'lifts' as const, label: 'Lifts' }] : []),
   ];
