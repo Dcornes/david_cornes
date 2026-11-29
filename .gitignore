@@ -28,3 +28,6 @@ build/
 
 # Generated from frontend/.env by scripts/write-env.mjs
 frontend/src/app/env.generated.ts
+
+# Private keys (e.g. the Kalshi API key for prediction markets)
+*.pem

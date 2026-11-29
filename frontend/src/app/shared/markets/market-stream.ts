@@ -106,12 +106,6 @@ export class MarketStream implements OnDestroy {
     this.listeners[event] = handler;
   }
 
-  /** Forget every snapshot (e.g. the stream moved on to other symbols). */
-  clear(): void {
-    this.snapshotsBySymbol.set({});
-    this.movesBySymbol.set({});
-  }
-
   /** Start streaming again after the server paused it. */
   resume(): void {
     this.status.set('connecting');

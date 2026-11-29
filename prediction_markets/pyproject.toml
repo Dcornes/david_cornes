@@ -11,6 +11,8 @@ version = "0.1.0"
 requires-python = ">=3.11"  # datetime.fromisoformat reads the APIs' time formats
 dependencies = [
     "httpx>=0.27",
+    "websockets>=13",  # live order books from both platforms
+    "cryptography>=42",  # signs in to Kalshi's websocket with the API key
     "market-compare",  # ../market_compare: best bid/ask, spread, crossed (shared with collector)
 ]
 

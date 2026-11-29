@@ -5,7 +5,6 @@ each has a moneyline market with one token per team, whose order book is on the 
 A team's price is its token's price in dollars (0 to 1), the market's chance of that team winning.
 """
 
-import asyncio
 import json
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -95,14 +94,12 @@ def quote(book: dict) -> dict:
     return {"bid": bid and bid[0], "bid_quantity": bid and bid[1], "ask": ask and ask[0], "ask_quantity": ask and ask[1]}
 
 
-async def prices(client: httpx.AsyncClient, game: PolymarketGame) -> dict[str, dict]:
-    """team code -> its quote, for one game."""
-
-    async def book(token: str) -> dict:
-        response = await client.get(f"{CLOB}/book", params={"token_id": token})
-        response.raise_for_status()
-        return response.json()
-
-    codes = list(game.tokens)
-    books = await asyncio.gather(*(book(game.tokens[c]) for c in codes))
-    return {code: quote(b) for code, b in zip(codes, books)}
+async def prices(client: httpx.AsyncClient, games: list[PolymarketGame]) -> dict[str, dict[str, dict]]:
+    """slug -> team code -> quote, for several games in one request (the CLOB's batch of books)."""
+    tokens = [{"token_id": t} for game in games for t in game.tokens.values()]
+    if not tokens:
+        return {}
+    response = await client.post(f"{CLOB}/books", json=tokens)
+    response.raise_for_status()
+    books = {book["asset_id"]: book for book in response.json()}
+    return {game.slug: {code: quote(books[t]) for code, t in game.tokens.items() if t in books} for game in games}

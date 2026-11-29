@@ -5,10 +5,12 @@ import { Direction, FeedState, MarketSnapshot, MarketStream } from '../shared/ma
 import { TimeZonePipe } from '../shared/time-zone.pipe';
 import { SiteNav } from '../site-nav/site-nav';
 
-/** Which game is being compared, sent as a `game` event (null while none is found). */
+/** A game on show, from the `games` event; `symbol` is its contract's snapshot. */
 export interface GameInfo {
+  id: string;
   title: string;
   start: string | null;
+  symbol: string;
   teams: { code: string; name: string }[];
   links: Record<string, string>;
 }
@@ -25,9 +27,10 @@ const FEED_LABELS: Record<FeedView, string> = {
 };
 
 /**
- * The same NFL game on Kalshi and Polymarket, compared like the live markets page: each team's
- * "wins" contract is a pair, and the two platforms are its exchanges. Prices are dollars per
- * contract that pays $1 if the team wins, so 53¢ is also a 53% chance.
+ * The three most traded NFL games on Kalshi and Polymarket, compared like the live markets page:
+ * each game's first-listed team's "wins" contract is a pair, and the two platforms are its
+ * exchanges. Prices are dollars per contract that pays $1 if the team wins, so 53¢ is also a
+ * 53% chance.
  */
 @Component({
   imports: [DatePipe, DecimalPipe, RouterLink, SiteNav, TimeZonePipe],
@@ -38,13 +41,18 @@ const FEED_LABELS: Record<FeedView, string> = {
 })
 export class PredictionsPage implements OnInit {
   protected readonly market = inject(MarketStream);
-  protected readonly game = signal<GameInfo | null | undefined>(undefined); // undefined: not heard yet
+  protected readonly games = signal<GameInfo[] | undefined>(undefined); // undefined: not heard yet
 
-  /** Away team first, as the game is listed. */
-  protected readonly snapshots = computed(() => {
-    const order = (this.game()?.teams ?? []).map((t) => t.name + ' win');
-    return [...this.market.snapshots()].sort((a, b) => order.indexOf(a.symbol) - order.indexOf(b.symbol));
+  /** Each game on show with its contract's latest snapshot (once it has arrived), in the games' order. */
+  protected readonly rows = computed(() => {
+    const bySymbol = new Map(this.market.snapshots().map((s) => [s.symbol, s]));
+    return (this.games() ?? []).map((game) => ({ game, snapshot: bySymbol.get(game.symbol) }));
   });
+
+  /** The snapshots of the games on show (ended games' are left out). */
+  protected readonly snapshots = computed(() =>
+    this.rows().flatMap((r) => (r.snapshot ? [r.snapshot] : [])),
+  );
 
   protected readonly feedRows = computed(() => {
     const connected = this.market.status() === 'live';
@@ -55,16 +63,12 @@ export class PredictionsPage implements OnInit {
     });
   });
 
-  protected readonly links = computed(() => Object.entries(this.game()?.links ?? {}));
+  protected links(game: GameInfo): [string, string][] {
+    return Object.entries(game.links);
+  }
 
   ngOnInit(): void {
-    this.market.listen('game', (data) => {
-      const game = data as GameInfo | null;
-      if (game?.title !== this.game()?.title) {
-        this.market.clear(); // another game: its teams replace these
-      }
-      this.game.set(game);
-    });
+    this.market.listen('games', (data) => this.games.set(data as GameInfo[]));
     this.market.connect('/api/predictions/stream');
   }
 

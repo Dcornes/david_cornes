@@ -1,15 +1,17 @@
 """The same game's prices on Kalshi and Polymarket, streamed to browsers like the live markets page.
 
-The game is the most traded open NFL game on Kalshi that isn't all but decided and that
-Polymarket also lists. It's watched to the end: kept until Kalshi stops trading it (the game is
-over), then the next one is picked straight away. While someone has the page open,
-both platforms' public prices are fetched every couple of seconds and each team's "wins"
-contract is published like a crypto pair on the markets page: each platform's bid and ask,
-the best of each across them, the spread and whether it's crossed. Kalshi's live feed needs an
-account, so both are polled. Nothing runs while nobody is watching.
+The games are the three most traded open NFL games on Kalshi that aren't all but decided and
+that Polymarket also lists. Each is watched to the end: kept until Kalshi stops trading it (the
+game is over), then the next most traded one takes its place straight away. While someone has
+the page open, both platforms' live order books stream in over websockets (Kalshi's with the
+site's API key; without one, its prices are polled instead) and each game's first-listed team's
+"wins" contract is published like a crypto pair on the markets page: each platform's bid and
+ask, the best of each across them, the spread and whether it's crossed. Kalshi's REST API is
+asked every half minute whether a game is over. Nothing runs while nobody is watching.
 """
 
 import asyncio
+import contextlib
 import logging
 import time
 from datetime import datetime, timezone
@@ -17,15 +19,19 @@ from datetime import datetime, timezone
 import httpx
 from fastapi import APIRouter
 from fastapi.responses import StreamingResponse
-from prediction_markets import compare, kalshi, polymarket
+import websockets
+from prediction_markets import compare, kalshi, kalshi_ws, polymarket, polymarket_ws
 
 from app.streaming import QuoteBroadcaster, event_stream, price_changed, run_while_watched, sse
 
 log = logging.getLogger(__name__)
 
-POLL_SECONDS = 2  # both platforms' prices, while someone is watching
+POLL_SECONDS = 2  # Kalshi's prices when there's no API key for its websocket
+CHECK_SECONDS = 30  # how often to ask Kalshi whether a game is over (and look for games, when short)
+RECONNECT_SECONDS = (1, 30)  # a dropped websocket is retried after 1 s, doubling up to 30 s
+GAMES = 3  # shown at once, most traded first
 SIZE_STEP = 1000  # a bid or ask size change bigger than this (contracts) is sent, as well as price changes
-SEARCH_RETRY_SECONDS = 15 * 60  # with no game to show, look again this often
+SEARCH_RETRY_SECONDS = 15 * 60  # with fewer than GAMES games, look for more this often
 PLATFORMS = ("Kalshi", "Polymarket")
 
 
@@ -42,27 +48,32 @@ def price_or_size_changed(old: dict | None, new: dict) -> bool:
 
 
 class GameBroadcaster(QuoteBroadcaster):
-    """The markets page's broadcaster, plus a `game` message saying which game is on, and quotes
-    sent on big size changes as well as price changes."""
+    """The markets page's broadcaster, plus a `games` message listing the games on show (each with
+    the symbol of its contract), and quotes sent on big size changes as well as price changes."""
 
     def __init__(self) -> None:
         super().__init__(changed=price_or_size_changed)
-        self.game: dict | None = None
-        # The game being watched and the ones watched to the end. Kept when nobody is watching
-        # (reset() doesn't clear them), so the next viewer gets the same game, not a new pick.
-        self.matchup: compare.Matchup | None = None
+        # The games on show and the ones watched to the end. Kept when nobody is watching
+        # (reset() doesn't clear them), so the next viewer gets the same games, not new picks.
+        self.matchups: list[compare.Matchup] = []
         self.finished: set[str] = set()
 
-    def publish_game(self, game: dict | None) -> None:
-        self.game = game
-        self._broadcast(sse(game, event="game"))
+    def games(self) -> list[dict]:
+        return [compare.game_info(m) for m in self.matchups]
+
+    def publish_games(self) -> None:
+        self._broadcast(sse(self.games(), event="games"))
 
     def initial_messages(self) -> list[str]:
-        return [sse(self.game, event="game")] + super().initial_messages()
+        return [sse(self.games(), event="games")] + super().initial_messages()
 
-    def reset(self) -> None:
-        super().reset()
-        self.game = None
+    def remove(self, symbol: str) -> None:
+        """Forget a symbol (its game is over), so new viewers aren't sent it."""
+        handle = self._scheduled.pop(symbol, None)
+        if handle:
+            handle.cancel()
+        for prices in (self.latest, self.sent, self._last_sent):
+            prices.pop(symbol, None)
 
 
 broadcaster = GameBroadcaster()
@@ -87,58 +98,121 @@ class FeedHealth:
             self.source.publish_status(list(self.states.values()))
 
 
-async def fetch(name: str, prices, game, client: httpx.AsyncClient, health: FeedHealth) -> dict | None:
-    """One platform's prices for the game, or None after an error (shown in its status)."""
-    try:
-        result = await prices(client, game)
-    except (httpx.HTTPError, KeyError, ValueError) as error:
-        health.set(name, "reconnecting", f"{error.__class__.__name__}; retrying")
-        return None
-    health.set(name, "live")
-    return result
+class GameFeeds:
+    """Both platforms' live quotes for a set of games, published as each book changes."""
 
+    def __init__(self, source: GameBroadcaster, health: FeedHealth, matchups: list[compare.Matchup],
+                 client: httpx.AsyncClient, key: kalshi_ws.KalshiKey | None) -> None:
+        self.source, self.health, self.client, self.key = source, health, client, key
+        self.matchups = matchups
+        self.quotes: dict[str, dict[str, dict]] = {name: {} for name in PLATFORMS}  # platform -> game id -> quote
+        self.by_market = {m.kalshi.tickers[m.kalshi.away]: m for m in matchups}
+        self.by_token = {m.polymarket.tokens[m.kalshi.away]: m for m in matchups}
 
-def show_game(source: GameBroadcaster, matchup: compare.Matchup | None) -> None:
-    """Switch the page to this game (or to none): the other game's teams go."""
-    statuses = source.feeds
-    source.reset()
-    source.publish_status(statuses)
-    source.matchup = matchup
-    source.publish_game(compare.game_info(matchup) if matchup else None)
+    def update(self, platform: str, matchup: compare.Matchup, quote: dict) -> None:
+        """A platform's new quote for a game: publish the game's comparison."""
+        self.health.set(platform, "live")
+        game_id = matchup.kalshi.event_ticker
+        self.quotes[platform][game_id] = quote
+        away = matchup.kalshi.away
+        prices = {name: {away: q[game_id]} for name, q in self.quotes.items() if game_id in q}
+        self.source.publish(compare.snapshot(matchup, prices, datetime.now(timezone.utc).isoformat()))
 
-
-async def run_prices(source: GameBroadcaster = broadcaster, poll: float = POLL_SECONDS) -> None:
-    """Publish both platforms' prices for the game every `poll` seconds, until cancelled. The game
-    is kept until Kalshi stops trading it; then (or with none yet) the next one is looked up."""
-    health = FeedHealth(source)
-    searched_at = -SEARCH_RETRY_SECONDS
-    async with httpx.AsyncClient(timeout=10, headers={"User-Agent": "davidcornes.com prediction markets"}) as client:
-        if source.matchup:
-            show_game(source, source.matchup)  # the game from before, for this viewer
-        while True:
-            if source.matchup is None and time.monotonic() - searched_at >= SEARCH_RETRY_SECONDS:
-                searched_at = time.monotonic()
+    async def kalshi(self) -> None:
+        if self.key is None:  # no API key: poll the REST API instead
+            while True:
                 try:
-                    show_game(source, await compare.find_matchup(client, skip=frozenset(source.finished)))
-                except httpx.HTTPError:
-                    log.exception("Couldn't look for a game; trying again in %ds", SEARCH_RETRY_SECONDS)
-            matchup = source.matchup
-            if matchup:
-                k_prices, p_prices = await asyncio.gather(
-                    fetch("Kalshi", kalshi.prices, matchup.kalshi, client, health),
-                    fetch("Polymarket", polymarket.prices, matchup.polymarket, client, health),
-                )
-                now = datetime.now(timezone.utc).isoformat()
-                prices = {name: p for name, p in (("Kalshi", k_prices), ("Polymarket", p_prices)) if p is not None}
-                # Only the first-listed team's contract: the other is its mirror image.
-                source.publish(compare.teams(matchup, prices, now)[0])
-                if k_prices and kalshi.game_over(k_prices):
-                    log.info("%s is over; looking for the next game", matchup.kalshi.title)
-                    source.finished.add(matchup.kalshi.event_ticker)
-                    source.matchup = None
-                    searched_at = -SEARCH_RETRY_SECONDS  # look straight away
-                    continue
-            await asyncio.sleep(poll)
+                    prices = await kalshi.prices(self.client, [m.kalshi for m in self.matchups])
+                except (httpx.HTTPError, KeyError, ValueError) as error:
+                    self.health.set("Kalshi", "reconnecting", f"{error.__class__.__name__}; retrying")
+                else:
+                    for m in self.matchups:
+                        quote = prices.get(m.kalshi.event_ticker, {}).get(m.kalshi.away)
+                        if quote:
+                            self.update("Kalshi", m, quote)
+                await asyncio.sleep(POLL_SECONDS)
+        await self.keep_connected("Kalshi", lambda: kalshi_ws.stream(
+            self.key, list(self.by_market), lambda ticker, q: self.update("Kalshi", self.by_market[ticker], q)))
+
+    async def polymarket(self) -> None:
+        await self.keep_connected("Polymarket", lambda: polymarket_ws.stream(
+            list(self.by_token), lambda token, q: self.update("Polymarket", self.by_token[token], q)))
+
+    async def keep_connected(self, platform: str, connect) -> None:
+        """Run a websocket stream, reconnecting with growing waits whenever it drops."""
+        wait = RECONNECT_SECONDS[0]
+        while True:
+            started = time.monotonic()
+            try:
+                await connect()
+                message = "connection closed"
+            except (OSError, RuntimeError, ValueError, KeyError, websockets.WebSocketException) as error:
+                message = f"{error.__class__.__name__}: {error}"[:120]
+            log.warning("%s websocket ended (%s); reconnecting in %ds", platform, message, wait)
+            self.health.set(platform, "reconnecting", message)
+            if time.monotonic() - started > 60:
+                wait = RECONNECT_SECONDS[0]  # it had been running fine: start the waits over
+            await asyncio.sleep(wait)
+            wait = min(wait * 2, RECONNECT_SECONDS[1])
+
+    async def run(self) -> None:
+        await asyncio.gather(self.kalshi(), self.polymarket())
+
+
+async def run_prices(source: GameBroadcaster = broadcaster, check: float = CHECK_SECONDS) -> None:
+    """Stream both platforms' quotes for the games until cancelled. Every `check` seconds, Kalshi
+    is asked whether any game is over; its place goes to the next most traded game."""
+    health = FeedHealth(source)
+    try:
+        key = kalshi_ws.KalshiKey.from_env()
+    except ValueError:
+        log.exception("Kalshi's private key couldn't be read; polling Kalshi's prices instead")
+        key = None
+    searched_at = -SEARCH_RETRY_SECONDS
+    feeds: asyncio.Task | None = None
+    feeds_for: tuple[str, ...] = ()
+    async with httpx.AsyncClient(timeout=10, headers={"User-Agent": "davidcornes.com prediction markets"}) as client:
+        source.publish_games()  # the games from before (if any), for this viewer
+        try:
+            while True:
+                if len(source.matchups) < GAMES and time.monotonic() - searched_at >= SEARCH_RETRY_SECONDS:
+                    searched_at = time.monotonic()
+                    skip = frozenset(source.finished | {m.kalshi.event_ticker for m in source.matchups})
+                    try:
+                        found = await compare.find_matchups(client, GAMES - len(source.matchups), skip=skip)
+                    except httpx.HTTPError:
+                        log.exception("Couldn't look for games; trying again in %ds", SEARCH_RETRY_SECONDS)
+                        found = []
+                    if found:
+                        source.matchups += found
+                        source.publish_games()
+                # (Re)start the live feeds when the games change.
+                ids = tuple(m.kalshi.event_ticker for m in source.matchups)
+                if ids != feeds_for:
+                    if feeds:
+                        feeds.cancel()
+                    feeds = asyncio.create_task(GameFeeds(source, health, list(source.matchups), client, key).run()) if ids else None
+                    feeds_for = ids
+                await asyncio.sleep(check)
+                # Is any game over? (Kalshi stops trading a game's markets once it has a winner.)
+                try:
+                    status = await kalshi.prices(client, [m.kalshi for m in source.matchups]) if source.matchups else {}
+                except (httpx.HTTPError, KeyError, ValueError):
+                    status = {}
+                over = [m for m in source.matchups if kalshi.game_over(status.get(m.kalshi.event_ticker, {}))]
+                for m in over:
+                    log.info("%s is over; looking for the next game", m.kalshi.title)
+                    source.finished.add(m.kalshi.event_ticker)
+                    source.matchups.remove(m)
+                    source.remove(compare.symbol(m))
+                if over:
+                    source.publish_games()
+                    searched_at = -SEARCH_RETRY_SECONDS  # fill the places straight away
+        finally:
+            if feeds:
+                feeds.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await feeds
 
 
 async def run_prices_on_demand(source: GameBroadcaster = broadcaster) -> None:
@@ -151,15 +225,15 @@ router = APIRouter(prefix="/api/predictions", tags=["predictions"])
 
 @router.get("")
 def latest() -> dict:
-    """The game being compared and each team's latest snapshot (empty while nobody is watching)."""
-    return {"game": broadcaster.game, "teams": list(broadcaster.latest.values()), "status": broadcaster.feeds}
+    """The games on show and each one's latest snapshot (empty while nobody is watching)."""
+    return {"games": broadcaster.games(), "snapshots": list(broadcaster.latest.values()), "status": broadcaster.feeds}
 
 
 @router.get("/stream")
 async def stream() -> StreamingResponse:
-    """Server-Sent Events, like /api/quotes/stream: a `game` event with the game, a full snapshot
-    of each team's "wins" contract, then `update` events with what changed, and `status` events
-    with each platform's health."""
+    """Server-Sent Events, like /api/quotes/stream: a `games` event listing the games, a full
+    snapshot of each game's contract, then `update` events with what changed, and `status`
+    events with each platform's health."""
     return StreamingResponse(
         event_stream(broadcaster),
         media_type="text/event-stream",

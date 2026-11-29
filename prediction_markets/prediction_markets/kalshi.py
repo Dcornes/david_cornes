@@ -92,9 +92,13 @@ async def open_games(client: httpx.AsyncClient, series: str = NFL_GAMES) -> list
     return sorted(games, key=lambda g: g.volume, reverse=True)
 
 
-async def prices(client: httpx.AsyncClient, game: KalshiGame) -> dict[str, dict]:
-    """team code -> its quote, for one game."""
-    response = await client.get(f"{API}/markets", params={"event_ticker": game.event_ticker})
+async def prices(client: httpx.AsyncClient, games: list[KalshiGame]) -> dict[str, dict[str, dict]]:
+    """event ticker -> team code -> quote, for several games in one request."""
+    tickers = [t for game in games for t in game.tickers.values()]
+    if not tickers:
+        return {}
+    response = await client.get(f"{API}/markets", params={"tickers": ",".join(tickers), "limit": len(tickers)})
     response.raise_for_status()
     by_ticker = {m["ticker"]: m for m in response.json().get("markets", [])}
-    return {code: quote(by_ticker[t]) for code, t in game.tickers.items() if t in by_ticker}
+    return {game.event_ticker: {code: quote(by_ticker[t]) for code, t in game.tickers.items() if t in by_ticker}
+            for game in games}

@@ -8,9 +8,7 @@ the exchanges. Prices are dollars per contract (0 to 1), which is also the marke
 that team winning.
 """
 
-import asyncio
 from dataclasses import dataclass
-from datetime import datetime, timezone
 
 import httpx
 import market_compare
@@ -19,7 +17,7 @@ from market_compare import Side
 from . import kalshi, polymarket
 
 DECIDED_PRICE = 0.95  # a game whose favourite trades this high is all but over; pick another
-MAX_LOOKUPS = 8  # Polymarket lookups per search, most traded Kalshi games first
+MAX_LOOKUPS = 12  # Polymarket lookups per search, most traded Kalshi games first
 
 
 @dataclass(frozen=True)
@@ -59,40 +57,42 @@ def best_quotes(symbol: str, quotes: dict[str, dict], timestamp: str) -> dict:
     }
 
 
+def symbol(matchup: Matchup) -> str:
+    """The contract shown for a game: the first-listed (away) team's "wins" contract."""
+    return f"{matchup.polymarket.names[matchup.kalshi.away]} win"
+
+
 def game_info(matchup: Matchup) -> dict:
     k, p = matchup.kalshi, matchup.polymarket
     return {
+        "id": k.event_ticker,
         "title": p.title,
         "start": p.start,
+        "symbol": symbol(matchup),
         "teams": [{"code": c, "name": p.names[c]} for c in (k.away, k.home)],
         "links": {"Kalshi": k.url, "Polymarket": p.url},
     }
 
 
-async def find_matchup(client: httpx.AsyncClient, series: str = kalshi.NFL_GAMES, sport: str = "nfl",
-                       skip: frozenset[str] = frozenset()) -> Matchup | None:
-    """The most traded open game on Kalshi that isn't all but decided, isn't in `skip` (event
-    tickers of games already watched to the end) and that Polymarket also lists."""
+async def find_matchups(client: httpx.AsyncClient, count: int, series: str = kalshi.NFL_GAMES, sport: str = "nfl",
+                        skip: frozenset[str] = frozenset()) -> list[Matchup]:
+    """Up to `count` of the most traded open games on Kalshi that aren't all but decided, aren't
+    in `skip` (event tickers already shown or watched to the end) and Polymarket also lists."""
     games = [g for g in await kalshi.open_games(client, series)
              if g.top_price < DECIDED_PRICE and g.event_ticker not in skip]
+    found = []
     for game in games[:MAX_LOOKUPS]:
-        found = await polymarket.find_game(client, sport, game.day, game.away, game.home)
-        if found:
-            return Matchup(game, found)
-    return None
+        if len(found) == count:
+            break
+        poly = await polymarket.find_game(client, sport, game.day, game.away, game.home)
+        if poly:
+            found.append(Matchup(game, poly))
+    return found
 
 
-def teams(matchup: Matchup, prices: dict[str, dict[str, dict]], timestamp: str) -> list[dict]:
-    """Each team's snapshot (away, then home) from platform -> team code -> quote."""
-    result = []
-    for code in (matchup.kalshi.away, matchup.kalshi.home):
-        quotes = {platform: by_team[code] for platform, by_team in prices.items() if code in by_team}
-        result.append(best_quotes(f"{matchup.polymarket.names[code]} win", quotes, timestamp))
-    return result
-
-
-async def snapshot(client: httpx.AsyncClient, matchup: Matchup) -> dict:
-    """Both teams' prices on both platforms, compared."""
-    k_prices, p_prices = await asyncio.gather(kalshi.prices(client, matchup.kalshi), polymarket.prices(client, matchup.polymarket))
-    now = datetime.now(timezone.utc).isoformat()
-    return {"game": game_info(matchup), "teams": teams(matchup, {"Kalshi": k_prices, "Polymarket": p_prices}, now), "updated": now}
+def snapshot(matchup: Matchup, prices: dict[str, dict[str, dict]], timestamp: str) -> dict:
+    """The game's first-listed team's contract on each platform, compared.
+    `prices` is platform -> team code -> quote."""
+    code = matchup.kalshi.away
+    quotes = {platform: by_team[code] for platform, by_team in prices.items() if code in by_team}
+    return best_quotes(symbol(matchup), quotes, timestamp)

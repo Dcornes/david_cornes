@@ -104,5 +104,14 @@ def test_game_info_lists_away_then_home_with_links() -> None:
     matchup = compare.Matchup(kalshi.parse_game(EVENT), polymarket.parse_game(POLY_EVENT, "SEA", "SF"))
     info = compare.game_info(matchup)
     assert info["teams"] == [{"code": "SEA", "name": "Seahawks"}, {"code": "SF", "name": "49ers"}]
+    assert info["id"] == "KXNFLGAME-26NOV29SEASF" and info["symbol"] == "Seahawks win"
     assert set(info["links"]) == {"Kalshi", "Polymarket"}
     assert json.dumps(info)  # JSON-ready
+
+
+def test_snapshot_is_the_away_teams_contract() -> None:
+    matchup = compare.Matchup(kalshi.parse_game(EVENT), polymarket.parse_game(POLY_EVENT, "SEA", "SF"))
+    snap = compare.snapshot(matchup, {"Kalshi": {"SEA": quote(0.52, 0.53), "SF": quote(0.47, 0.48)},
+                                      "Polymarket": {"SEA": quote(0.53, 0.54)}}, "t")
+    assert snap["symbol"] == "Seahawks win"
+    assert [q["exchange"] for q in snap["exchanges"]] == ["Kalshi", "Polymarket"]

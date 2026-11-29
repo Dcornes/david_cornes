@@ -1,0 +1,78 @@
+import base64
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
+
+from prediction_markets import books, kalshi_ws, polymarket_ws
+
+
+def test_levels_track_sizes_and_drop_empty_ones() -> None:
+    levels = books.Levels()
+    levels.replace([("0.52", "100"), ("0.51", "50")])
+    levels.add("0.52", "-100")  # all taken
+    levels.add("0.53", "0.1")
+    levels.add("0.53", "0.2")
+    assert levels.highest() == (0.53, 0.3)  # sizes rounded to cents, no float noise
+    assert levels.lowest() == (0.51, 50.0)
+    levels.set("0.51", "0")
+    assert levels.lowest() == (0.53, 0.3)
+
+
+def test_kalshi_yes_ask_is_one_minus_the_best_no_bid() -> None:
+    book = kalshi_ws.YesBook()
+    book.yes.replace([["0.5100", "300.00"], ["0.5200", "120.00"]])
+    book.no.replace([["0.4700", "80.00"], ["0.4600", "500.00"]])
+    assert book.quote() == {"bid": 0.52, "bid_quantity": 120.0, "ask": 0.53, "ask_quantity": 80.0}
+
+
+def private_key_text(key, pem: bool) -> str:
+    der = key.private_bytes(serialization.Encoding.DER, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    if pem:
+        return key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                 serialization.NoEncryption()).decode()
+    return base64.b64encode(der).decode()  # just the text between the PEM lines
+
+
+def test_kalshi_signs_the_handshake_with_ed25519_or_rsa_keys_in_either_format() -> None:
+    for key in (ed25519.Ed25519PrivateKey.generate(), rsa.generate_private_key(public_exponent=65537, key_size=2048)):
+        for pem in (True, False):
+            signer = kalshi_ws.KalshiKey("key-id", private_key_text(key, pem))
+            headers = signer.headers(now_ms=1_700_000_000_000)
+            assert headers["KALSHI-ACCESS-KEY"] == "key-id"
+            assert headers["KALSHI-ACCESS-TIMESTAMP"] == "1700000000000"
+            signature = base64.b64decode(headers["KALSHI-ACCESS-SIGNATURE"])
+            message = b"1700000000000GET/trade-api/ws/v2"
+            if isinstance(key, ed25519.Ed25519PrivateKey):
+                key.public_key().verify(signature, message)  # raises if wrong
+            else:
+                from cryptography.hazmat.primitives import hashes
+                from cryptography.hazmat.primitives.asymmetric import padding
+                key.public_key().verify(signature, message, padding.PSS(
+                    mgf=padding.MGF1(hashes.SHA256()), salt_length=padding.PSS.DIGEST_LENGTH), hashes.SHA256())
+
+
+def test_kalshi_key_from_env_accepts_either_id_name(monkeypatch) -> None:
+    text = private_key_text(ed25519.Ed25519PrivateKey.generate(), pem=False)
+    monkeypatch.delenv("KALSHI_API_KEY_ID", raising=False)
+    monkeypatch.setenv("KALSHI_PUBLIC_KEY", "abc")
+    monkeypatch.setenv("KALSHI_PRIVATE_KEY", text)
+    assert kalshi_ws.KalshiKey.from_env().key_id == "abc"
+    monkeypatch.delenv("KALSHI_PRIVATE_KEY")
+    assert kalshi_ws.KalshiKey.from_env() is None
+
+
+def test_polymarket_book_then_price_changes() -> None:
+    found: dict[str, polymarket_ws.TokenBook] = {}
+    changed = polymarket_ws.apply(found, {
+        "event_type": "book", "asset_id": "t1",
+        "bids": [{"price": "0.52", "size": "100"}, {"price": "0.53", "size": "40"}],
+        "asks": [{"price": "0.55", "size": "10"}, {"price": "0.54", "size": "20"}]})
+    assert changed == ["t1"]
+    assert found["t1"].quote() == {"bid": 0.53, "bid_quantity": 40.0, "ask": 0.54, "ask_quantity": 20.0}
+    changed = polymarket_ws.apply(found, {"event_type": "price_change", "price_changes": [
+        {"asset_id": "t1", "price": "0.53", "size": "0", "side": "BUY"},  # the best bid is gone
+        {"asset_id": "t1", "price": "0.54", "size": "25", "side": "SELL"},
+        {"asset_id": "other", "price": "0.1", "size": "5", "side": "BUY"},  # no book yet: ignored
+    ]})
+    assert changed == ["t1", "t1"]
+    assert found["t1"].quote() == {"bid": 0.52, "bid_quantity": 100.0, "ask": 0.54, "ask_quantity": 25.0}
