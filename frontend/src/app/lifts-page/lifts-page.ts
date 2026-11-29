@@ -191,7 +191,8 @@ export class LiftsPage implements OnInit {
   protected pickLift(lift: Lift): void {
     this.focusLift.set(this.focusLift() === lift.name ? null : lift.name);
     if (this.focusLift()) {
-      document.querySelector('.lifts-map')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      // To the lap summary, which now describes this lift, with the map below it.
+      document.querySelector('#route-heading')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
   }
 
@@ -233,6 +234,26 @@ export class LiftsPage implements OnInit {
     }
     return { resort, map, best: options[0] ?? null, others: options.slice(1, 4) };
   });
+  /** The lap the summary describes: the lift picked in the table, or else the best lap. */
+  protected readonly shownLap = computed(() => {
+    const p = this.plan();
+    const name = this.focusLift();
+    const lift = name ? (this.data()?.lifts ?? []).find((l) => l.resort === p?.resort && l.name === name) : null;
+    const osm = lift ? p?.map.lifts.find((l) => l.key === liftKey(lift.name)) : null;
+    if (!p || !lift || !osm) {
+      return p?.best ?? null;
+    }
+    const mine = this.myLift(lift);
+    const day = liftDay(lift, this.descentRate(), this.dayHours(), this.extraMinutes(), mine);
+    return { day, osm, mine: mine?.round_trip_minutes ? mine : null };
+  });
+
+  /** Whether the summary is on the best lap (only then is it titled "Best lap"). */
+  protected readonly showingBest = computed(() => {
+    const [shown, best] = [this.shownLap(), this.plan()?.best];
+    return !!shown && !!best && shown.day.name === best.day.name;
+  });
+
   /** null = every resort */
   protected readonly resort = signal<string | null>(null);
   protected readonly sort = signal<SortKey>('lap_vert_per_minute');

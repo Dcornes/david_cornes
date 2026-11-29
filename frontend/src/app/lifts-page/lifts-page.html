@@ -124,13 +124,23 @@
 
     @if (!embedded() || resort() !== null) {
     <section aria-labelledby="route-heading" [class.embedded]="embedded()">
-      <h2 id="route-heading">{{ embedded() ? 'Best lap' : 'Best route for the most vert' }}</h2>
+      <h2 id="route-heading">
+        {{ embedded() ? (showingBest() || !shownLap() ? 'Best lap' : shownLap()!.day.name + ' lap') : 'Best route for the most vert' }}
+      </h2>
       @if (plan(); as p) {
-        <p class="muted note">
-          The lift to lap all day for the most vertical at the settings above, and the shortest mapped way back down
-          to its bottom{{ embedded() ? ' (in blue on the map)' : '' }}. Change the ski-down speed or lift hours and the
-          pick updates.
-        </p>
+        @if (showingBest() || !shownLap()) {
+          <p class="muted note">
+            The lift to lap all day for the most vertical at the settings above, and the shortest mapped way back down
+            to its bottom{{ embedded() ? ' (in blue on the map)' : '' }}. Change the ski-down speed or lift hours and the
+            pick updates.
+          </p>
+        } @else {
+          <p class="muted note">
+            A day of laps on the lift picked in the table, at the settings above, with its shortest mapped way back down
+            (grey up, purple down on the map).
+            <button type="button" class="link-button" (click)="focusLift.set(null)">Back to the best lap</button>
+          </p>
+        }
         @if (!embedded()) {
         <div class="filters" role="group" aria-label="Ski area for the route">
           @for (m of maps(); track m.resort) {
@@ -138,7 +148,7 @@
           }
         </div>
         }
-        @if (p.best; as best) {
+        @if (shownLap(); as best) {
           <div class="route-plan" [class.text-only]="embedded()">
             <div class="route-text">
               <p class="route-lead">
@@ -156,21 +166,27 @@
                   <div><dt>Ski down</dt><dd>{{ best.day.vertical / descentRate() | number: '1.1-1' }} min</dd></div>
                   <div><dt>Lap</dt><dd>{{ best.day.lap_minutes | number: '1.1-1' }} min</dd></div>
                 }
-                <div><dt>Route</dt><dd>{{ best.osm.route!.length_m / 1000 | number: '1.1-1' }} km</dd></div>
+                @if (best.osm.route; as route) {
+                  <div><dt>Route</dt><dd>{{ route.length_m / 1000 | number: '1.1-1' }} km</dd></div>
+                }
                 <div><dt>Vert per run</dt><dd>{{ best.day.vertical | number: '1.0-0' }} ft</dd></div>
                 <div><dt>Vert / lap min</dt><dd>{{ best.day.lap_vert_per_minute | number: '1.0-0' }} ft</dd></div>
               </dl>
-              <p class="route-runs">
-                <span class="muted">Ski down via</span>
-                {{ best.osm.route!.runs.length ? best.osm.route!.runs.join(' → ') : 'unnamed runs' }}
-              </p>
-              @if (best.osm.route!.difficulty; as level) {
+              @if (best.osm.route; as route) {
+                <p class="route-runs">
+                  <span class="muted">Ski down via</span>
+                  {{ route.runs.length ? route.runs.join(' → ') : 'unnamed runs' }}
+                </p>
+              } @else {
+                <p class="route-runs muted">No mapped way back down for this lift.</p>
+              }
+              @if (best.osm.route?.difficulty; as level) {
                 <p class="route-level">
                   Hardest run: <strong>{{ level }}</strong>.
                   <span class="muted">The shortest way down isn't always the easiest; check the trail map and conditions.</span>
                 </p>
               }
-              @if (p.others.length) {
+              @if (p.others.length && showingBest()) {
                 <p class="muted route-others">
                   Next best:
                   @for (o of p.others; track o.day.name; let last = $last) {
@@ -183,7 +199,7 @@
               <app-route-map
                 [lifts]="p.map.lifts"
                 [chosen]="best.osm.name"
-                [route]="best.osm.route!.points"
+                [route]="best.osm.route?.points ?? null"
                 [label]="'Map of ' + p.resort + ' with the ' + best.day.name + ' lift and its ski route'"
               />
             }
@@ -198,10 +214,10 @@
                 [frameLap]="true"
                 [focus]="focusPieces()"
                 [bearing]="bearing()"
-                [label]="'Map of ' + p.resort + ' lifts, with the ' + best.day.name + ' and its ski route in blue'"
+                [label]="'Map of ' + p.resort + ' lifts, with the best lap in blue'"
               />
               <figcaption class="muted">
-                <span class="lap-key" aria-hidden="true"></span> Best lap: {{ best.day.name }} and the way back down ·
+                <span class="lap-key" aria-hidden="true"></span> Best lap: {{ p.best?.day?.name }} and the way back down ·
                 <span class="lift-key" aria-hidden="true"></span> other lifts
               </figcaption>
             </figure>

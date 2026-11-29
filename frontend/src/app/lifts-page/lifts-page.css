@@ -456,3 +456,18 @@ tr.picked th {
 tr.picked .lift-link {
   color: #5b21b6;
 }
+
+.link-button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+/* Room above the summary heading for the Ski Stats page's sticky resort bar when scrolled to. */
+#route-heading {
+  scroll-margin-top: 9rem;
+}
