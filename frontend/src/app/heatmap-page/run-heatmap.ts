@@ -8,8 +8,7 @@ import {
   MAPBOX_DEM,
   MAPBOX_PUBLIC_TOKEN,
   OUTDOORS_STYLE,
-  SATELLITE_ATTRIBUTION,
-  SATELLITE_TILES,
+  SATELLITE_SOURCE,
   SNOWFALL,
 } from '../mapbox';
 
@@ -472,7 +471,7 @@ export class RunHeatmap implements AfterViewInit, OnDestroy {
   /** My sources and layers over the Outdoors style. */
   private addLayers(map: Mapbox.Map): void {
     map.addSource('mapbox-dem', { type: 'raster-dem', url: MAPBOX_DEM, tileSize: 512, maxzoom: 14 });
-    map.addSource('satellite', { type: 'raster', tiles: [SATELLITE_TILES], tileSize: 256, maxzoom: 18, attribution: SATELLITE_ATTRIBUTION });
+    map.addSource('satellite', SATELLITE_SOURCE);
     map.addSource('snow', {
       type: 'geojson',
       data: {

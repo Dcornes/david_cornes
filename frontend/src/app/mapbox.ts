@@ -6,9 +6,8 @@ export { MAPBOX_PUBLIC_TOKEN };
 /** Mapbox Outdoors: terrain shading, contours, forest, and ski runs and lifts drawn in. */
 export const OUTDOORS_STYLE = 'mapbox://styles/mapbox/outdoors-v12';
 export const MAPBOX_DEM = 'mapbox://mapbox.mapbox-terrain-dem-v1';
-// Esri imagery: Mapbox Satellite tiles were refused (429) on this account when tried.
-export const SATELLITE_TILES = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
-export const SATELLITE_ATTRIBUTION = 'Imagery &copy; Esri, Maxar, Earthstar Geographics, and the GIS User Community';
+/** Mapbox Satellite imagery (made to look snowy by the layers that draw it). */
+export const SATELLITE_SOURCE: Mapbox.RasterSourceSpecification = { type: 'raster', url: 'mapbox://mapbox.satellite', tileSize: 256 };
 export const EMPTY: GeoJSON.FeatureCollection = { type: 'FeatureCollection', features: [] };
 
 /** Haze towards the horizon in 3D. */

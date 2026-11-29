@@ -3,7 +3,7 @@ import { AfterViewInit, Component, computed, effect, ElementRef, inject, input, 
 import { DomSanitizer, SafeResourceUrl } from '@angular/platform-browser';
 import { RouterLink } from '@angular/router';
 import type * as Mapbox from 'mapbox-gl';
-import { applyWinterPalette, EMPTY, FOG, loadMapbox, MAPBOX_DEM, MAPBOX_PUBLIC_TOKEN, OUTDOORS_STYLE, SATELLITE_ATTRIBUTION, SATELLITE_TILES, SNOWFALL } from '../mapbox';
+import { applyWinterPalette, EMPTY, FOG, loadMapbox, MAPBOX_DEM, MAPBOX_PUBLIC_TOKEN, OUTDOORS_STYLE, SATELLITE_SOURCE, SNOWFALL } from '../mapbox';
 import { HEAT_STOPS, heatLines, HeatGrid, LatLon } from '../heatmap-page/run-heatmap';
 import type { Resort, SnowData, Webcam } from '../snow-page/snow-page';
 import type { SkiResort } from './ski-page';
@@ -148,7 +148,7 @@ export class ResortMap implements AfterViewInit, OnDestroy {
   /** My layers on top of the Outdoors style: snowy satellite, the heat, lifts and run names. */
   private addResortLayers(map: Mapbox.Map): void {
     map.addSource('mapbox-dem', { type: 'raster-dem', url: MAPBOX_DEM, tileSize: 512, maxzoom: 14 });
-    map.addSource('satellite', { type: 'raster', tiles: [SATELLITE_TILES], tileSize: 256, maxzoom: 18, attribution: SATELLITE_ATTRIBUTION });
+    map.addSource('satellite', SATELLITE_SOURCE);
     for (const id of ['heat', 'lifts', 'runs']) {
       map.addSource(id, { type: 'geojson', data: EMPTY });
     }
