@@ -10,6 +10,11 @@ export const routes: Routes = [
     title: 'Live markets · David Cornes',
   },
   {
+    path: 'predictions',
+    loadComponent: () => import('./predictions-page/predictions-page').then((m) => m.PredictionsPage),
+    title: 'Prediction markets · David Cornes',
+  },
+  {
     path: 'ski',
     loadComponent: () => import('./ski-page/ski-page').then((m) => m.SkiPage),
     title: 'Ski Stats · David Cornes',

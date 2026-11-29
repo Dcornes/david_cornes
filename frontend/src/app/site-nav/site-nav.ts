@@ -133,6 +133,7 @@ import { filter } from 'rxjs';
 export class SiteNav {
   protected readonly projects = [
     { path: '/markets', label: 'Live markets' },
+    { path: '/predictions', label: 'Prediction markets' },
     { path: '/ski', label: 'Ski Stats' },
   ];
   protected readonly open = signal(false);

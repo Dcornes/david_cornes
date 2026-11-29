@@ -4,7 +4,7 @@ WORKDIR /frontend
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
 COPY frontend/ ./
-# The public Mapbox token (pk.…) for the maps; Render passes service variables as build args.
+# The public Mapbox token (pk.â€¦) for the maps; Render passes service variables as build args.
 ARG MAPBOX_PUBLIC_TOKEN
 RUN MAPBOX_PUBLIC_TOKEN=$MAPBOX_PUBLIC_TOKEN npm run build
 
@@ -26,7 +26,10 @@ COPY snow/snow_report /snow/snow_report
 # The lift vertical page uses lifts/lift_vertical (Lift Blog lift data).
 COPY lifts/pyproject.toml /lifts/pyproject.toml
 COPY lifts/lift_vertical /lifts/lift_vertical
-RUN pip install --no-cache-dir -r requirements.txt /collector /snow /lifts
+# The prediction markets page uses prediction_markets (Kalshi and Polymarket prices).
+COPY prediction_markets/pyproject.toml /prediction_markets/pyproject.toml
+COPY prediction_markets/prediction_markets /prediction_markets/prediction_markets
+RUN pip install --no-cache-dir -r requirements.txt /collector /snow /lifts /prediction_markets
 
 COPY backend/app ./app
 COPY --from=frontend /frontend/dist/frontend/browser ./static

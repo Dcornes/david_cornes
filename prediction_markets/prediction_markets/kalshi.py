@@ -1,0 +1,100 @@
+"""Kalshi game markets, from its public REST API (no account needed to read prices).
+
+Each game is an event (e.g. KXNFLGAME-26NOV29SEASF: Seattle at San Francisco on Nov 29) with
+one yes/no market per team ("San Francisco wins"). A team's price is its market's yes price,
+in dollars (0 to 1), which is also the market's chance of that team winning.
+"""
+
+from dataclasses import dataclass
+from datetime import date, datetime
+
+import httpx
+
+API = "https://api.elections.kalshi.com/trade-api/v2"
+NFL_GAMES = "KXNFLGAME"
+# Market states once trading has stopped for good (a pause mid-game isn't one of these).
+FINISHED = {"closed", "determined", "settled", "finalized"}
+
+
+@dataclass(frozen=True)
+class KalshiGame:
+    event_ticker: str
+    series: str
+    title: str
+    day: date  # the game's date in the ticker (US time)
+    away: str  # team codes, e.g. SEA
+    home: str
+    names: dict[str, str]  # code -> name, e.g. SEA -> Seattle
+    tickers: dict[str, str]  # code -> that team's market ticker
+    volume: float  # contracts traded, both markets
+    top_price: float  # the favourite's yes bid when listed (near 1 once a game is all but decided)
+
+    @property
+    def url(self) -> str:
+        return f"https://kalshi.com/markets/{self.series.lower()}"
+
+
+def parse_game(event: dict) -> KalshiGame | None:
+    """A game from an event with its markets nested, or None if it isn't a two-team game."""
+    markets = event.get("markets") or []
+    codes = {m["ticker"].rsplit("-", 1)[-1]: m for m in markets}
+    try:
+        series, rest = event["event_ticker"].split("-", 1)
+        day = datetime.strptime(rest[:7], "%y%b%d").date()  # 26NOV29
+    except (KeyError, ValueError):
+        return None
+    joined = rest[7:]  # away then home, e.g. SEASF
+    away = next((c for c in codes if joined.startswith(c) and joined[len(c):] in codes), None)
+    if len(codes) != 2 or away is None:
+        return None
+    home = joined[len(away):]
+    return KalshiGame(
+        event_ticker=event["event_ticker"],
+        series=series,
+        title=event.get("title", ""),
+        day=day,
+        away=away,
+        home=home,
+        names={c: m.get("yes_sub_title") or c for c, m in codes.items()},
+        tickers={c: m["ticker"] for c, m in codes.items()},
+        volume=sum(float(m.get("volume_fp") or 0) for m in markets),
+        top_price=max(number(m.get("yes_bid_dollars")) or 0 for m in markets),
+    )
+
+
+def number(value) -> float | None:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def quote(market: dict) -> dict:
+    """A team's yes price: best bid and ask (dollars) with the contracts offered at each, or None,
+    and whether the market is still trading (it closes once the game has a winner)."""
+    bid, ask = number(market.get("yes_bid_dollars")), number(market.get("yes_ask_dollars"))
+    return {"bid": bid or None, "bid_quantity": number(market.get("yes_bid_size_fp")) if bid else None,
+            "ask": ask or None, "ask_quantity": number(market.get("yes_ask_size_fp")) if ask else None,
+            "open": market.get("status") not in FINISHED}
+
+
+def game_over(prices: dict[str, dict]) -> bool:
+    """Kalshi has stopped trading every team's market (the game is over)."""
+    return bool(prices) and not any(q["open"] for q in prices.values())
+
+
+async def open_games(client: httpx.AsyncClient, series: str = NFL_GAMES) -> list[KalshiGame]:
+    """Every open game in the series (this week's and the next few), most traded first."""
+    response = await client.get(f"{API}/events", params={
+        "series_ticker": series, "status": "open", "with_nested_markets": "true", "limit": 100})
+    response.raise_for_status()
+    games = [g for g in map(parse_game, response.json().get("events", [])) if g]
+    return sorted(games, key=lambda g: g.volume, reverse=True)
+
+
+async def prices(client: httpx.AsyncClient, game: KalshiGame) -> dict[str, dict]:
+    """team code -> its quote, for one game."""
+    response = await client.get(f"{API}/markets", params={"event_ticker": game.event_ticker})
+    response.raise_for_status()
+    by_ticker = {m["ticker"]: m for m in response.json().get("markets", [])}
+    return {code: quote(by_ticker[t]) for code, t in game.tickers.items() if t in by_ticker}

@@ -1,0 +1,172 @@
+<div class="page">
+  <header class="topbar">
+    <h1>
+      <a routerLink="/">David Cornes</a>
+      <span class="muted">Prediction markets</span>
+    </h1>
+    <app-site-nav />
+  </header>
+
+  @if (market.status() === 'paused') {
+    <p class="paused-notice" role="status">
+      Prices paused after 2 hours to save bandwidth.
+      <button type="button" class="resume" (click)="market.resume()">Resume</button>
+    </p>
+  }
+
+  <section class="game" aria-labelledby="game-heading">
+    @if (game(); as g) {
+      <h2 id="game-heading">{{ g.title }}</h2>
+      <p class="muted">
+        @if (g.start) {
+          Kickoff {{ g.start | date: 'EEE MMM d, h:mm a' }} {{ g.start | timeZone }} ·
+        }
+        The most traded NFL game on Kalshi this week that Polymarket also lists, followed to the final
+        whistle; then the next one comes up.
+        @for (link of links(); track link[0]; let last = $last) {
+          <a [href]="link[1]" target="_blank" rel="noopener">{{ link[0] }}</a>{{ last ? '' : ' · ' }}
+        }
+      </p>
+    } @else if (game() === null) {
+      <h2 id="game-heading">No game to compare</h2>
+      <p class="muted">There's no open NFL game listed on both Kalshi and Polymarket right now.</p>
+    } @else {
+      <h2 id="game-heading">Finding this week's game…</h2>
+    }
+  </section>
+
+  <section aria-labelledby="crossed-heading">
+    <h2 id="crossed-heading">Crossed markets</h2>
+    <ul class="crossed">
+      @for (s of snapshots(); track s.symbol) {
+        <li [class.is-crossed]="s.crossed">
+          <strong>{{ s.symbol }}</strong>
+          @if (s.crossed) {
+            <span class="detail">
+              <span class="side">bid {{ cents(s.best_bid?.price) }} on {{ s.best_bid?.exchange }}</span>
+              <span class="joiner"> is above </span>
+              <span class="side">ask {{ cents(s.best_ask?.price) }} on {{ s.best_ask?.exchange }}</span>
+            </span>
+            <span class="gap">+{{ gap(s) }}</span>
+          } @else {
+            <span class="detail muted">Not crossed</span>
+          }
+        </li>
+      }
+    </ul>
+  </section>
+
+  @for (s of snapshots(); track s.symbol) {
+    <section class="market" [attr.aria-labelledby]="'m-' + $index">
+      <div class="market-head">
+        <h2 [id]="'m-' + $index">
+          {{ s.symbol }}
+          <span class="tag" [class.hidden]="!s.crossed" [attr.aria-hidden]="!s.crossed">Crossed</span>
+        </h2>
+        <dl class="overview">
+          <div>
+            <dt>Best bid</dt>
+            <dd>{{ cents(s.best_bid?.price) }}</dd>
+            <dd class="muted">{{ s.best_bid?.exchange }}</dd>
+          </div>
+          <div>
+            <dt>Best ask</dt>
+            <dd>{{ cents(s.best_ask?.price) }}</dd>
+            <dd class="muted">{{ s.best_ask?.exchange }}</dd>
+          </div>
+          <div>
+            <dt>Spread</dt>
+            <dd>{{ cents(s.spread) }}</dd>
+          </div>
+        </dl>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <colgroup>
+            <col class="col-exchange" />
+            <col class="col-size" />
+            <col class="col-price" />
+            <col class="col-price" />
+            <col class="col-size" />
+            <col class="col-time" />
+          </colgroup>
+          <thead>
+            <tr>
+              <th scope="col">Platform</th>
+              <th scope="col" class="num">Bid size</th>
+              <th scope="col" class="num">Bid</th>
+              <th scope="col" class="num">Ask</th>
+              <th scope="col" class="num">Ask size</th>
+              <th scope="col" class="num">Updated</th>
+            </tr>
+          </thead>
+          <tbody>
+            @for (q of s.exchanges; track q.exchange) {
+              @let moves = market.moves()[s.symbol]?.[q.exchange];
+              <tr>
+                <th scope="row">{{ q.exchange }}</th>
+                <td class="num muted">{{ q.bid_quantity == null ? '–' : (q.bid_quantity | number: '1.0-0') }}</td>
+                <td class="num price" [class]="moveClass(moves?.bid)" [class.best]="q.exchange === s.best_bid?.exchange">
+                  {{ cents(q.bid) }}
+                </td>
+                <td class="num price" [class]="moveClass(moves?.ask)" [class.best]="q.exchange === s.best_ask?.exchange">
+                  {{ cents(q.ask) }}
+                </td>
+                <td class="num muted">{{ q.ask_quantity == null ? '–' : (q.ask_quantity | number: '1.0-0') }}</td>
+                <td class="num muted">{{ q.timestamp | date: 'HH:mm:ss' }} {{ q.timestamp | timeZone }}</td>
+              </tr>
+            }
+          </tbody>
+        </table>
+      </div>
+    </section>
+  } @empty {
+    @if (market.status() === 'live' && game()) {
+      <p class="muted empty">Waiting for the first prices…</p>
+    }
+  }
+
+  <section class="health" aria-labelledby="health-heading">
+    <h2 id="health-heading">Status</h2>
+    <p class="status" [class]="market.status()" role="status">
+      <span class="dot" aria-hidden="true"></span>
+      @switch (market.status()) {
+        @case ('live') { Connected to the server }
+        @case ('reconnecting') { Reconnecting to the server… }
+        @case ('paused') {
+          Paused after 2 hours to save bandwidth.
+          <button type="button" class="resume" (click)="market.resume()">Resume</button>
+        }
+        @default { Connecting to the server… }
+      }
+    </p>
+    <ul class="feeds">
+      @for (f of feedRows(); track f.exchange) {
+        <li [class]="f.view">
+          <span class="dot" aria-hidden="true"></span>
+          <strong class="name">{{ f.exchange }}</strong>
+          <span class="state">{{ f.label }}</span>
+          <span class="detail muted" [title]="f.message">
+            @if (f.view === 'reconnecting' || f.view === 'stopped') {
+              {{ f.message }} · since {{ f.since | date: 'HH:mm:ss' }} {{ f.since | timeZone }}
+            } @else if (f.lastUpdate) {
+              Last price change {{ f.lastUpdate | date: 'HH:mm:ss' }} {{ f.lastUpdate | timeZone }}
+            }
+          </span>
+        </li>
+      } @empty {
+        <li class="muted">Waiting for platform status…</li>
+      }
+    </ul>
+  </section>
+
+  <footer class="footer muted">
+    Each contract pays $1 if that team wins, so its price is also the market's chance of a win (53¢ ≈ 53%).
+    Shown for the first team listed; the other team's contract is its mirror image. Best bid and ask
+    across the two platforms are highlighted; prices turn green or red with their last move, and a
+    platform's row updates when a price changes or a bid or ask size moves by more than 1,000.
+    A crossed market means one platform bids more than the other asks. Prices are checked every few
+    seconds and don't include either platform's fees, so a small crossing may not be profitable.
+  </footer>
+</div>

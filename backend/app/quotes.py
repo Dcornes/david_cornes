@@ -15,7 +15,7 @@ import logging
 import math
 import os
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 
 from fastapi import APIRouter
 from fastapi.responses import StreamingResponse
@@ -44,15 +44,16 @@ def price_changed(old: dict | None, new: dict) -> bool:
     return old is None or (old["bid"], old["ask"]) != (new["bid"], new["ask"])
 
 
-def snapshot_update(before: dict, after: dict) -> dict:
-    """What changed in a pair between two snapshots: the exchanges whose bid or ask price
-    changed (sent whole, with current quantities), the exchanges that dropped out, and the
-    overall best bid/ask (always included; it's small). Quantity-only changes aren't sent."""
+def snapshot_update(before: dict, after: dict, changed: Callable[[dict | None, dict], bool] = price_changed) -> dict:
+    """What changed in a pair between two snapshots: the exchanges whose quote changed by the
+    `changed` rule (sent whole, with current quantities; by default only bid or ask price changes
+    count, not quantity-only ones), the exchanges that dropped out, and the overall best bid/ask
+    (always included; it's small)."""
     old = {q["exchange"]: q for q in before["exchanges"]}
     new = {q["exchange"]: q for q in after["exchanges"]}
     return {
         "symbol": after["symbol"],
-        "changed": [q for name, q in new.items() if price_changed(old.get(name), q)],
+        "changed": [q for name, q in new.items() if changed(old.get(name), q)],
         "removed": [name for name in old if name not in new],
         **{field: after[field] for field in PRICE_FIELDS},
     }
@@ -87,8 +88,10 @@ class QuoteBroadcaster:
     goes to every subscriber.
     """
 
-    def __init__(self, min_interval: float = 1 / UPDATES_PER_SECOND) -> None:
+    def __init__(self, min_interval: float = 1 / UPDATES_PER_SECOND,
+                 changed: Callable[[dict | None, dict], bool] = price_changed) -> None:
         self.min_interval = min_interval
+        self.changed = changed  # when an exchange's quote is worth sending
         self.latest: dict[str, dict] = {}  # symbol -> newest snapshot (sent or not yet)
         # symbol -> what browsers have: current prices, but quantities and times only as of
         # each exchange's last price change. New browsers start from this.
@@ -123,7 +126,7 @@ class QuoteBroadcaster:
             self.sent[symbol] = after
             self._broadcast(sse(after))  # serialized once, shared by every subscriber
             return
-        update = snapshot_update(before, after)
+        update = snapshot_update(before, after, self.changed)
         if is_empty(update, before):
             return
         self.sent[symbol] = apply_update(before, update)
@@ -220,17 +223,18 @@ async def run_market_data(symbols: list[str], source: QuoteBroadcaster = broadca
     await handler.run()
 
 
-async def run_market_data_on_demand(
-    symbols: list[str], source: QuoteBroadcaster = broadcaster, idle_stop: float = IDLE_STOP_SECONDS, check: float = 5
+async def run_while_watched(
+    source: QuoteBroadcaster, job: Callable[[], Awaitable[None]], name: str,
+    idle_stop: float = IDLE_STOP_SECONDS, check: float = 5,
 ) -> None:
-    """Stream from the exchanges only while someone is watching the markets page: start when the
-    first viewer connects, stop idle_stop seconds after the last one leaves. Until cancelled."""
+    """Run job() only while someone is subscribed to source: start it when the first viewer
+    connects, stop it idle_stop seconds after the last one leaves. Until cancelled."""
     while True:
         await source.watched.wait()
-        feeds = asyncio.create_task(run_market_data(symbols, source))
+        task = asyncio.create_task(job())
         idle_since: float | None = None
         try:
-            while not feeds.done():
+            while not task.done():
                 await asyncio.sleep(check)
                 if source.subscriber_count:
                     idle_since = None
@@ -239,11 +243,18 @@ async def run_market_data_on_demand(
                 elif time.monotonic() - idle_since >= idle_stop:
                     break
         finally:
-            feeds.cancel()
+            task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
-                await feeds
-        log.info("Nobody is watching the markets page; exchange feeds stopped")
+                await task
+        log.info("Nobody is watching; %s stopped", name)
         source.reset()
+
+
+async def run_market_data_on_demand(
+    symbols: list[str], source: QuoteBroadcaster = broadcaster, idle_stop: float = IDLE_STOP_SECONDS, check: float = 5
+) -> None:
+    """Stream from the exchanges only while someone is watching the markets page. Until cancelled."""
+    await run_while_watched(source, lambda: run_market_data(symbols, source), "exchange feeds", idle_stop, check)
 
 
 def configured_symbols() -> list[str]:

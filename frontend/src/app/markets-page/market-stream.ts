@@ -71,6 +71,8 @@ export class MarketStream implements OnDestroy {
   private readonly lastQuoteAt = signal<Record<string, number>>({});
   private source?: EventSource;
   private url = '/api/quotes/stream';
+  /** Extra named events a page wants (e.g. the prediction markets page's `game`). */
+  private readonly listeners: Record<string, (data: unknown) => void> = {};
   /** Closes the stream while the tab is hidden and reopens it when it's shown again. */
   private readonly onVisibilityChange = () => {
     if (document.hidden) {
@@ -99,6 +101,17 @@ export class MarketStream implements OnDestroy {
     }
   }
 
+  /** Also handle a named event the server sends on this stream. Call before connect(). */
+  listen(event: string, handler: (data: unknown) => void): void {
+    this.listeners[event] = handler;
+  }
+
+  /** Forget every snapshot (e.g. the stream moved on to other symbols). */
+  clear(): void {
+    this.snapshotsBySymbol.set({});
+    this.movesBySymbol.set({});
+  }
+
   /** Start streaming again after the server paused it. */
   resume(): void {
     this.status.set('connecting');
@@ -117,6 +130,9 @@ export class MarketStream implements OnDestroy {
     this.source.onmessage = (event: MessageEvent<string>) => this.receive(JSON.parse(event.data));
     this.source.addEventListener('update', (event) => this.applyUpdate(JSON.parse((event as MessageEvent<string>).data)));
     this.source.addEventListener('status',(event) => this.feeds.set(JSON.parse((event as MessageEvent<string>).data)));
+    for (const [name, handler] of Object.entries(this.listeners)) {
+      this.source.addEventListener(name, (event) => handler(JSON.parse((event as MessageEvent<string>).data)));
+    }
     // Sent after two hours. Close now, or EventSource would reconnect by itself.
     this.source.addEventListener('paused', () => {
       this.source?.close();

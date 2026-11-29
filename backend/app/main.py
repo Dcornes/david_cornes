@@ -13,6 +13,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.quotes import configured_symbols, router as quotes_router, run_market_data_on_demand
 from app.lifts import router as lifts_router, run_my_laps, run_routes
+from app.predictions import router as predictions_router, run_prices_on_demand
 from app.snow import report as snow_report, router as snow_router
 
 # Local secrets (e.g. Strava) from backend/.env; on Render they come from the environment.
@@ -26,12 +27,15 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Little runs in the background, to keep CPU and requests to other sites down:
     # - exchange quotes stream only while someone has the markets page open (MARKET_DATA_ENABLED=0: never);
+    # - Kalshi and Polymarket prices are fetched only while someone has that page open (PREDICTIONS_ENABLED=0: never);
     # - snow totals and Lift Blog data are fetched when asked for and stale, and kept in the database
     #   (SNOW_ENABLED=0 stops snow fetching);
     # - Strava is checked daily and the lift maps monthly (LIFTS_ENABLED=0 turns both off).
     tasks = []
     if os.environ.get("MARKET_DATA_ENABLED", "1") != "0":
         tasks.append(asyncio.create_task(run_market_data_on_demand(configured_symbols())))
+    if os.environ.get("PREDICTIONS_ENABLED", "1") != "0":
+        tasks.append(asyncio.create_task(run_prices_on_demand()))
     snow_report.enabled = os.environ.get("SNOW_ENABLED", "1") != "0"
     if os.environ.get("LIFTS_ENABLED", "1") != "0":
         tasks.append(asyncio.create_task(run_my_laps()))  # Strava does nothing without STRAVA_ variables
@@ -62,6 +66,7 @@ def health() -> dict[str, str]:
 app.include_router(quotes_router)
 app.include_router(snow_router)
 app.include_router(lifts_router)
+app.include_router(predictions_router)
 
 
 class SPAStaticFiles(StaticFiles):
