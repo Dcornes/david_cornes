@@ -157,6 +157,27 @@ export class SnowPage implements OnInit {
     this.expanded.set(next);
   }
 
+  /** Which webcam each resort's viewer shows (by index); starts at its featured camera. */
+  protected readonly camChoice = signal<Record<string, number>>({});
+
+  protected camIndex(resort: Resort): number {
+    return this.camChoice()[resort.id] ?? resort.featured_webcam ?? 0;
+  }
+
+  protected currentCam(resort: Resort): Webcam | null {
+    return resort.webcams[this.camIndex(resort)] ?? null;
+  }
+
+  protected showCam(resort: Resort, index: number): void {
+    this.camChoice.update((all) => ({ ...all, [resort.id]: index }));
+  }
+
+  /** The next or previous camera, wrapping around. */
+  protected stepCam(resort: Resort, step: number): void {
+    const count = resort.webcams.length;
+    this.showCam(resort, (this.camIndex(resort) + step + count) % count);
+  }
+
   protected featured(resort: Resort): Webcam | null {
     return resort.featured_webcam === null ? null : (resort.webcams[resort.featured_webcam] ?? null);
   }

@@ -99,8 +99,15 @@
     }
     @if (part() !== 'stats') {
       <div class="today-cam">
-        @if (featured(r); as cam) {
-          <ng-container *ngTemplateOutlet="webcam; context: { $implicit: cam, big: true }" />
+        @if (currentCam(r); as cam) {
+          <div class="viewer">
+            <ng-container *ngTemplateOutlet="webcam; context: { $implicit: cam, big: true }" />
+            @if (r.webcams.length > 1) {
+              <button type="button" class="cam-arrow prev" aria-label="Previous webcam" (click)="stepCam(r, -1)">‹</button>
+              <button type="button" class="cam-arrow next" aria-label="Next webcam" (click)="stepCam(r, 1)">›</button>
+              <span class="cam-count">{{ camIndex(r) + 1 }} / {{ r.webcams.length }}</span>
+            }
+          </div>
         } @else if (r.webcams_page) {
           <p class="no-cams muted">
             Webcams can't be shown here. <a [href]="r.webcams_page" target="_blank" rel="noopener">See them on {{ r.name }}'s site ↗</a>
@@ -109,19 +116,28 @@
           <p class="no-cams muted">No webcams for {{ r.name }}.</p>
         }
       </div>
-      @if (otherWebcams(r).length) {
-        <details class="more" [open]="isExpanded(r)">
-          <summary (click)="$event.preventDefault(); setExpanded(r, !isExpanded(r))">
-            {{ otherWebcams(r).length }} more webcams
-          </summary>
-          @if (isExpanded(r)) {
-            <div class="webcams">
-              @for (cam of otherWebcams(r); track cam.src) {
-                <ng-container *ngTemplateOutlet="webcam; context: { $implicit: cam, big: false }" />
+      @if (r.webcams.length > 1) {
+        <!-- Every camera as a thumbnail; the one on show is highlighted. Live players get a tile, not a player each. -->
+        <div class="thumbs" role="list" [attr.aria-label]="r.name + ' webcams'">
+          @for (cam of r.webcams; track cam.src; let i = $index) {
+            <button
+              type="button"
+              role="listitem"
+              class="thumb-btn"
+              [class.current]="i === camIndex(r)"
+              [attr.aria-current]="i === camIndex(r) ? 'true' : null"
+              [title]="cam.name"
+              (click)="showCam(r, i)"
+            >
+              @if (cam.kind === 'image') {
+                <img [src]="imageUrl(cam)" [alt]="''" loading="lazy" decoding="async" width="200" height="113" />
+              } @else {
+                <span class="live-tile"><span class="live-dot" aria-hidden="true"></span>Live</span>
               }
-            </div>
+              <span class="thumb-label">{{ cam.name }}</span>
+            </button>
           }
-        </details>
+        </div>
       }
     }
   </ng-template>
