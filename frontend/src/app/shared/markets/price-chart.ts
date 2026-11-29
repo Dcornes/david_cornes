@@ -3,13 +3,12 @@ import { AfterViewInit, Component, computed, ElementRef, input, OnDestroy, signa
 import { HISTORY_MS, HistoryPoint } from './market-stream';
 
 const HEIGHT = 190;
-const MARGIN = { top: 10, right: 72, bottom: 24, left: 58 };
+const MARGIN = { top: 10, right: 12, bottom: 24, left: 58 };
 const GAP_MS = 60_000; // points further apart than this weren't streaming in between: the line breaks
-const LABEL_GAP = 13; // minimum px between end labels
 
 type Side = 'bid' | 'ask';
 // Two series as solid lines: the best bid in blue and the best ask in red (from the chart palette),
-// each also named at its line's end.
+// named in the legend above the chart.
 const SERIES: { side: Side; label: string; color: string }[] = [
   { side: 'bid', label: 'Best bid', color: '#2a78d6' },
   { side: 'ask', label: 'Best ask', color: '#e34948' },
@@ -98,10 +97,6 @@ interface Line {
       stroke-linecap: round;
     }
 
-    .end-label {
-      fill: var(--text);
-      font-weight: 600;
-    }
 
     .crosshair {
       stroke: var(--muted);
@@ -182,9 +177,6 @@ interface Line {
           </g>
           @for (line of lines(); track line.side) {
             <path class="line" [attr.d]="line.path" [attr.stroke]="line.color" />
-          }
-          @for (label of endLabels(); track label.label) {
-            <text class="end-label" [attr.x]="width() - margin.right + 6" [attr.y]="label.y" dominant-baseline="middle">{{ label.label }}</text>
           }
           @if (hovered(); as h) {
             <line class="crosshair" [attr.x1]="h.x" [attr.x2]="h.x" [attr.y1]="margin.top" [attr.y2]="height - margin.bottom" />
@@ -293,18 +285,6 @@ export class PriceChart implements AfterViewInit, OnDestroy {
       }
       return { side, label, color, path, end };
     }).filter((line) => line.path);
-  });
-
-  /** Names at the right end of each line, nudged apart so they don't overlap. */
-  protected readonly endLabels = computed(() => {
-    const labels = this.lines()
-      .filter((l) => l.end)
-      .map((l) => ({ label: l.label, y: l.end!.y }))
-      .sort((a, b) => a.y - b.y);
-    for (let i = 1; i < labels.length; i++) {
-      labels[i].y = Math.max(labels[i].y, labels[i - 1].y + LABEL_GAP);
-    }
-    return labels;
   });
 
   protected readonly yTicks = computed(() => {
