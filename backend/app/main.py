@@ -13,7 +13,9 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.quotes import configured_symbols, router as quotes_router, run_market_data_on_demand
 from app.lifts import router as lifts_router, run_my_laps, run_routes
-from app.predictions import router as predictions_router, run_prices_on_demand
+from app.history_store import keep_history_saved
+from app.predictions import broadcaster as predictions_broadcaster, router as predictions_router, run_prices_on_demand
+from app.quotes import broadcaster as quotes_broadcaster
 from app.snow import report as snow_report, router as snow_router
 
 # Local secrets (e.g. Strava) from backend/.env; on Render they come from the environment.
@@ -36,6 +38,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         tasks.append(asyncio.create_task(run_market_data_on_demand(configured_symbols())))
     if os.environ.get("PREDICTIONS_ENABLED", "1") != "0":
         tasks.append(asyncio.create_task(run_prices_on_demand()))
+    # Both pages' chart history (the past hour), kept in the database across restarts.
+    tasks.append(asyncio.create_task(keep_history_saved(quotes_broadcaster.history, "chart_history_markets")))
+    tasks.append(asyncio.create_task(keep_history_saved(predictions_broadcaster.history, "chart_history_predictions")))
     snow_report.enabled = os.environ.get("SNOW_ENABLED", "1") != "0"
     if os.environ.get("LIFTS_ENABLED", "1") != "0":
         tasks.append(asyncio.create_task(run_my_laps()))  # Strava does nothing without STRAVA_ variables
