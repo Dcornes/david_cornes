@@ -208,6 +208,20 @@ h2 {
   border-top: 1px solid var(--line);
 }
 
+/* The past hour's largest crossing, on its own line under each row (always there, so rows keep
+   one height); cut short with an ellipsis rather than wrapping on narrow screens. */
+.crossed .peak {
+  grid-column: 1 / -1;
+  overflow: hidden;
+  font-size: 0.75rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.crossed .peak strong {
+  color: var(--up);
+}
+
 .gap {
   color: var(--up);
   font-weight: 600;
@@ -350,7 +364,13 @@ tbody th {
   font-size: 0.75rem;
 }
 
+/* Bids and asks over the past hour, under each table. */
+.chart {
+  margin-top: 1.5rem;
+}
+
 @media (max-width: 860px) {
+
   .page {
     padding: 1.25rem 1rem 1.5rem;
   }

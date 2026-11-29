@@ -52,7 +52,7 @@ class GameBroadcaster(QuoteBroadcaster):
     the symbol of its contract), and quotes sent on big size changes as well as price changes."""
 
     def __init__(self) -> None:
-        super().__init__(changed=price_or_size_changed)
+        super().__init__(changed=price_or_size_changed, keep_history=True)
         # The games on show and the ones watched to the end. Kept when nobody is watching
         # (reset() doesn't clear them), so the next viewer gets the same games, not new picks.
         self.matchups: list[compare.Matchup] = []
@@ -74,6 +74,8 @@ class GameBroadcaster(QuoteBroadcaster):
             handle.cancel()
         for prices in (self.latest, self.sent, self._last_sent):
             prices.pop(symbol, None)
+        if self.history:
+            self.history.forget(symbol)
 
 
 broadcaster = GameBroadcaster()

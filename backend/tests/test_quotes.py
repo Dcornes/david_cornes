@@ -7,7 +7,8 @@ from app import quotes, streaming
 from app.main import app
 from app.streaming import QuoteBroadcaster, event_stream, sse
 
-SNAPSHOT = {"symbol": "BTC-USDT", "exchanges": [], "best_bid": None, "best_ask": None, "spread": None, "crossed": False}
+SNAPSHOT = {"symbol": "BTC-USDT", "exchanges": [], "best_bid": None, "best_ask": None, "spread": None, "crossed": False,
+            "max_cross": None}
 
 
 def parse(message: str) -> dict:

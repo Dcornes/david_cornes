@@ -18,6 +18,16 @@ export interface BestPrice {
   exchange: string;
 }
 
+/** The largest crossing in the past hour: how far one exchange's bid was above another's ask. */
+export interface CrossPeak {
+  gap: string;
+  bid: string;
+  bid_exchange: string;
+  ask: string;
+  ask_exchange: string;
+  at: string; // when
+}
+
 /** Sent by /api/quotes/stream whenever a price changes for a pair. */
 export interface MarketSnapshot {
   symbol: string;
@@ -26,6 +36,8 @@ export interface MarketSnapshot {
   best_ask: BestPrice | null;
   spread: string | null;
   crossed: boolean;
+  /** The largest crossing in the past hour (while prices were streaming), or null. */
+  max_cross?: CrossPeak | null;
 }
 
 /** Sent as an `update` event after the first snapshot: only what changed in a pair. */
@@ -37,7 +49,20 @@ export interface MarketUpdate {
   best_ask: BestPrice | null;
   spread: string | null;
   crossed: boolean;
+  max_cross?: CrossPeak | null;
 }
+
+/** One moment of a symbol's chart history: time (ms) and each exchange's [bid, ask]. */
+export interface HistoryPoint {
+  t: number;
+  quotes: Record<string, [number | null, number | null]>;
+  /** When this browser started this point from live prices (the newest such point moves with them
+   *  for up to 10 s, then a new one starts); absent for points from the server. */
+  since?: number;
+}
+
+export const HISTORY_MS = 60 * 60 * 1000; // the charts show the past hour
+const SAMPLE_MS = 10_000; // a new point at most this often; the newest one follows live prices
 
 /** -1 = last move was down, 1 = up, 0 = no move seen yet. */
 export type Direction = -1 | 0 | 1;
@@ -90,6 +115,8 @@ export class MarketStream implements OnDestroy {
   readonly crossed = computed(() => this.snapshots().filter((s) => s.crossed));
   readonly moves = this.movesBySymbol.asReadonly();
   readonly feeds = signal<FeedStatus[]>([]);
+  /** symbol -> the past hour of each exchange's bid and ask, for the charts. */
+  readonly history = signal<Record<string, HistoryPoint[]>>({});
   readonly lastUpdates = this.lastQuoteAt.asReadonly();
 
   connect(url = '/api/quotes/stream'): void {
@@ -124,6 +151,15 @@ export class MarketStream implements OnDestroy {
     this.source.onmessage = (event: MessageEvent<string>) => this.receive(JSON.parse(event.data));
     this.source.addEventListener('update', (event) => this.applyUpdate(JSON.parse((event as MessageEvent<string>).data)));
     this.source.addEventListener('status',(event) => this.feeds.set(JSON.parse((event as MessageEvent<string>).data)));
+    // The past hour, sent once on connecting: [time ms, {exchange: [bid, ask]}] per symbol.
+    this.source.addEventListener('history', (event) => {
+      const raw: Record<string, [number, HistoryPoint['quotes']][]> = JSON.parse((event as MessageEvent<string>).data);
+      const history: Record<string, HistoryPoint[]> = {};
+      for (const [symbol, points] of Object.entries(raw)) {
+        history[symbol] = points.map(([t, quotes]) => ({ t, quotes }));
+      }
+      this.history.set(history);
+    });
     for (const [name, handler] of Object.entries(this.listeners)) {
       this.source.addEventListener(name, (event) => handler(JSON.parse((event as MessageEvent<string>).data)));
     }
@@ -154,7 +190,23 @@ export class MarketStream implements OnDestroy {
     this.receive({ ...prices, exchanges });
   }
 
+  /** Add the snapshot's prices to its chart history: a new point every 10 s, else the newest moves. */
+  private addToHistory(snapshot: MarketSnapshot, now = Date.now()): void {
+    const quotes: HistoryPoint['quotes'] = {};
+    for (const q of snapshot.exchanges) {
+      quotes[q.exchange] = [toNumber(q.bid), toNumber(q.ask)];
+    }
+    this.history.update((all) => {
+      const points = (all[snapshot.symbol] ?? []).filter((p) => p.t >= now - HISTORY_MS);
+      const last = points[points.length - 1];
+      const moving = last?.since !== undefined && now - last.since < SAMPLE_MS;
+      const point: HistoryPoint = { t: now, quotes, since: moving ? last.since : now };
+      return { ...all, [snapshot.symbol]: [...(moving ? points.slice(0, -1) : points), point] };
+    });
+  }
+
   receive(snapshot: MarketSnapshot): void {
+    this.addToHistory(snapshot);
     const previous = this.snapshotsBySymbol()[snapshot.symbol];
     const oldMoves = this.movesBySymbol()[snapshot.symbol] ?? {};
     const newMoves: Record<string, PriceMoves> = {};
@@ -189,4 +241,12 @@ function direction(before: string | undefined, after: string, last: Direction): 
     return last;
   }
   return Number(after) > Number(before) ? 1 : -1;
+}
+
+function toNumber(value: string | null | undefined): number | null {
+  if (value == null || value === '') {
+    return null;
+  }
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
 }

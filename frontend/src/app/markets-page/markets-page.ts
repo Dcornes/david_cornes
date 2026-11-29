@@ -4,6 +4,7 @@ import { RouterLink } from '@angular/router';
 import { SiteNav } from '../site-nav/site-nav';
 import { Direction, FeedState, MarketSnapshot, MarketStream } from '../shared/markets/market-stream';
 import { TimeZonePipe } from '../shared/time-zone.pipe';
+import { PriceChart } from '../shared/markets/price-chart';
 import { withoutConverted } from './without-converted';
 
 /** Where the viewer's "show converted prices" choice is remembered (this browser only). */
@@ -26,7 +27,7 @@ const FEED_LABELS: Record<FeedView, string> = {
 };
 
 @Component({
-  imports: [DatePipe, RouterLink, SiteNav, TimeZonePipe],
+  imports: [DatePipe, PriceChart, RouterLink, SiteNav, TimeZonePipe],
   providers: [MarketStream],
   selector: 'app-markets-page',
   styleUrls: ['../shared/markets/markets.css', './markets-page.css'],
@@ -78,6 +79,10 @@ export class MarketsPage implements OnInit {
   protected quoteOf(symbol: string): string {
     return symbol.split('-')[1] ?? '';
   }
+
+  /** A chart axis or tooltip price: cents for prices over 100, more places for smaller ones. */
+  protected readonly formatPrice = (value: number): string =>
+    value.toLocaleString('en-US', { maximumFractionDigits: Math.abs(value) >= 100 ? 2 : 4 });
 
   protected moveClass(direction: Direction | undefined): string {
     return direction === 1 ? 'up' : direction === -1 ? 'down' : '';

@@ -18,7 +18,7 @@ log = logging.getLogger(__name__)
 
 DEFAULT_SYMBOLS = "BTC-USDT,ETH-USDT"
 
-broadcaster = QuoteBroadcaster()
+broadcaster = QuoteBroadcaster(keep_history=True)  # the page charts the past hour
 
 
 async def run_market_data(symbols: list[str], source: QuoteBroadcaster = broadcaster) -> None:

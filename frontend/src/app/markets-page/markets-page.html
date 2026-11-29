@@ -40,6 +40,14 @@
           } @else {
             <span class="detail muted">Not crossed</span>
           }
+          <span class="peak muted">
+            @if (s.max_cross; as m) {
+              Largest in the past hour: <strong>+{{ m.gap }}</strong>, bid {{ m.bid }} on {{ m.bid_exchange }} above
+              ask {{ m.ask }} on {{ m.ask_exchange }} at {{ m.at | date: 'HH:mm' }} {{ m.at | timeZone }}
+            } @else {
+              No crossing in the past hour
+            }
+          </span>
         </li>
       }
     </ul>
@@ -125,6 +133,7 @@
       } @else {
         <p class="muted empty">Waiting for prices…</p>
       }
+      <app-price-chart class="chart" title="Past hour" [points]="market.history()[s.symbol] ?? []" [format]="formatPrice" />
     </section>
   } @empty {
     @if (market.status() === 'live') {

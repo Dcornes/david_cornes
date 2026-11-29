@@ -15,6 +15,8 @@ import logging
 import math
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 
 log = logging.getLogger(__name__)
 
@@ -31,7 +33,77 @@ def sse(data: dict | list, event: str | None = None) -> str:
     return f"{name}data: {json.dumps(data)}\n\n"
 
 
-PRICE_FIELDS = ("best_bid", "best_ask", "spread", "crossed")
+PRICE_FIELDS = ("best_bid", "best_ask", "spread", "crossed", "max_cross")
+CROSS_WINDOW_SECONDS = 60 * 60  # "max_cross": the largest crossing in this long (while prices were streaming)
+CROSS_BUCKET_SECONDS = 60  # kept as the largest crossing of each minute
+
+
+HISTORY_SECONDS = 60 * 60  # each symbol's bids and asks per exchange, for the page's charts
+HISTORY_SAMPLE_SECONDS = 10  # one sample per symbol this often (the page adds live points itself)
+
+
+class PriceHistory:
+    """Each symbol's best bid and ask per exchange over the last hour, one sample every 10
+    seconds, for the charts. Sent to a browser when it connects (a `history` event)."""
+
+    def __init__(self, seconds: float = HISTORY_SECONDS, sample: float = HISTORY_SAMPLE_SECONDS,
+                 clock: Callable[[], float] = time.time) -> None:
+        self.seconds, self.sample, self.clock = seconds, sample, clock
+        self.points: dict[str, list[list]] = {}  # symbol -> [[time ms, {exchange: [bid, ask]}], ...]
+
+    def record(self, snapshot: dict) -> None:
+        now = self.clock()
+        points = self.points.setdefault(snapshot["symbol"], [])
+        if points and now * 1000 - points[-1][0] < self.sample * 1000:
+            return
+        quotes = {q["exchange"]: [number(q.get("bid")), number(q.get("ask"))] for q in snapshot.get("exchanges", [])}
+        points.append([int(now * 1000), quotes])
+        cutoff = (now - self.seconds) * 1000
+        while points and points[0][0] < cutoff:
+            points.pop(0)
+
+    def forget(self, symbol: str) -> None:
+        self.points.pop(symbol, None)
+
+
+def number(value) -> float | None:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+class CrossWindow:
+    """The largest crossing (best bid minus best ask, when the bid is above) per symbol over the
+    last hour. Every published snapshot counts, not just the ones sent to browsers, so a brief
+    crossing between sends isn't missed. Kept as one largest crossing per minute."""
+
+    def __init__(self, seconds: float = CROSS_WINDOW_SECONDS, bucket: float = CROSS_BUCKET_SECONDS,
+                 clock: Callable[[], float] = time.time) -> None:
+        self.seconds, self.bucket, self.clock = seconds, bucket, clock
+        self.buckets: dict[str, dict[int, tuple[Decimal, dict]]] = {}  # symbol -> minute -> (gap, crossing)
+
+    def record(self, snapshot: dict) -> dict | None:
+        """Note the snapshot's crossing (if any); the largest of the window, or None."""
+        now = self.clock()
+        minute = int(now // self.bucket)
+        buckets = self.buckets.setdefault(snapshot["symbol"], {})
+        bid, ask = snapshot.get("best_bid"), snapshot.get("best_ask")
+        if snapshot.get("crossed") and bid and ask:
+            try:
+                gap = Decimal(bid["price"]) - Decimal(ask["price"])
+            except (InvalidOperation, TypeError, KeyError):
+                gap = None
+            if gap is not None and gap > 0 and (minute not in buckets or gap > buckets[minute][0]):
+                buckets[minute] = (gap, {
+                    "gap": str(gap), "bid": bid["price"], "bid_exchange": bid["exchange"],
+                    "ask": ask["price"], "ask_exchange": ask["exchange"],
+                    "at": datetime.fromtimestamp(now, timezone.utc).isoformat(),
+                })
+        oldest = minute - int(self.seconds // self.bucket)
+        for old in [m for m in buckets if m <= oldest]:
+            del buckets[old]
+        return max(buckets.values(), key=lambda entry: entry[0])[1] if buckets else None
 
 
 def price_changed(old: dict | None, new: dict) -> bool:
@@ -83,7 +155,7 @@ class QuoteBroadcaster:
     """
 
     def __init__(self, min_interval: float = 1 / UPDATES_PER_SECOND,
-                 changed: Callable[[dict | None, dict], bool] = price_changed) -> None:
+                 changed: Callable[[dict | None, dict], bool] = price_changed, keep_history: bool = False) -> None:
         self.min_interval = min_interval
         self.changed = changed  # when an exchange's quote is worth sending
         self.latest: dict[str, dict] = {}  # symbol -> newest snapshot (sent or not yet)
@@ -95,6 +167,9 @@ class QuoteBroadcaster:
         self._subscribers: set[asyncio.Queue[str]] = set()
         self.feeds: list[dict] = []  # latest health of each exchange feed
         self.watched = asyncio.Event()  # set while anyone is subscribed
+        self.crosses = CrossWindow()  # largest crossing per symbol in the past hour (kept across resets)
+        # Each symbol's past hour of bids and asks, for the charts (kept across resets too).
+        self.history = PriceHistory() if keep_history else None
 
     def publish_status(self, feeds: list[dict]) -> None:
         """Send every exchange feed's health. Rare (only on changes), so not rate limited."""
@@ -103,6 +178,9 @@ class QuoteBroadcaster:
 
     def publish(self, snapshot: dict) -> None:
         symbol = snapshot["symbol"]
+        snapshot = {**snapshot, "max_cross": self.crosses.record(snapshot)}
+        if self.history:
+            self.history.record(snapshot)
         self.latest[symbol] = snapshot
         if symbol in self._scheduled:
             return  # a send is already booked; it will use this newer snapshot
@@ -184,6 +262,8 @@ async def event_stream(
     deadline = time.monotonic() + max_seconds
     queue = source.subscribe()
     try:
+        if source.history:  # the past hour for the charts, once (not part of a resync)
+            yield sse(source.history.points, event="history")
         for message in source.initial_messages():
             yield message
         while (remaining := deadline - time.monotonic()) > 0:

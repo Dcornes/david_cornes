@@ -3,6 +3,7 @@ import { Component, computed, inject, OnInit, signal } from '@angular/core';
 import { RouterLink } from '@angular/router';
 import { Direction, FeedState, MarketSnapshot, MarketStream } from '../shared/markets/market-stream';
 import { TimeZonePipe } from '../shared/time-zone.pipe';
+import { PriceChart } from '../shared/markets/price-chart';
 import { SiteNav } from '../site-nav/site-nav';
 
 /** A game on show, from the `games` event; `symbol` is its contract's snapshot. */
@@ -33,7 +34,7 @@ const FEED_LABELS: Record<FeedView, string> = {
  * 53% chance.
  */
 @Component({
-  imports: [DatePipe, DecimalPipe, RouterLink, SiteNav, TimeZonePipe],
+  imports: [DatePipe, DecimalPipe, PriceChart, RouterLink, SiteNav, TimeZonePipe],
   providers: [MarketStream],
   selector: 'app-predictions-page',
   styleUrls: ['../shared/markets/markets.css', './predictions-page.css'],
@@ -88,6 +89,9 @@ export class PredictionsPage implements OnInit {
     }
     return this.cents(String(Number(snapshot.best_bid.price) - Number(snapshot.best_ask.price)));
   }
+
+  /** A chart axis or tooltip price in cents. */
+  protected readonly formatCents = (value: number): string => this.cents(String(value));
 
   protected moveClass(direction: Direction | undefined): string {
     return direction === 1 ? 'up' : direction === -1 ? 'down' : '';
