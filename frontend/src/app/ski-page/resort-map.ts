@@ -3,7 +3,7 @@ import { AfterViewInit, Component, computed, effect, ElementRef, inject, input, 
 import { DomSanitizer, SafeResourceUrl } from '@angular/platform-browser';
 import { RouterLink } from '@angular/router';
 import type * as Mapbox from 'mapbox-gl';
-import { EMPTY, FOG, loadMapbox, MAPBOX_DEM, MAPBOX_PUBLIC_TOKEN, OUTDOORS_STYLE, SATELLITE_ATTRIBUTION, SATELLITE_TILES, SNOWFALL } from '../mapbox';
+import { applyWinterPalette, EMPTY, FOG, loadMapbox, MAPBOX_DEM, MAPBOX_PUBLIC_TOKEN, OUTDOORS_STYLE, SATELLITE_ATTRIBUTION, SATELLITE_TILES, SNOWFALL } from '../mapbox';
 import { HEAT_STOPS, heatLines, HeatGrid, LatLon } from '../heatmap-page/run-heatmap';
 import type { Resort, SnowData, Webcam } from '../snow-page/snow-page';
 import type { SkiResort } from './ski-page';
@@ -134,6 +134,7 @@ export class ResortMap implements AfterViewInit, OnDestroy {
     map.addControl(new ml.FullscreenControl(), 'top-left');
     this.map = map;
     map.on('load', () => {
+      applyWinterPalette(map);
       this.addResortLayers(map);
       this.ready = true;
       this.addMarkers();

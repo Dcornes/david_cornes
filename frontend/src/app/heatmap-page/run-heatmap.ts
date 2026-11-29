@@ -1,6 +1,7 @@
 import { AfterViewInit, Component, effect, ElementRef, input, OnDestroy, signal, viewChild } from '@angular/core';
 import type * as Mapbox from 'mapbox-gl';
 import {
+  applyWinterPalette,
   EMPTY,
   FOG,
   loadMapbox,
@@ -450,6 +451,7 @@ export class RunHeatmap implements AfterViewInit, OnDestroy {
     });
 
     map.on('load', () => {
+      applyWinterPalette(map);
       this.addLayers(map);
       map.setTerrain({ source: 'mapbox-dem', exaggeration: EXAGGERATION });
       map.setFog(FOG);

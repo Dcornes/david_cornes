@@ -30,6 +30,70 @@ export const SNOWFALL: Mapbox.SnowSpecification = {
   vignette: 0,
 };
 
+// --- A winter palette for the Outdoors style: snowy white-blue ground, dark blue-green forest,
+// cool shading and contours. Only the base map's own layers change, so the satellite view (which
+// covers them) and the ski run colours (green, blue, black) stay as they are.
+const FOREST = 'hsla(170, 22%, 40%, 0.55)';
+const SCRUB = 'hsla(180, 15%, 62%, 0.35)';
+const OPEN = 'hsla(210, 25%, 92%, 0.5)'; // grass and fields under snow
+const SNOW_GROUND = 'hsl(210, 30%, 97%)';
+const WINTER_PAINT: [layer: string, property: string, value: unknown][] = [
+  ['land', 'background-color', SNOW_GROUND],
+  ['land-structure-polygon', 'fill-color', SNOW_GROUND],
+  ['land-structure-line', 'line-color', SNOW_GROUND],
+  ['road-pedestrian-polygon-fill', 'fill-color', SNOW_GROUND],
+  [
+    'landcover',
+    'fill-color',
+    ['match', ['get', 'class'], 'wood', FOREST, 'scrub', SCRUB, ['crop', 'grass'], OPEN, 'snow', '#ffffff', 'hsla(190, 15%, 70%, 0.4)'],
+  ],
+  [
+    'landuse',
+    'fill-color',
+    [
+      'match',
+      ['get', 'class'],
+      'wood', FOREST,
+      'scrub', SCRUB,
+      ['agriculture', 'grass'], OPEN,
+      'park', 'hsl(185, 18%, 82%)',
+      'glacier', '#ffffff',
+      'pitch', 'hsl(200, 20%, 86%)',
+      'rock', 'hsla(215, 10%, 78%, 0.6)',
+      'sand', 'hsl(40, 15%, 88%)',
+      'residential', 'hsl(215, 15%, 91%)',
+      'hsl(215, 15%, 87%)',
+    ],
+  ],
+  ['national-park', 'fill-color', 'hsl(185, 20%, 82%)'],
+  ['national-park_tint-band', 'line-color', 'hsl(185, 20%, 78%)'],
+  ['wetland', 'fill-color', 'hsl(195, 25%, 84%)'],
+  ['wetland-pattern', 'fill-color', 'hsl(195, 25%, 84%)'],
+  ['water', 'fill-color', 'hsl(205, 50%, 74%)'],
+  ['waterway', 'line-color', 'hsl(205, 50%, 74%)'],
+  [
+    'hillshade',
+    'fill-color',
+    [
+      'interpolate', ['linear'], ['zoom'],
+      14, ['match', ['get', 'class'], 'shadow', 'hsla(220, 40%, 30%, 0.12)', 'hsla(0, 0%, 100%, 0.3)'],
+      16, ['match', ['get', 'class'], 'shadow', 'hsla(220, 40%, 30%, 0)', 'hsla(0, 0%, 100%, 0)'],
+    ],
+  ],
+  ['contour-line', 'line-color', 'hsl(215, 22%, 45%)'],
+  ['building', 'fill-color', 'hsl(215, 12%, 80%)'],
+  ['building', 'fill-outline-color', 'hsl(215, 12%, 70%)'],
+];
+
+/** Recolour the Outdoors base map for winter (layers it doesn't have are skipped). */
+export function applyWinterPalette(map: Mapbox.Map): void {
+  for (const [layer, property, value] of WINTER_PAINT) {
+    if (map.getLayer(layer)) {
+      map.setPaintProperty(layer, property as never, value as never);
+    }
+  }
+}
+
 let loading: Promise<typeof Mapbox> | undefined;
 
 /**
