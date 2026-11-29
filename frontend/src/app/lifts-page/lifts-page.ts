@@ -48,12 +48,14 @@ export interface MyLaps {
   lifts: MyLift[];
 }
 
-/** A ski route from a lift's top back to its bottom, along mapped runs. */
+/** A ski route from a lift's top back to its bottom, along mapped runs (or the way I ski it). */
 export interface LiftRoute {
   points: LatLon[];
   length_m: number;
   runs: string[];
   difficulty: string | null; // the hardest run's difficulty, when mapped
+  /** 'mine': the way I've skied down, from my Strava laps; 'bowl': straight across a mapped bowl. */
+  source?: 'mine' | 'bowl';
 }
 
 /** What /api/lifts/routes returns, per resort. */

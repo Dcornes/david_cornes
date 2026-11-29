@@ -27,6 +27,7 @@ from pathlib import Path
 import httpx
 
 from .aerialways import NOT_LIFTS, RESORT_BOX, RESORT_CENTERS, name_key, overpass
+from .runs import inside, segment_distance
 
 log = logging.getLogger(__name__)
 
@@ -36,6 +37,7 @@ RETRY_SECONDS = 60 * 60
 BUNDLED = Path(__file__).resolve().parent / "data" / "lift_routes.json"
 JOIN_M = 25  # run ends this close to another run's point are treated as connected
 STATION_M = 120  # how far from a lift's top/bottom a run may start/end
+AREA_POINTS = 40  # a bowl's outline is thinned to this many points for crossing it
 MAX_POINTS = 120  # simplify long routes for the page
 MIN_ROUTE_SHARE = 0.5  # a route shorter than half the lift line is a mapping artifact
 
@@ -66,8 +68,11 @@ class Plane:
         return (lon - self.lon0) * self.kx, (lat - self.lat0) * 110_540
 
 
-def run_graph(runs: list[dict], plane: Plane):
-    """Vertices (lat, lon, x, y, run name, difficulty) and neighbours with distances in meters."""
+def run_graph(runs: list[dict], plane: Plane, areas: list[dict] | None = None):
+    """Vertices (lat, lon, x, y, run name, difficulty) and neighbours with distances in meters.
+
+    `areas` are runs mapped as an outline (bowls, glades) rather than a line: they can be skied
+    across, so each outline point links to the others in a straight line that stays inside it."""
     vertices: list[tuple[float, float, float, float, str, str]] = []
     index: dict[tuple[float, float], int] = {}
     edges: dict[int, list[tuple[int, float]]] = defaultdict(list)
@@ -87,6 +92,43 @@ def run_graph(runs: list[dict], plane: Plane):
             edges[a].append((b, d))
             edges[b].append((a, d))
         ends += [ids[0], ids[-1]]
+
+    line_vertices = len(vertices)
+    for area in areas or []:
+        outline = area["geometry"]
+        if len(outline) > 1 and outline[0] == outline[-1]:
+            outline = outline[:-1]  # closed ways repeat their first point
+        step = max(1, len(outline) // AREA_POINTS)
+        outline = outline[::step]
+        if len(outline) < 3:
+            continue
+        ids = [vertex(p["lat"], p["lon"], area["name"], area["difficulty"]) for p in outline]
+        polygon = [plane.xy(p["lat"], p["lon"]) for p in area["geometry"]]
+        for n, a in enumerate(ids):
+            for b in ids[n + 1:]:
+                (ax, ay), (bx, by) = vertices[a][2:4], vertices[b][2:4]
+                neighbours = abs(ids.index(b) - n) in (1, len(ids) - 1)
+                if neighbours or inside((ax + bx) / 2, (ay + by) / 2, polygon):
+                    d = math.dist((ax, ay), (bx, by))
+                    edges[a].append((b, d))
+                    edges[b].append((a, d))
+        # Line runs that start, end or pass inside the bowl (or along its edge) can be reached
+        # straight across it from its outline.
+        xs, ys = [q[0] for q in polygon], [q[1] for q in polygon]
+        sides = list(zip(polygon, polygon[1:] + polygon[:1]))
+        for v in range(line_vertices):
+            x, y = vertices[v][2:4]
+            if not (min(xs) - JOIN_M <= x <= max(xs) + JOIN_M and min(ys) - JOIN_M <= y <= max(ys) + JOIN_M):
+                continue
+            if not inside(x, y, polygon) and min(segment_distance(x, y, a, b) for a, b in sides) > JOIN_M:
+                continue
+            for a in ids:
+                ax, ay = vertices[a][2:4]
+                if inside((ax + x) / 2, (ay + y) / 2, polygon):
+                    d = math.dist((ax, ay), (x, y))
+                    edges[a].append((v, d))
+                    edges[v].append((a, d))
+        ends += ids  # an outline point near another run joins it, like a run's end
 
     # Join run ends to any nearby vertex on another run (runs don't always share nodes).
     cell = JOIN_M
@@ -145,43 +187,60 @@ def simplify(points: list[list[float]], limit: int = MAX_POINTS) -> list[list[fl
     return [points[round(i * step)] for i in range(limit)]
 
 
+def lift_route(graph, plane: Plane, top: dict, bottom: dict, lift_length: float) -> dict | None:
+    """The shortest way from a lift's top back to its bottom over the graph's runs, or None."""
+    vertices, edges = graph
+    path = shortest_route(vertices, edges, plane.xy(top["lat"], top["lon"]), plane.xy(bottom["lat"], bottom["lon"]))
+    if not path:
+        return None
+    points = [[vertices[i][0], vertices[i][1]] for i in path]
+    length = sum(math.dist(vertices[a][2:4], vertices[b][2:4]) for a, b in zip(path, path[1:]))
+    if length < MIN_ROUTE_SHARE * lift_length:
+        return None
+    names = []
+    for i in path:
+        name = vertices[i][4]
+        if name and (not names or names[-1] != name):
+            names.append(name)
+    levels = [vertices[i][5] for i in path if vertices[i][5] in DIFFICULTY]
+    hardest = max(levels, key=DIFFICULTY.index) if levels else None
+    return {"points": simplify(points), "length_m": round(length), "runs": names,
+            "difficulty": DIFFICULTY_LABELS.get(hardest) if hardest else None}
+
+
 def resort_routes(resort: str, body: dict) -> dict:
     """The resort's lifts, each with its line and (when one is found) a run back to its bottom."""
     lat0, lon0 = RESORT_CENTERS[resort]
     plane = Plane(lat0, lon0)
-    lifts, runs = [], []
+    lifts, runs, areas = [], [], []
     for element in body.get("elements", []):
         tags, geometry = element.get("tags") or {}, element.get("geometry") or []
         if element.get("type") != "way" or len(geometry) < 2:
             continue
         if "aerialway" in tags:
             lifts.append({"name": tags.get("name") or tags.get("ref") or "Unnamed lift", "geometry": geometry})
-        elif tags.get("piste:type") == "downhill" and tags.get("area") != "yes":
-            runs.append({"name": tags.get("piste:name") or tags.get("name") or "", "geometry": geometry,
-                         "difficulty": tags.get("piste:difficulty", "")})
-    vertices, edges = run_graph(runs, plane)
+        elif tags.get("piste:type") == "downhill":
+            run = {"name": tags.get("piste:name") or tags.get("name") or "", "geometry": geometry,
+                   "difficulty": tags.get("piste:difficulty", "")}
+            (areas if tags.get("area") == "yes" else runs).append(run)
+    line_graph = run_graph(runs, plane)
+    # Some terrain is only mapped as bowls (Schlasman's at Bridger: Mundy's Bowl and Slushman's
+    # Ravine). Those are crossed only when the lines give a lift no way down, so routes that
+    # follow mapped runs stay as they are.
+    area_graph = None
 
     result = []
     for lift in lifts:
         bottom, top = lift["geometry"][0], lift["geometry"][-1]
-        path = shortest_route(vertices, edges, plane.xy(top["lat"], top["lon"]), plane.xy(bottom["lat"], bottom["lon"]))
-        route = None
         lift_length = sum(
             math.dist(plane.xy(a["lat"], a["lon"]), plane.xy(b["lat"], b["lon"])) for a, b in zip(lift["geometry"], lift["geometry"][1:])
         )
-        if path:
-            points = [[vertices[i][0], vertices[i][1]] for i in path]
-            length = sum(math.dist(vertices[a][2:4], vertices[b][2:4]) for a, b in zip(path, path[1:]))
-            names = []
-            for i in path:
-                name = vertices[i][4]
-                if name and (not names or names[-1] != name):
-                    names.append(name)
-            levels = [vertices[i][5] for i in path if vertices[i][5] in DIFFICULTY]
-            hardest = max(levels, key=DIFFICULTY.index) if levels else None
-            if length >= MIN_ROUTE_SHARE * lift_length:
-                route = {"points": simplify(points), "length_m": round(length), "runs": names,
-                         "difficulty": DIFFICULTY_LABELS.get(hardest) if hardest else None}
+        route = lift_route(line_graph, plane, top, bottom, lift_length)
+        if route is None and areas:
+            area_graph = area_graph or run_graph(runs, plane, areas)
+            route = lift_route(area_graph, plane, top, bottom, lift_length)
+            if route:
+                route["source"] = "bowl"  # straight across; a way I've skied replaces it when there is one
         result.append({
             "name": lift["name"],
             "key": name_key(lift["name"]),

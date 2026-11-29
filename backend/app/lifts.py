@@ -6,6 +6,7 @@ other sites (and CPU) down, everything is cached:
 - Your Strava days: kept in the database; Strava is checked for new days once a day.
 - Lift and run maps: shipped with the code; OpenStreetMap is asked monthly, or after new ski days.
 - Heatmaps: worked out once per resort and snow threshold until the data changes.
+- Ways down I've skied (for lifts the run map can't route): worked out once until the maps or days change.
 Responses also tell browsers how long they can reuse them.
 """
 
@@ -23,6 +24,7 @@ from lift_vertical.liftblog import fetch_lifts
 from lift_vertical.my_laps import DEFAULT_CACHE, MyLapsCache, run_my_laps_updates
 from lift_vertical.routes import RouteCache, run_route_updates
 from lift_vertical.runs import load_snapshot
+from lift_vertical.skied_routes import with_skied_routes
 
 from app.stored import StoredValue
 
@@ -70,13 +72,28 @@ def my_lap_times(response: Response) -> dict:
     return my_laps.latest
 
 
+_routes_with_mine: dict[tuple, dict] = {}  # (maps, days version) -> maps with my skied routes
+
+
+@functools.cache
+def pistes_snapshot() -> dict:
+    return load_snapshot()
+
+
 @router.get("/routes")
 def lift_routes(response: Response) -> dict:
-    """Each resort's lift lines, and a ski route from each lift's top back to its bottom (from OpenStreetMap)."""
+    """Each resort's lift lines, and a ski route from each lift's top back to its bottom (from
+    OpenStreetMap). Lifts the run map can't route get the way I've skied down instead, from my
+    summed heat (no tracks or dates)."""
     if routes.latest is None:
         raise HTTPException(503, "Lift maps haven't loaded yet; try again in a few minutes.")
+    days = list(my_laps.days.values())
+    key = (id(routes.latest), routes.loaded_at, len(days), sum(len(d.heat or []) for d in days))
+    if key not in _routes_with_mine:
+        _routes_with_mine.clear()  # only the latest is needed
+        _routes_with_mine[key] = with_skied_routes(routes.latest, days, pistes_snapshot(), heatmap.HEAT_CELL_M, RESORT_CENTERS)
     cacheable(response, DAY)
-    return routes.latest
+    return _routes_with_mine[key]
 
 
 snow_history = heatmap.SnowHistory()  # new snow per ski day, kept in the database

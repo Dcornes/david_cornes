@@ -176,6 +176,9 @@
                 <p class="route-runs">
                   <span class="muted">Ski down via</span>
                   {{ route.runs.length ? route.runs.join(' → ') : 'unnamed runs' }}
+                  @if (route.source === 'mine') {
+                    <span class="muted">(the way I ski it, from my Strava laps)</span>
+                  }
                 </p>
               } @else {
                 <p class="route-runs muted">No mapped way back down for this lift.</p>
@@ -183,7 +186,9 @@
               @if (best.osm.route?.difficulty; as level) {
                 <p class="route-level">
                   Hardest run: <strong>{{ level }}</strong>.
-                  <span class="muted">The shortest way down isn't always the easiest; check the trail map and conditions.</span>
+                  @if (best.osm.route?.source !== 'mine') {
+                    <span class="muted">The shortest way down isn't always the easiest; check the trail map and conditions.</span>
+                  }
                 </p>
               }
               @if (p.others.length && showingBest()) {

@@ -47,6 +47,35 @@ def test_routes_much_shorter_than_the_lift_are_dropped() -> None:
     assert lift["route"] is None
 
 
+def test_a_lift_whose_top_is_only_mapped_as_a_bowl_crosses_the_bowl() -> None:
+    # Like Schlasman's: the top sits in a bowl mapped as an outline, and a line run starts at the
+    # bottom, at the bowl's lower edge. The way down crosses the bowl, then takes the line.
+    body = {"elements": [
+        way({"aerialway": "chair_lift", "name": "Schlasman's"}, point(0), point(1000)),
+        way({"piste:type": "downhill", "piste:name": "Mundy's Bowl", "piste:difficulty": "expert", "area": "yes"},
+            point(1010, -100), point(1010, 100), point(300, 100), point(300, -100), point(1010, -100)),
+        way({"piste:type": "downhill", "piste:name": "Pierre's Return", "piste:difficulty": "intermediate"},
+            point(300, 0), point(0, 10)),
+    ]}
+    (lift,) = routes.resort_routes("Bridger Bowl", body)["lifts"]
+    route = lift["route"]
+    assert route is not None
+    assert route["runs"] == ["Mundy's Bowl", "Pierre's Return"]
+    assert 950 <= route["length_m"] <= 1250
+    assert route["difficulty"] == "Expert"
+    assert route["source"] == "bowl"
+
+
+def test_bowls_are_only_crossed_when_the_lines_give_no_way_down() -> None:
+    # The same lift as the first test, with a bowl that would be a shortcut: the lines' route stays.
+    body = {"elements": BODY["elements"] + [
+        way({"piste:type": "downhill", "piste:name": "Shortcut Bowl", "area": "yes"},
+            point(1010, -50), point(1010, 0), point(0, 0), point(0, -50), point(1010, -50)),
+    ]}
+    bridger = routes.resort_routes("Bridger Bowl", body)["lifts"][0]
+    assert bridger["route"]["runs"] == ["Upper Chute", "Lower Chute"]
+
+
 def test_simplify_keeps_the_ends() -> None:
     points = [[float(i), 0.0] for i in range(500)]
     short = routes.simplify(points, 50)
