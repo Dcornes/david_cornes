@@ -51,7 +51,7 @@ def test_big_sky_webcams_are_deduplicated_live_players() -> None:
 def test_big_sky_summary_spans_online_stations() -> None:
     resort = big_sky.build(big_sky.parse_snow(SNOW_PAGE), big_sky.parse_webcams(WEBCAMS_PAGE), NOW)
     assert [(s.label, s.value) for s in resort.summary] == [
-        ("Last 24 hours", "6–9″"), ("Last 7 days", "6–9″"), ("Base depth", "8–17″"),
+        ("Last 24 hours", "6–9″"), ("Last 7 days", "6–9″"), ("Snow depth", "8–17″"), ("Season total", "–"),
     ]
     assert resort.tables[0].rows[1] == ["Liberty Bowl", "Offline", "–", "–", "–", "–", "–"]
     assert resort.featured_webcam == 0
@@ -85,7 +85,8 @@ JH_CAMS = {"webcams": [
 def test_jackson_hole_summary_tables_and_webcams() -> None:
     resort = jackson_hole.build(JH_SNOW, JH_CAMS)
     assert [(s.label, s.value, s.detail) for s in resort.summary] == [
-        ("Last 24 hours", "4″", "Summit"), ("Snow depth", "9″", "Summit"), ("Season total", "23″", "Summit"),
+        ("Last 24 hours", "4″", "Summit"), ("Last 7 days", "–", "Not reported"),
+        ("Snow depth", "9″", "Summit"), ("Season total", "23″", "Summit"),
     ]
     snow, weather = resort.tables
     assert [row[0] for row in snow.rows] == ["Summit", "Mid-mountain"]  # no base readings
@@ -114,7 +115,7 @@ SNOTEL = [{"stationTriplet": "1082:WY:SNTL", "data": [
 def test_grand_targhee_depth_and_changes() -> None:
     resort = grand_targhee.build(SNOTEL)
     assert [(s.label, s.value) for s in resort.summary] == [
-        ("Snow depth", "14″"), ("Depth change", "+6″"), ("Water content", "2.6″"),
+        ("Last 24 hours", "6″"), ("Last 7 days", "8″"), ("Snow depth", "14″"), ("Season total", "–"),
     ]
     current, changes = resort.tables
     assert current.rows[-1] == ["Reading", "Nov 18, 11:00 AM MST"]  # 10:00 PST

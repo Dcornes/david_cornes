@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone, tzinfo
 
 import httpx
 
-from .models import DASH, Resort, Stat, Table, Webcam, degrees_f, inches, local_label, trim
+from .models import DASH, Resort, Stat, Table, Webcam, degrees_f, inches, local_label, trim, standard_summary
 
 API_URL = "https://wcc.sc.egov.usda.gov/awdbRestApi/services/v1/data"
 STATION_PAGE = "https://wcc.sc.egov.usda.gov/nwcc/site?sitenum={number}"
@@ -59,12 +59,12 @@ def build(
         raise RuntimeError(f"No snow depth readings from SNOTEL ({station_name})")
     latest = max(depth)
 
-    summary = [
-        Stat("Snow depth", inches(depth[latest]), elevation),
-        Stat("Depth change", signed_inches(change(depth, 24)), "Last 24 hours"),
-    ]
-    if swe:
-        summary.append(Stat("Water content", inches(swe[max(swe)]), "Snow water equivalent"))
+    def rise(hours: int) -> tuple[str, str] | None:
+        """New snow as the rise in snow depth (a fall, as snow settles or melts, shows as 0″)."""
+        delta = change(depth, hours)
+        return (inches(max(delta, 0.0)), "Rise in snow depth") if delta is not None else None
+
+    summary = standard_summary(rise(24), rise(7 * 24), (inches(depth[latest]), elevation), None)
 
     current = [
         ["Snow depth", inches(depth[latest])],

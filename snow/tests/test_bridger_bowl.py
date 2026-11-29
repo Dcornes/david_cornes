@@ -80,7 +80,8 @@ def test_build_summarises_recent_stations_and_labels_an_old_report() -> None:
 
     # Alpine last reported yesterday, so only Apron counts; last season's report gives no season total.
     assert [(s.label, s.value, s.detail) for s in resort.summary] == [
-        ("New snow", "11.7″", "Apron"), ("Total snow", "11.7″", "Apron"),
+        ("Last 24 hours", "11.7″", "Apron"), ("Last 7 days", "–", "Not reported"),
+        ("Snow depth", "11.7″", "Apron"), ("Season total", "–", "Not reported"),
     ]
     assert resort.featured_webcam == 0 and resort.message is None
     snow, report, weather = resort.tables
@@ -93,7 +94,7 @@ def test_build_summarises_recent_stations_and_labels_an_old_report() -> None:
 def test_current_report_adds_season_total_and_message() -> None:
     report = {**REPORT, "date": "2026-11-18 07:00:00"}
     resort = bridger_bowl.build(run(fetch_stations), report, [], NOW)
-    assert resort.summary[-1].label == "Season total" and resort.message == "That's a wrap!"
+    assert (resort.summary[-1].label, resort.summary[-1].value) == ("Season total", "138″") and resort.message == "That's a wrap!"
     assert resort.featured_webcam is None
 
 

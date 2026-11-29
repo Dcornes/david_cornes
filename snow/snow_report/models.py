@@ -108,3 +108,21 @@ def local_label(time: datetime | None, zone: tzinfo) -> str:
     t = time.astimezone(zone)
     hour = t.hour % 12 or 12
     return f"{t:%b} {t.day}, {hour}:{t:%M} {'AM' if t.hour < 12 else 'PM'} {t.tzname()}"
+
+
+# Every resort's summary has these four stats, in this order, so they line up on the page.
+STANDARD_LABELS = ("Last 24 hours", "Last 7 days", "Snow depth", "Season total")
+NOT_REPORTED = "Not reported"
+
+
+def standard_summary(
+    last_24h: tuple[str, str | None] | None,
+    last_7d: tuple[str, str | None] | None,
+    depth: tuple[str, str | None] | None,
+    season: tuple[str, str | None] | None,
+) -> list[Stat]:
+    """The four standard stats from (value, detail) pairs; a missing one shows a dash."""
+    return [
+        Stat(label, figure[0], figure[1]) if figure and figure[0] != DASH else Stat(label, DASH, NOT_REPORTED)
+        for label, figure in zip(STANDARD_LABELS, (last_24h, last_7d, depth, season))
+    ]

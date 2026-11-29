@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 
 import httpx
 
-from .models import DASH, Resort, Stat, Table, Webcam, inch_range, inches
+from .models import DASH, Resort, Stat, Table, Webcam, inch_range, inches, standard_summary
 
 ID = "big-sky"
 NAME = "Big Sky Resort"
@@ -77,7 +77,10 @@ def build(stations: list[dict], webcams: list[Webcam], now: datetime) -> Resort:
     def across(period: str) -> str:
         return inch_range(s[period] for s in live)
 
-    summary = [Stat(label, across(label)) for label in ("Last 24 hours", "Last 7 days", "Base depth")]
+    summary = standard_summary(
+        (across("Last 24 hours"), "Across stations"), (across("Last 7 days"), "Across stations"),
+        (across("Base depth"), "Base depth"), None,
+    )
     rows = [
         [s["name"]] + ([inches(s[p]) for p in PERIODS.values()] if not s["offline"] else ["Offline"] + [DASH] * (len(PERIODS) - 1))
         for s in stations

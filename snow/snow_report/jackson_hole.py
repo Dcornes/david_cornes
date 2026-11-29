@@ -11,7 +11,7 @@ from datetime import datetime
 
 import httpx
 
-from .models import DASH, Resort, Stat, Table, Webcam, degrees_f, inches, mph
+from .models import DASH, Resort, Stat, Table, Webcam, degrees_f, inches, mph, standard_summary
 
 ID = "jackson-hole"
 NAME = "Jackson Hole"
@@ -47,11 +47,14 @@ def build(snow: dict, cams: dict) -> Resort:
     locations = [(label, report[key]) for key, label in LOCATIONS.items() if report.get(key)]
     summit = report.get("tramSummit") or {}
 
-    summary = [
-        Stat(label, inches(value(summit.get(field))), "Summit")
-        for field, label in (("newSnowLast24H", "Last 24 hours"), ("totalSnowDepth", "Snow depth"), ("seasonTotalSnow", "Season total"))
-        if value(summit.get(field)) is not None
-    ]
+    def summit_figure(field: str) -> tuple[str, str] | None:
+        figure = value(summit.get(field))
+        return (inches(figure), "Summit") if figure is not None else None
+
+    summary = standard_summary(
+        summit_figure("newSnowLast24H"), summit_figure("newSnowLast7D"),
+        summit_figure("totalSnowDepth"), summit_figure("seasonTotalSnow"),
+    )
     snow_rows = [
         [label, *(inches(value(spot.get(field))) for field in SNOW_FIELDS)]
         for label, spot in locations

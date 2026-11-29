@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from .models import DASH, Resort, Stat, Table, Webcam, degrees_f, direction, inches, local_label, mph
+from .models import DASH, Resort, Stat, Table, Webcam, degrees_f, direction, inches, local_label, mph, standard_summary
 
 ID = "bridger-bowl"
 NAME = "Bridger Bowl"
@@ -106,14 +106,15 @@ def build(stations: list[dict], report: dict | None, webcams: list[Webcam], now:
     current_report = report if report and now - report_time <= CURRENT_REPORT else None
 
     # The highest new and total snow among stations reporting now, and where.
-    summary = []
-    for field, label in (("new_snow", "New snow"), ("total_snow", "Total snow")):
+    def top(field: str) -> tuple[str, str] | None:
         measured = [s for s in fresh if s[field] is not None]
-        if measured:
-            top = max(measured, key=lambda s: s[field])
-            summary.append(Stat(label, inches(top[field]), top["name"]))
-    if current_report:
-        summary.append(Stat("Season total", inches(current_report["seasonal_snow"])))
+        if not measured:
+            return None
+        best = max(measured, key=lambda s: s[field])
+        return inches(best[field]), best["name"]
+
+    season = (inches(current_report["seasonal_snow"]), "Ski patrol report") if current_report else None
+    summary = standard_summary(top("new_snow"), None, top("total_snow"), season)
 
     def reading(s: dict) -> str:
         label = local_label(s["time"], ZONE)

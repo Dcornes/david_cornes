@@ -24,7 +24,8 @@ def test_revelstoke_reads_figures_in_centimetres_and_shows_inches() -> None:
     assert figures == {"New Snow": 1, "24 hours": 1, "7 days": 57, "Base Depth": 38, "Season Total": 143}
     resort = revelstoke.build(figures, revelstoke.parse_webcams(WEBCAMS_PAGE), NOW)
     assert [(s.label, s.value, s.detail) for s in resort.summary] == [
-        ("Last 24 hours", "0.4″", "1 cm"), ("Base depth", "15″", "38 cm"), ("Season total", "56.3″", "143 cm"),
+        ("Last 24 hours", "0.4″", "Resort report"), ("Last 7 days", "22.4″", "Resort report"),
+        ("Snow depth", "15″", "Resort report"), ("Season total", "56.3″", "Resort report"),
     ]
     assert resort.tables[0].rows[-1] == ["Season Total", "56.3″", "143 cm"]
 
@@ -59,7 +60,10 @@ def test_palisades_uses_its_snotel_station() -> None:
         {"stationElement": {"elementCode": "WTEQ"}, "values": [{"date": "2026-11-18 10:00", "value": 3.4}]},
     ]}]
     resort = palisades_tahoe.build(data, palisades_tahoe.parse_webcams(PALISADES_PAGE))
-    assert [(s.label, s.value) for s in resort.summary] == [("Snow depth", "22″"), ("Depth change", "-1″"), ("Water content", "3.4″")]
+    # Depth fell an inch (settling), so no new snow; SNOTEL has no season total.
+    assert [(s.label, s.value) for s in resort.summary] == [
+        ("Last 24 hours", "0″"), ("Last 7 days", "–"), ("Snow depth", "22″"), ("Season total", "–"),  # one day of readings: no 7-day figure
+    ]
     assert resort.webcams[resort.featured_webcam].name == "Siberia"
     assert resort.tables[0].rows[-1] == ["Reading", "Nov 18, 10:00 AM PST"]
     assert "Palisades Tahoe station" in resort.source

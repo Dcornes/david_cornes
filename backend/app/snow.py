@@ -27,7 +27,7 @@ async def fetch(previous: dict | None) -> dict | None:
     return cache.latest if succeeded else None
 
 
-report = StoredValue("snow_report", MAX_AGE, fetch)
+report = StoredValue("snow_report_v3", MAX_AGE, fetch)  # v3: the standard four-stat summary
 
 router = APIRouter(prefix="/api/snow", tags=["snow"])
 

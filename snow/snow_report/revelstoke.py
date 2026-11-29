@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 
 import httpx
 
-from .models import DASH, Resort, Stat, Table, Webcam, number, trim
+from .models import DASH, Resort, Stat, Table, Webcam, number, trim, standard_summary
 
 ID = "revelstoke"
 NAME = "Revelstoke"
@@ -67,13 +67,11 @@ def parse_webcams(page: str) -> list[Webcam]:
 
 
 def build(figures: dict[str, float | None], webcams: list[Webcam], now: datetime) -> Resort:
-    def stat(label: str, key: str) -> Stat | None:
-        if figures.get(key) is None:
-            return None
-        inch, cm = from_cm(figures[key])
-        return Stat(label, inch, cm)
+    def figure(key: str) -> tuple[str, str] | None:
+        # Inches in the summary (like every resort); the centimetres stay in the table below.
+        return (from_cm(figures[key])[0], "Resort report") if figures.get(key) is not None else None
 
-    summary = [s for s in (stat("Last 24 hours", "24 hours"), stat("Base depth", "Base Depth"), stat("Season total", "Season Total")) if s]
+    summary = standard_summary(figure("24 hours"), figure("7 days"), figure("Base Depth"), figure("Season Total"))
     rows = [[key, *from_cm(cm)] for key, cm in figures.items()]
     names = [w.name for w in webcams]
     return Resort(
