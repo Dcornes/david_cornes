@@ -3,7 +3,7 @@ import { AfterViewInit, Component, computed, effect, ElementRef, inject, input, 
 import { DomSanitizer, SafeResourceUrl } from '@angular/platform-browser';
 import { RouterLink } from '@angular/router';
 import type * as Mapbox from 'mapbox-gl';
-import { MAPBOX_PUBLIC_TOKEN } from '../env.generated';
+import { EMPTY, FOG, loadMapbox, MAPBOX_DEM, MAPBOX_PUBLIC_TOKEN, OUTDOORS_STYLE, SATELLITE_ATTRIBUTION, SATELLITE_TILES, SNOWFALL } from '../mapbox';
 import { HEAT_STOPS, heatLines, HeatGrid, LatLon } from '../heatmap-page/run-heatmap';
 import type { Resort, SnowData, Webcam } from '../snow-page/snow-page';
 import type { SkiResort } from './ski-page';
@@ -38,20 +38,9 @@ function cellPoints(grid: HeatGrid): LatLon[] {
   return grid.cells.map(([x, y]) => [lat0 + ((y + 0.5) * grid.cell_m) / 110_540, lon0 + ((x + 0.5) * grid.cell_m) / kx]);
 }
 
-/** The point `height × tan(pitch)` metres beyond `center` in the direction the camera faces. */
-export function aimPast(center: { lng: number; lat: number }, height: number, pitch: number, bearing: number): [number, number] {
-  const distance = height * Math.tan((pitch * Math.PI) / 180);
-  const b = (bearing * Math.PI) / 180;
-  const north = distance * Math.cos(b);
-  const east = distance * Math.sin(b);
-  return [center.lng + east / (111_320 * Math.cos((center.lat * Math.PI) / 180)), center.lat + north / 110_540];
-}
 const MAX_3D_ZOOM = 13.8;
 const CAMERA_ICON =
   '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>';
-/** Mapbox Outdoors: terrain shading, contours, and ski runs and lifts drawn in. */
-const BASE_STYLE = 'mapbox://styles/mapbox/outdoors-v12';
-const EMPTY: GeoJSON.FeatureCollection = { type: 'FeatureCollection', features: [] };
 // Room for the labels, which sit to the right of each marker.
 const OVERVIEW_PADDING = { top: 70, bottom: 80, left: 60, right: 230 };
 /** Resorts whose label goes on the left, so close neighbours don't overlap (Targhee by Jackson, Big Sky by Bridger). */
@@ -126,16 +115,12 @@ export class ResortMap implements AfterViewInit, OnDestroy {
     if (!MAPBOX_PUBLIC_TOKEN) {
       return; // no token at build time: the map stays empty
     }
-    // The CSP build, with its worker served as a separate file (public/, copied from the package):
-    // the regular build makes its worker from its own source, which the site's minifier breaks.
-    const module = await import('mapbox-gl/dist/mapbox-gl-csp.js');
-    const ml = ((module as unknown as { default?: typeof Mapbox }).default ?? module) as typeof Mapbox;
-    (ml as unknown as { workerUrl: string }).workerUrl = '/mapbox-gl-csp-worker.js';
+    const ml = await loadMapbox();
     this.mapbox = ml;
     const map = new ml.Map({
       container: this.element().nativeElement,
       accessToken: MAPBOX_PUBLIC_TOKEN,
-      style: BASE_STYLE,
+      style: OUTDOORS_STYLE,
       center: [-113, 45],
       zoom: 4,
       maxZoom: 16,
@@ -161,15 +146,8 @@ export class ResortMap implements AfterViewInit, OnDestroy {
 
   /** My layers on top of the Outdoors style: snowy satellite, the heat, lifts and run names. */
   private addResortLayers(map: Mapbox.Map): void {
-    map.addSource('mapbox-dem', { type: 'raster-dem', url: 'mapbox://mapbox.mapbox-terrain-dem-v1', tileSize: 512, maxzoom: 14 });
-    // Esri imagery: Mapbox Satellite tiles were refused (429) on this account when tried.
-    map.addSource('satellite', {
-      type: 'raster',
-      tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'],
-      tileSize: 256,
-      maxzoom: 18,
-      attribution: 'Imagery &copy; Esri, Maxar, Earthstar Geographics, and the GIS User Community',
-    });
+    map.addSource('mapbox-dem', { type: 'raster-dem', url: MAPBOX_DEM, tileSize: 512, maxzoom: 14 });
+    map.addSource('satellite', { type: 'raster', tiles: [SATELLITE_TILES], tileSize: 256, maxzoom: 18, attribution: SATELLITE_ATTRIBUTION });
     for (const id of ['heat', 'lifts', 'runs']) {
       map.addSource(id, { type: 'geojson', data: EMPTY });
     }
@@ -357,8 +335,8 @@ export class ResortMap implements AfterViewInit, OnDestroy {
     this.markers.forEach((m) => (m.marker.getElement().style.display = 'none')); // out of the way in 3D
     map.setTerrain({ source: 'mapbox-dem', exaggeration: 1.3 });
     // Haze towards the horizon and a light snowfall in the 3D view.
-    map.setFog({ range: [1, 12], color: '#f4f7fb', 'horizon-blend': 0.08, 'high-color': '#b9cbe3', 'space-color': '#dde6f2' });
-    map.setSnow({ density: 0.35, intensity: 0.6, 'center-thinning': 0.3, opacity: 0.8, 'flake-size': 0.7, vignette: 0 });
+    map.setFog(FOG);
+    map.setSnow(SNOWFALL);
     this.heatNote.set(null);
     const name = encodeURIComponent(resort.name);
     const flip = (points: LatLon[]) => points.map(([lat, lon]) => [lon, lat]);
@@ -418,22 +396,13 @@ export class ResortMap implements AfterViewInit, OnDestroy {
     }
     const bounds = new ml.LngLatBounds();
     points.forEach(([lat, lon]) => bounds.extend([lon, lat]));
-    // The zoom that fits the whole ski area, then pulled back: the mountain stands well above the
-    // flat map the fit assumes, so a tilted camera at that zoom would sit in the slope.
-    const camera = map.cameraForBounds(bounds, { padding: 40, bearing });
-    const zoom = Math.min((camera?.zoom ?? 13) - 0.1, MAX_3D_ZOOM);
+    // The zoom that fits the whole ski area seen from straight above (Mapbox otherwise fits the
+    // tilted view, much further out), pulled back a little so the peaks clear the top.
+    const camera = map.cameraForBounds(bounds, { padding: 40, bearing, pitch: 0 });
+    const zoom = Math.min((camera?.zoom ?? 13) - 0.3, MAX_3D_ZOOM);
     // Centred in the space left of the card.
     const center = bounds.getCenter();
     map.flyTo({ center, zoom, pitch: PITCH_3D, bearing, padding: this.cardPadding(), duration: 2500 });
-    // The camera aims at sea level, but the resort stands thousands of feet up, so it shows up
-    // nearer than the aim (towards the bottom of the view). Once the terrain has loaded, aim past
-    // it by height × tan(tilt), along the view, so the resort itself sits in the middle.
-    map.once('idle', () => {
-      const height = map.queryTerrainElevation(center);
-      if (this.flown() && height) {
-        map.easeTo({ center: aimPast(center, height, PITCH_3D, bearing), duration: 900 });
-      }
-    });
   }
 
   /** Keep the resort clear of the card, which covers the right side of the map on wide screens. */

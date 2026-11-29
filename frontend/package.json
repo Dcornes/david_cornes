@@ -24,7 +24,6 @@
     "@angular/router": "^22.2.0",
     "leaflet": "^1.9.4",
     "mapbox-gl": "^3.36.0",
-    "maplibre-gl": "^4.7.1",
     "rxjs": "~7.8.0",
     "tslib": "^2.3.0"
   },

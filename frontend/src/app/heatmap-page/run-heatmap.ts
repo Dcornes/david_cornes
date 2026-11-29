@@ -1,5 +1,16 @@
 import { AfterViewInit, Component, effect, ElementRef, input, OnDestroy, signal, viewChild } from '@angular/core';
-import type * as MapLibre from 'maplibre-gl';
+import type * as Mapbox from 'mapbox-gl';
+import {
+  EMPTY,
+  FOG,
+  loadMapbox,
+  MAPBOX_DEM,
+  MAPBOX_PUBLIC_TOKEN,
+  OUTDOORS_STYLE,
+  SATELLITE_ATTRIBUTION,
+  SATELLITE_TILES,
+  SNOWFALL,
+} from '../mapbox';
 
 export type LatLon = [number, number];
 
@@ -139,14 +150,12 @@ const MAX_3D_FRAME_ZOOM = 15;
 const FOCUS_WIDTH: Record<View, [number, number]> = { '2d': [9, 4.5], '3d': [16, 8] };
 const EXAGGERATION = 1.3;
 
-const TERRAIN_TILES = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png';
-const SATELLITE_TILES = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
 
 /**
  * A 3D Strava-style heatmap: a map or satellite imagery on terrain (tilted, looking up the
  * mountain), with where I skied laid over it, redder the more often. Runs (faint, hover for name
  * and count) and lifts (dotted) give context. Drag to pan; right-drag or Ctrl-drag to tilt and turn.
- * MapLibre loads only when the map is shown.
+ * On Mapbox (Outdoors style and terrain), which loads only when the map is shown.
  */
 @Component({
   selector: 'app-run-heatmap',
@@ -204,7 +213,7 @@ const SATELLITE_TILES = 'https://server.arcgisonline.com/ArcGIS/rest/services/Wo
     .hint {
       position: absolute;
       left: 0.6rem;
-      bottom: 0.6rem;
+      bottom: 2.4rem; /* above the Mapbox logo */
       padding: 0.2rem 0.5rem;
       border-radius: 4px;
       background: rgb(255 255 255 / 0.8);
@@ -213,7 +222,7 @@ const SATELLITE_TILES = 'https://server.arcgisonline.com/ArcGIS/rest/services/Wo
       pointer-events: none;
     }
 
-    :host ::ng-deep .maplibregl-popup-content {
+    :host ::ng-deep .mapboxgl-popup-content {
       padding: 0.4rem 0.6rem;
       font: inherit;
       font-size: 0.8125rem;
@@ -277,8 +286,8 @@ export class RunHeatmap implements AfterViewInit, OnDestroy {
   protected readonly view = signal<View>('3d');
 
   private readonly element = viewChild.required<ElementRef<HTMLDivElement>>('map');
-  private maplibre?: typeof MapLibre;
-  private map?: MapLibre.Map;
+  private mapbox?: typeof Mapbox;
+  private map?: Mapbox.Map;
   private ready = false;
   private framed = false;
 
@@ -301,7 +310,7 @@ export class RunHeatmap implements AfterViewInit, OnDestroy {
       return;
     }
     const flip = (points: LatLon[]) => points.map(([lat, lon]) => [lon, lat]);
-    (map.getSource('focus') as MapLibre.GeoJSONSource).setData({
+    (map.getSource('focus') as Mapbox.GeoJSONSource).setData({
       type: 'FeatureCollection',
       features: (pieces ?? []).map((piece) => ({
         type: 'Feature',
@@ -324,7 +333,7 @@ export class RunHeatmap implements AfterViewInit, OnDestroy {
     }
     let [a, b] = [points[0], points[points.length - 1]];
     const [ha, hb] = [map.queryTerrainElevation([a[1], a[0]]), map.queryTerrainElevation([b[1], b[0]])];
-    if (ha === null || hb === null) {
+    if (ha == null || hb == null) {
       return null;
     }
     if (ha > hb) {
@@ -347,7 +356,7 @@ export class RunHeatmap implements AfterViewInit, OnDestroy {
             { type: 'Feature', properties: { kind: 'lift', name: lap.lift }, geometry: { type: 'LineString', coordinates: flip(lap.line) } },
           ]
         : [];
-    (map.getSource('lap') as MapLibre.GeoJSONSource).setData({ type: 'FeatureCollection', features });
+    (map.getSource('lap') as Mapbox.GeoJSONSource).setData({ type: 'FeatureCollection', features });
     if (lap && this.frameLap()) {
       this.frame([...lap.line, ...lap.route], 1); // a zoom level out, for context
       this.framed = true;
@@ -359,18 +368,9 @@ export class RunHeatmap implements AfterViewInit, OnDestroy {
     const map = this.map;
     if (map && this.ready) {
       const satellite = basemap === 'satellite';
-      map.setLayoutProperty('osm', 'visibility', satellite ? 'none' : 'visible');
-      map.setLayoutProperty('satellite', 'visibility', satellite ? 'visible' : 'none');
-      map.setLayoutProperty('snow', 'visibility', satellite ? 'visible' : 'none');
-      // Snowy relief on the imagery: stronger shading, blue-grey shadows, white highlights.
-      map.setPaintProperty('shade', 'hillshade-exaggeration', satellite ? 0.55 : 0.35);
-      map.setPaintProperty('shade', 'hillshade-shadow-color', satellite ? '#52607a' : '#3b3b3b');
-      map.setPaintProperty('shade', 'hillshade-highlight-color', satellite ? '#ffffff' : '#ffffff');
-      map.setPaintProperty('shade', 'hillshade-accent-color', satellite ? '#6b7a94' : '#000000');
-      // Runs and lifts in dark slate so they show on the white.
-      map.setPaintProperty('run-lines', 'line-color', satellite ? '#3f4d66' : '#5f5f5f');
-      map.setPaintProperty('run-lines', 'line-opacity', satellite ? 0.35 : 0.45);
-      map.setPaintProperty('lifts', 'line-color', satellite ? '#26303f' : '#2f2f2f');
+      for (const id of ['satellite', 'snow', 'shade', 'run-areas', 'run-lines']) {
+        map.setLayoutProperty(id, 'visibility', satellite ? 'visible' : 'none');
+      }
     }
   }
 
@@ -385,12 +385,14 @@ export class RunHeatmap implements AfterViewInit, OnDestroy {
     map.setPaintProperty('focus-line', 'line-width', FOCUS_WIDTH[view][1]);
     if (view === '3d') {
       map.setMaxPitch(80);
-      map.setTerrain({ source: 'terrain', exaggeration: EXAGGERATION });
+      map.setTerrain({ source: 'mapbox-dem', exaggeration: EXAGGERATION });
+      map.setSnow(SNOWFALL);
       map.dragRotate.enable();
       map.touchZoomRotate.enableRotation();
       map.easeTo({ pitch: PITCH_3D, bearing: this.bearing(), duration: 800 });
     } else {
       map.setTerrain(null);
+      map.setSnow(null);
       map.dragRotate.disable();
       map.touchZoomRotate.disableRotation();
       map.easeTo({ pitch: 0, bearing: 0, duration: 800 });
@@ -403,164 +405,27 @@ export class RunHeatmap implements AfterViewInit, OnDestroy {
   }
 
   async ngAfterViewInit(): Promise<void> {
-    const module = await import('maplibre-gl');
-    const ml = ((module as unknown as { default?: typeof MapLibre }).default ?? module) as typeof MapLibre;
-    this.maplibre = ml;
+    if (!MAPBOX_PUBLIC_TOKEN) {
+      return; // no token at build time: the map stays empty
+    }
+    const ml = await loadMapbox();
+    this.mapbox = ml;
     const [lat, lon] = this.runs()[0]?.points[0] ?? [45.28, -111.4];
     const map = new ml.Map({
       container: this.element().nativeElement,
+      accessToken: MAPBOX_PUBLIC_TOKEN,
+      style: OUTDOORS_STYLE,
       center: [lon, lat],
       zoom: 13,
       pitch: PITCH_3D,
       bearing: this.bearing(),
       maxPitch: 80,
       maxZoom: 16, // closer, the 10 m grid would show
+      projection: 'mercator',
       scrollZoom: true, // the mouse wheel zooms
-      attributionControl: { compact: true },
-      style: {
-        version: 8,
-        sources: {
-          osm: {
-            type: 'raster',
-            tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'],
-            tileSize: 256,
-            maxzoom: 19,
-            attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
-          },
-          satellite: {
-            type: 'raster',
-            tiles: [SATELLITE_TILES],
-            tileSize: 256,
-            maxzoom: 18,
-            attribution: 'Imagery &copy; Esri, Maxar, Earthstar Geographics, and the GIS User Community',
-          },
-          // Separate sources for the terrain and its shading (MapLibre advises not sharing one).
-          terrain: {
-            type: 'raster-dem',
-            tiles: [TERRAIN_TILES],
-            encoding: 'terrarium',
-            tileSize: 256,
-            maxzoom: 15,
-            attribution: 'Terrain: Mapzen, AWS Open Data',
-          },
-          shade: { type: 'raster-dem', tiles: [TERRAIN_TILES], encoding: 'terrarium', tileSize: 256, maxzoom: 15 },
-          heat: { type: 'geojson', data: { type: 'FeatureCollection', features: [] } },
-          runs: { type: 'geojson', data: { type: 'FeatureCollection', features: [] } },
-          snow: {
-            type: 'geojson',
-            data: {
-              type: 'Feature',
-              properties: {},
-              geometry: { type: 'Polygon', coordinates: [[[-180, -85], [180, -85], [180, 85], [-180, 85], [-180, -85]]] },
-            },
-          },
-          lifts: { type: 'geojson', data: { type: 'FeatureCollection', features: [] } },
-          lap: { type: 'geojson', data: { type: 'FeatureCollection', features: [] } },
-          focus: { type: 'geojson', data: { type: 'FeatureCollection', features: [] } },
-        },
-        layers: [
-          { id: 'osm', type: 'raster', source: 'osm', paint: { 'raster-saturation': -0.25, 'raster-opacity': 0.9 } },
-          // The imagery is mostly summer, so it's made to look snowy: grey and bright, under a thin
-          // bluish-white veil, with cool shading. Forest stays darker, like trees in snow.
-          {
-            id: 'satellite',
-            type: 'raster',
-            source: 'satellite',
-            layout: { visibility: 'none' },
-            paint: { 'raster-saturation': -0.95, 'raster-brightness-min': 0.55, 'raster-contrast': 0.35 },
-          },
-          {
-            id: 'snow',
-            type: 'fill',
-            source: 'snow',
-            layout: { visibility: 'none' },
-            paint: { 'fill-color': '#eef4fc', 'fill-opacity': 0.3 },
-          },
-          {
-            id: 'shade',
-            type: 'hillshade',
-            source: 'shade',
-            paint: { 'hillshade-exaggeration': 0.35, 'hillshade-shadow-color': '#3b3b3b' },
-          },
-          {
-            id: 'run-areas',
-            type: 'fill',
-            source: 'runs',
-            filter: ['==', ['get', 'area'], true],
-            paint: { 'fill-color': '#7a7a7a', 'fill-opacity': 0.06 },
-          },
-          {
-            id: 'run-lines',
-            type: 'line',
-            source: 'runs',
-            filter: ['==', ['get', 'area'], false],
-            paint: { 'line-color': '#5f5f5f', 'line-width': 1, 'line-opacity': 0.45 },
-          },
-          // The heat as short rounded segments between neighbouring cells, coloured by heat with the
-          // hottest on top; about a cell wide at every zoom and softened at the edges.
-          {
-            id: 'heat',
-            type: 'line',
-            source: 'heat',
-            layout: { 'line-cap': 'round', 'line-join': 'round', 'line-sort-key': ['get', 'level'] },
-            paint: {
-              'line-color': ['interpolate', ['linear'], ['get', 'level'], ...HEAT_STOPS.flat()],
-              'line-width': ['interpolate', ['exponential', 2], ['zoom'], 11, 1.5, 13, 2.2, 14, 3, 15, 4.5, 16, 6.5],
-              'line-blur': ['interpolate', ['linear'], ['zoom'], 11, 0.5, 15, 1.5, 16, 2.5],
-              'line-opacity': 0.9,
-            },
-          },
-          {
-            id: 'lifts',
-            type: 'line',
-            source: 'lifts',
-            paint: { 'line-color': '#2f2f2f', 'line-width': 1.5, 'line-dasharray': [1, 2], 'line-opacity': 0.85 },
-          },
-          // The best lap: its lift solid and the way back down dashed, in blue (apart from the heat).
-          // A run picked in the table: a white casing with a bright line, above the heat.
-          {
-            id: 'focus-casing',
-            type: 'line',
-            source: 'focus',
-            layout: { 'line-cap': 'round', 'line-join': 'round' },
-            paint: { 'line-color': '#ffffff', 'line-width': FOCUS_WIDTH['3d'][0], 'line-opacity': 0.95 },
-          },
-          {
-            id: 'focus-line',
-            type: 'line',
-            source: 'focus',
-            layout: { 'line-cap': 'round', 'line-join': 'round' },
-            // Riding up (a lift) in grey, skiing down in purple.
-            paint: { 'line-color': ['case', ['get', 'uphill'], '#6b7280', '#7c3aed'], 'line-width': FOCUS_WIDTH['3d'][1] },
-          },
-          {
-            id: 'lap-route',
-            type: 'line',
-            source: 'lap',
-            filter: ['==', ['get', 'kind'], 'route'],
-            layout: { 'line-cap': 'round', 'line-join': 'round' },
-            paint: { 'line-color': '#1f5fa8', 'line-width': 3.5, 'line-dasharray': [2, 1.5], 'line-opacity': 0.95 },
-          },
-          {
-            id: 'lap-lift',
-            type: 'line',
-            source: 'lap',
-            filter: ['==', ['get', 'kind'], 'lift'],
-            layout: { 'line-cap': 'round' },
-            paint: { 'line-color': '#1f5fa8', 'line-width': 4.5 },
-          },
-          // Invisible wide lines to make thin runs easy to hover.
-          {
-            id: 'run-hover',
-            type: 'line',
-            source: 'runs',
-            filter: ['==', ['get', 'area'], false],
-            paint: { 'line-color': '#000', 'line-width': 10, 'line-opacity': 0 },
-          },
-        ],
-        terrain: { source: 'terrain', exaggeration: EXAGGERATION },
-      },
+      attributionControl: false,
     });
+    map.addControl(new ml.AttributionControl({ compact: true }));
     map.addControl(new ml.NavigationControl({ visualizePitch: true }), 'top-left');
     map.addControl(new ml.FullscreenControl(), 'top-left');
     this.map = map;
@@ -585,6 +450,10 @@ export class RunHeatmap implements AfterViewInit, OnDestroy {
     });
 
     map.on('load', () => {
+      this.addLayers(map);
+      map.setTerrain({ source: 'mapbox-dem', exaggeration: EXAGGERATION });
+      map.setFog(FOG);
+      map.setSnow(SNOWFALL);
       this.ready = true;
       this.setBasemap(this.basemap());
       if (this.view() === '2d') {
@@ -598,6 +467,126 @@ export class RunHeatmap implements AfterViewInit, OnDestroy {
     });
   }
 
+  /** My sources and layers over the Outdoors style. */
+  private addLayers(map: Mapbox.Map): void {
+    map.addSource('mapbox-dem', { type: 'raster-dem', url: MAPBOX_DEM, tileSize: 512, maxzoom: 14 });
+    map.addSource('satellite', { type: 'raster', tiles: [SATELLITE_TILES], tileSize: 256, maxzoom: 18, attribution: SATELLITE_ATTRIBUTION });
+    map.addSource('snow', {
+      type: 'geojson',
+      data: {
+        type: 'Feature',
+        properties: {},
+        geometry: { type: 'Polygon', coordinates: [[[-180, -85], [180, -85], [180, 85], [-180, 85], [-180, -85]]] },
+      },
+    });
+    for (const id of ['heat', 'runs', 'lifts', 'lap', 'focus']) {
+      map.addSource(id, { type: 'geojson', data: EMPTY });
+    }
+    const layers: Mapbox.LayerSpecification[] = [
+      // The imagery is mostly summer, so it's made to look snowy: grey and bright, under a thin
+      // bluish-white veil, with cool shading. Forest stays darker, like trees in snow.
+      {
+        id: 'satellite',
+        type: 'raster',
+        source: 'satellite',
+        layout: { visibility: 'none' },
+        paint: { 'raster-saturation': -0.95, 'raster-brightness-min': 0.55, 'raster-contrast': 0.35 },
+      },
+      { id: 'snow', type: 'fill', source: 'snow', layout: { visibility: 'none' }, paint: { 'fill-color': '#eef4fc', 'fill-opacity': 0.3 } },
+      {
+        id: 'shade',
+        type: 'hillshade',
+        source: 'mapbox-dem',
+        layout: { visibility: 'none' },
+        paint: {
+          'hillshade-exaggeration': 0.55,
+          'hillshade-shadow-color': '#52607a',
+          'hillshade-highlight-color': '#ffffff',
+          'hillshade-accent-color': '#6b7a94',
+        },
+      },
+      // My run shapes, for the satellite view (Outdoors draws the runs itself on the map).
+      {
+        id: 'run-areas',
+        type: 'fill',
+        source: 'runs',
+        filter: ['==', ['get', 'area'], true],
+        layout: { visibility: 'none' },
+        paint: { 'fill-color': '#7a7a7a', 'fill-opacity': 0.06 },
+      },
+      {
+        id: 'run-lines',
+        type: 'line',
+        source: 'runs',
+        filter: ['==', ['get', 'area'], false],
+        layout: { visibility: 'none' },
+        paint: { 'line-color': '#3f4d66', 'line-width': 1, 'line-opacity': 0.35 },
+      },
+      // The heat as short rounded segments between neighbouring cells, coloured by heat with the
+      // hottest on top; about a cell wide at every zoom and softened at the edges.
+      {
+        id: 'heat',
+        type: 'line',
+        source: 'heat',
+        layout: { 'line-cap': 'round', 'line-join': 'round', 'line-sort-key': ['get', 'level'] },
+        paint: {
+          'line-color': ['interpolate', ['linear'], ['get', 'level'], ...HEAT_STOPS.flat()] as Mapbox.ExpressionSpecification,
+          'line-width': ['interpolate', ['exponential', 2], ['zoom'], 11, 1.5, 13, 2.2, 14, 3, 15, 4.5, 16, 6.5],
+          'line-blur': ['interpolate', ['linear'], ['zoom'], 11, 0.5, 15, 1.5, 16, 2.5],
+          'line-opacity': 0.9,
+        },
+      },
+      {
+        id: 'lifts',
+        type: 'line',
+        source: 'lifts',
+        paint: { 'line-color': '#26303f', 'line-width': 1.5, 'line-dasharray': [1, 2], 'line-opacity': 0.85 },
+      },
+      // A run or lift picked in the table: a white casing with a bright line, above the heat.
+      {
+        id: 'focus-casing',
+        type: 'line',
+        source: 'focus',
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: { 'line-color': '#ffffff', 'line-width': FOCUS_WIDTH['3d'][0], 'line-opacity': 0.95 },
+      },
+      {
+        id: 'focus-line',
+        type: 'line',
+        source: 'focus',
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        // Riding up (a lift) in grey, skiing down in purple.
+        paint: { 'line-color': ['case', ['get', 'uphill'], '#6b7280', '#7c3aed'], 'line-width': FOCUS_WIDTH['3d'][1] },
+      },
+      // The best lap: its lift solid and the way back down dashed, in blue (apart from the heat).
+      {
+        id: 'lap-route',
+        type: 'line',
+        source: 'lap',
+        filter: ['==', ['get', 'kind'], 'route'],
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: { 'line-color': '#1f5fa8', 'line-width': 3.5, 'line-dasharray': [2, 1.5], 'line-opacity': 0.95 },
+      },
+      {
+        id: 'lap-lift',
+        type: 'line',
+        source: 'lap',
+        filter: ['==', ['get', 'kind'], 'lift'],
+        layout: { 'line-cap': 'round' },
+        paint: { 'line-color': '#1f5fa8', 'line-width': 4.5 },
+      },
+      // Invisible wide lines to make thin runs easy to hover.
+      {
+        id: 'run-hover',
+        type: 'line',
+        source: 'runs',
+        filter: ['==', ['get', 'area'], false],
+        paint: { 'line-color': '#000', 'line-width': 10, 'line-opacity': 0 },
+      },
+    ];
+    layers.forEach((layer) => map.addLayer(layer));
+  }
+
   ngOnDestroy(): void {
     this.map?.remove();
   }
@@ -608,7 +597,7 @@ export class RunHeatmap implements AfterViewInit, OnDestroy {
       return; // not loaded yet; the load handler sets them
     }
     const flip = (points: LatLon[]) => points.map(([lat, lon]) => [lon, lat]);
-    (map.getSource('runs') as MapLibre.GeoJSONSource).setData({
+    (map.getSource('runs') as Mapbox.GeoJSONSource).setData({
       type: 'FeatureCollection',
       features: runs.map((run) => ({
         type: 'Feature',
@@ -618,7 +607,7 @@ export class RunHeatmap implements AfterViewInit, OnDestroy {
           : { type: 'LineString', coordinates: flip(run.points) },
       })),
     });
-    (map.getSource('lifts') as MapLibre.GeoJSONSource).setData({
+    (map.getSource('lifts') as Mapbox.GeoJSONSource).setData({
       type: 'FeatureCollection',
       features: lifts.map((lift) => ({
         type: 'Feature',
@@ -641,7 +630,7 @@ export class RunHeatmap implements AfterViewInit, OnDestroy {
       return;
     }
     const points = heat ? heatPoints(heat) : [];
-    (map.getSource('heat') as MapLibre.GeoJSONSource).setData({ type: 'FeatureCollection', features: heat ? heatLines(heat) : [] });
+    (map.getSource('heat') as Mapbox.GeoJSONSource).setData({ type: 'FeatureCollection', features: heat ? heatLines(heat) : [] });
     if (points.length && !this.framed) {
       this.frame(points.map((p) => [p.lonLat[1], p.lonLat[0]]));
       this.framed = true;
@@ -651,17 +640,18 @@ export class RunHeatmap implements AfterViewInit, OnDestroy {
   /** Fit these points in a tilted view looking up the mountain. */
   private frame(points: LatLon[], zoomOut = 0, bearing = this.bearing()): void {
     const map = this.map;
-    const ml = this.maplibre;
+    const ml = this.mapbox;
     if (!map || !ml || !points.length) {
       return;
     }
     const bounds = new ml.LngLatBounds();
     points.forEach(([lat, lon]) => bounds.extend([lon, lat]));
-    const camera = map.cameraForBounds(bounds, { padding: 40, bearing: this.view() === '2d' ? 0 : bearing });
+    // Fitted flat (pitch 0), as the zoom below expects: Mapbox otherwise fits the tilted view, much further out.
+    const camera = map.cameraForBounds(bounds, { padding: 40, bearing: this.view() === '2d' ? 0 : bearing, pitch: 0 });
     if (camera) {
       const flat = this.view() === '2d';
       // In 3D, lines drawn on the terrain turn thin past zoom 15 (the terrain tiles' most detailed level).
-      const zoom = Math.min((camera.zoom ?? 13) + (flat ? 0.1 : -0.25) - zoomOut, flat ? 16 : MAX_3D_FRAME_ZOOM);
+      const zoom = Math.min((camera.zoom ?? 13) + (flat ? 0.1 : 0.5) - zoomOut, flat ? 16 : MAX_3D_FRAME_ZOOM);
       map.jumpTo({ ...camera, zoom, pitch: flat ? 0 : PITCH_3D, bearing: flat ? 0 : bearing });
     }
   }
