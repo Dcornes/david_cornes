@@ -4,7 +4,9 @@ WORKDIR /frontend
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
 COPY frontend/ ./
-RUN npm run build
+# The public Mapbox token (pk.…) for the maps; Render passes service variables as build args.
+ARG MAPBOX_PUBLIC_TOKEN
+RUN MAPBOX_PUBLIC_TOKEN=$MAPBOX_PUBLIC_TOKEN npm run build
 
 # --- Run FastAPI, serving the API and the built frontend ---
 FROM python:3.12-slim

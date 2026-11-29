@@ -2,7 +2,8 @@ import { DatePipe, DecimalPipe } from '@angular/common';
 import { AfterViewInit, Component, computed, effect, ElementRef, inject, input, OnDestroy, output, signal, viewChild } from '@angular/core';
 import { DomSanitizer, SafeResourceUrl } from '@angular/platform-browser';
 import { RouterLink } from '@angular/router';
-import type * as MapLibre from 'maplibre-gl';
+import type * as Mapbox from 'mapbox-gl';
+import { MAPBOX_PUBLIC_TOKEN } from '../env.generated';
 import { HEAT_STOPS, heatLines, HeatGrid, LatLon } from '../heatmap-page/run-heatmap';
 import type { Resort, SnowData, Webcam } from '../snow-page/snow-page';
 import type { SkiResort } from './ski-page';
@@ -48,8 +49,9 @@ export function aimPast(center: { lng: number; lat: number }, height: number, pi
 const MAX_3D_ZOOM = 13.8;
 const CAMERA_ICON =
   '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>';
-const TERRAIN_TILES = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png';
-const SATELLITE_TILES = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
+/** Mapbox Outdoors: terrain shading, contours, and ski runs and lifts drawn in. */
+const BASE_STYLE = 'mapbox://styles/mapbox/outdoors-v12';
+const EMPTY: GeoJSON.FeatureCollection = { type: 'FeatureCollection', features: [] };
 // Room for the labels, which sit to the right of each marker.
 const OVERVIEW_PADDING = { top: 70, bottom: 80, left: 60, right: 230 };
 /** Resorts whose label goes on the left, so close neighbours don't overlap (Targhee by Jackson, Big Sky by Bridger). */
@@ -58,7 +60,7 @@ const LABEL_LEFT = new Set(['grand-targhee', 'big-sky']);
 /**
  * The Ski Stats map view: every resort on one map, marked with its latest new snow. Selecting
  * one opens a card with today's snow, the last 7 days and its live cam; "Fly in" flies into
- * the mountain in 3D with my powder heat map and the lifts.
+ * the mountain in 3D with my powder heat map and the lifts, on Mapbox (Outdoors style and terrain).
  */
 @Component({
   imports: [DatePipe, DecimalPipe, RouterLink],
@@ -89,10 +91,10 @@ export class ResortMap implements AfterViewInit, OnDestroy {
   protected readonly week = computed(() => (this.selected() ? this.recent()[this.selected()!] : undefined));
   protected readonly weekMax = computed(() => Math.max(1, ...(this.week()?.days ?? []).map((d) => d.inches ?? 0)));
 
-  private maplibre?: typeof MapLibre;
-  private map?: MapLibre.Map;
+  private mapbox?: typeof Mapbox;
+  private map?: Mapbox.Map;
   private ready = false;
-  private markers = new Map<string, { marker: MapLibre.Marker; label: HTMLElement; dot: HTMLElement }>();
+  private markers = new Map<string, { marker: Mapbox.Marker; label: HTMLElement; dot: HTMLElement }>();
   private embeds = new Map<string, SafeResourceUrl>();
   private shownSlug: string | null | undefined = undefined; // the resort the map last moved to
 
@@ -121,113 +123,116 @@ export class ResortMap implements AfterViewInit, OnDestroy {
     for (const r of this.resorts()) {
       void this.loadRecent(r.slug);
     }
-    const module = await import('maplibre-gl');
-    const ml = ((module as unknown as { default?: typeof MapLibre }).default ?? module) as typeof MapLibre;
-    this.maplibre = ml;
+    if (!MAPBOX_PUBLIC_TOKEN) {
+      return; // no token at build time: the map stays empty
+    }
+    // The CSP build, with its worker served as a separate file (public/, copied from the package):
+    // the regular build makes its worker from its own source, which the site's minifier breaks.
+    const module = await import('mapbox-gl/dist/mapbox-gl-csp.js');
+    const ml = ((module as unknown as { default?: typeof Mapbox }).default ?? module) as typeof Mapbox;
+    (ml as unknown as { workerUrl: string }).workerUrl = '/mapbox-gl-csp-worker.js';
+    this.mapbox = ml;
     const map = new ml.Map({
       container: this.element().nativeElement,
+      accessToken: MAPBOX_PUBLIC_TOKEN,
+      style: BASE_STYLE,
       center: [-113, 45],
       zoom: 4,
       maxZoom: 16,
       maxPitch: 75,
+      projection: 'mercator',
       scrollZoom: true, // the mouse wheel zooms
-      attributionControl: { compact: true },
-      style: {
-        version: 8,
-        // Fonts for the run names, served by the site (public/fonts; Open Sans, Apache 2.0).
-        glyphs: `${location.origin}/fonts/{fontstack}/{range}.pbf`,
-        sources: {
-          osm: {
-            type: 'raster',
-            tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'],
-            tileSize: 256,
-            maxzoom: 19,
-            attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
-          },
-          satellite: {
-            type: 'raster',
-            tiles: [SATELLITE_TILES],
-            tileSize: 256,
-            maxzoom: 18,
-            attribution: 'Imagery &copy; Esri, Maxar, Earthstar Geographics, and the GIS User Community',
-          },
-          terrain: {
-            type: 'raster-dem',
-            tiles: [TERRAIN_TILES],
-            encoding: 'terrarium',
-            tileSize: 256,
-            maxzoom: 15,
-            attribution: 'Terrain: Mapzen, AWS Open Data',
-          },
-          shade: { type: 'raster-dem', tiles: [TERRAIN_TILES], encoding: 'terrarium', tileSize: 256, maxzoom: 15 },
-          heat: { type: 'geojson', data: { type: 'FeatureCollection', features: [] } },
-          lifts: { type: 'geojson', data: { type: 'FeatureCollection', features: [] } },
-          runs: { type: 'geojson', data: { type: 'FeatureCollection', features: [] } },
-        },
-        layers: [
-          { id: 'osm', type: 'raster', source: 'osm', paint: { 'raster-saturation': -0.25, 'raster-opacity': 0.9 } },
-          {
-            id: 'satellite',
-            type: 'raster',
-            source: 'satellite',
-            layout: { visibility: 'none' },
-            paint: { 'raster-saturation': -0.95, 'raster-brightness-min': 0.55, 'raster-contrast': 0.35 },
-          },
-          { id: 'shade', type: 'hillshade', source: 'shade', paint: { 'hillshade-exaggeration': 0.35 } },
-          {
-            id: 'run-lines',
-            type: 'line',
-            source: 'runs',
-            filter: ['==', ['get', 'area'], false],
-            paint: { 'line-color': '#5f5f5f', 'line-width': 1, 'line-opacity': 0.4 },
-          },
-          {
-            id: 'heat',
-            type: 'line',
-            source: 'heat',
-            layout: { 'line-cap': 'round', 'line-join': 'round', 'line-sort-key': ['get', 'level'] },
-            paint: {
-              'line-color': ['interpolate', ['linear'], ['get', 'level'], ...HEAT_STOPS.flat()],
-              'line-width': ['interpolate', ['exponential', 2], ['zoom'], 11, 1.5, 13, 2.2, 14, 3, 15, 4.5, 16, 6.5],
-              'line-blur': ['interpolate', ['linear'], ['zoom'], 11, 0.5, 15, 1.5, 16, 2.5],
-              'line-opacity': 0.9,
-            },
-          },
-          {
-            id: 'lifts',
-            type: 'line',
-            source: 'lifts',
-            paint: { 'line-color': '#2f2f2f', 'line-width': 1.5, 'line-dasharray': [1, 2], 'line-opacity': 0.85 },
-          },
-          // Run names along the runs (named ones only), readable on the map and on satellite.
-          {
-            id: 'run-names',
-            type: 'symbol',
-            source: 'runs',
-            filter: ['all', ['==', ['get', 'area'], false], ['!=', ['get', 'name'], 'Unnamed run']],
-            layout: {
-              'symbol-placement': 'line',
-              'text-field': ['get', 'name'],
-              'text-font': ['Open Sans Semibold'],
-              'text-size': ['interpolate', ['linear'], ['zoom'], 11, 10, 15, 13],
-              'text-max-angle': 40,
-              'symbol-spacing': 300,
-            },
-            paint: { 'text-color': '#1f2a37', 'text-halo-color': '#ffffff', 'text-halo-width': 1.6 },
-          },
-        ],
-      },
+      attributionControl: false,
     });
+    map.addControl(new ml.AttributionControl({ compact: true }));
     map.addControl(new ml.NavigationControl({ visualizePitch: true }), 'top-left');
     map.addControl(new ml.FullscreenControl(), 'top-left');
     this.map = map;
     map.on('load', () => {
+      this.addResortLayers(map);
       this.ready = true;
       this.addMarkers();
       this.paintMarkers(this.recent(), this.snow());
       this.setLayerVisibility(this.showHeat(), this.showLifts(), this.satellite());
       this.shownSlug = this.selected();
       this.goTo(this.selected(), false);
+    });
+  }
+
+  /** My layers on top of the Outdoors style: snowy satellite, the heat, lifts and run names. */
+  private addResortLayers(map: Mapbox.Map): void {
+    map.addSource('mapbox-dem', { type: 'raster-dem', url: 'mapbox://mapbox.mapbox-terrain-dem-v1', tileSize: 512, maxzoom: 14 });
+    // Esri imagery: Mapbox Satellite tiles were refused (429) on this account when tried.
+    map.addSource('satellite', {
+      type: 'raster',
+      tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'],
+      tileSize: 256,
+      maxzoom: 18,
+      attribution: 'Imagery &copy; Esri, Maxar, Earthstar Geographics, and the GIS User Community',
+    });
+    for (const id of ['heat', 'lifts', 'runs']) {
+      map.addSource(id, { type: 'geojson', data: EMPTY });
+    }
+    // The imagery is mostly summer, so it's made to look snowy: grey and bright, with cool shading.
+    map.addLayer({
+      id: 'satellite',
+      type: 'raster',
+      source: 'satellite',
+      layout: { visibility: 'none' },
+      paint: { 'raster-saturation': -0.95, 'raster-brightness-min': 0.55, 'raster-contrast': 0.35 },
+    });
+    map.addLayer({
+      id: 'shade',
+      type: 'hillshade',
+      source: 'mapbox-dem',
+      layout: { visibility: 'none' },
+      paint: {
+        'hillshade-exaggeration': 0.55,
+        'hillshade-shadow-color': '#52607a',
+        'hillshade-highlight-color': '#ffffff',
+        'hillshade-accent-color': '#6b7a94',
+      },
+    });
+    map.addLayer({
+      id: 'run-lines',
+      type: 'line',
+      source: 'runs',
+      filter: ['==', ['get', 'area'], false],
+      paint: { 'line-color': '#5f5f5f', 'line-width': 1, 'line-opacity': 0.4 },
+    });
+    map.addLayer({
+      id: 'heat',
+      type: 'line',
+      source: 'heat',
+      layout: { 'line-cap': 'round', 'line-join': 'round', 'line-sort-key': ['get', 'level'] },
+      paint: {
+        'line-color': ['interpolate', ['linear'], ['get', 'level'], ...HEAT_STOPS.flat()] as Mapbox.ExpressionSpecification,
+        'line-width': ['interpolate', ['exponential', 2], ['zoom'], 11, 1.5, 13, 2.2, 14, 3, 15, 4.5, 16, 6.5],
+        'line-blur': ['interpolate', ['linear'], ['zoom'], 11, 0.5, 15, 1.5, 16, 2.5],
+        'line-opacity': 0.9,
+      },
+    });
+    map.addLayer({
+      id: 'lifts',
+      type: 'line',
+      source: 'lifts',
+      paint: { 'line-color': '#2f2f2f', 'line-width': 1.5, 'line-dasharray': [1, 2], 'line-opacity': 0.85 },
+    });
+    // Run names along the runs (named ones only), readable on the map and on satellite.
+    map.addLayer({
+      id: 'run-names',
+      type: 'symbol',
+      source: 'runs',
+      filter: ['all', ['==', ['get', 'area'], false], ['!=', ['get', 'name'], 'Unnamed run']],
+      layout: {
+        'symbol-placement': 'line',
+        'text-field': ['get', 'name'],
+        'text-font': ['DIN Pro Medium', 'Arial Unicode MS Regular'],
+        'text-size': ['interpolate', ['linear'], ['zoom'], 11, 10, 15, 13],
+        'text-max-angle': 40,
+        'symbol-spacing': 300,
+      },
+      paint: { 'text-color': '#1f2a37', 'text-halo-color': '#ffffff', 'text-halo-width': 1.6 },
     });
   }
 
@@ -259,7 +264,7 @@ export class ResortMap implements AfterViewInit, OnDestroy {
   }
 
   private addMarkers(): void {
-    const ml = this.maplibre!;
+    const ml = this.mapbox!;
     for (const r of this.resorts()) {
       const el = document.createElement('button');
       el.type = 'button';
@@ -321,7 +326,7 @@ export class ResortMap implements AfterViewInit, OnDestroy {
   /** Frame every resort, or the chosen one from a little way out. */
   private goTo(slug: string | null, animate = true): void {
     const map = this.map;
-    const ml = this.maplibre;
+    const ml = this.mapbox;
     if (!map || !ml || !this.ready) {
       return;
     }
@@ -329,6 +334,7 @@ export class ResortMap implements AfterViewInit, OnDestroy {
     this.markers.forEach((m) => (m.marker.getElement().style.display = ''));
     this.clearResortLayers();
     map.setTerrain(null);
+    map.setSnow(null);
     const resort = this.resorts().find((r) => r.slug === slug);
     if (resort) {
       map.flyTo({ center: [resort.center[1], resort.center[0]], zoom: 10, pitch: 0, bearing: 0, animate, duration: 1500, padding: this.cardPadding() });
@@ -349,7 +355,10 @@ export class ResortMap implements AfterViewInit, OnDestroy {
     }
     this.flown.set(true);
     this.markers.forEach((m) => (m.marker.getElement().style.display = 'none')); // out of the way in 3D
-    map.setTerrain({ source: 'terrain', exaggeration: 1.3 });
+    map.setTerrain({ source: 'mapbox-dem', exaggeration: 1.3 });
+    // Haze towards the horizon and a light snowfall in the 3D view.
+    map.setFog({ range: [1, 12], color: '#f4f7fb', 'horizon-blend': 0.08, 'high-color': '#b9cbe3', 'space-color': '#dde6f2' });
+    map.setSnow({ density: 0.35, intensity: 0.6, 'center-thinning': 0.3, opacity: 0.8, 'flake-size': 0.7, vignette: 0 });
     this.heatNote.set(null);
     const name = encodeURIComponent(resort.name);
     const flip = (points: LatLon[]) => points.map(([lat, lon]) => [lon, lat]);
@@ -360,7 +369,7 @@ export class ResortMap implements AfterViewInit, OnDestroy {
       if (runs.ok && this.flown()) {
         const data: { lifts: { name: string; line: LatLon[] }[]; runs: { name: string; area: boolean; points: LatLon[] }[] } =
           await runs.json();
-        (map.getSource('lifts') as MapLibre.GeoJSONSource).setData({
+        (map.getSource('lifts') as Mapbox.GeoJSONSource).setData({
           type: 'FeatureCollection',
           features: data.lifts.map((l) => ({
             type: 'Feature',
@@ -368,7 +377,7 @@ export class ResortMap implements AfterViewInit, OnDestroy {
             geometry: { type: 'LineString', coordinates: flip(l.line) },
           })),
         });
-        (map.getSource('runs') as MapLibre.GeoJSONSource).setData({
+        (map.getSource('runs') as Mapbox.GeoJSONSource).setData({
           type: 'FeatureCollection',
           features: data.runs.map((r) => ({
             type: 'Feature',
@@ -387,7 +396,7 @@ export class ResortMap implements AfterViewInit, OnDestroy {
         }
         if (this.flown()) {
           const grid = heat.heat as HeatGrid;
-          (map.getSource('heat') as MapLibre.GeoJSONSource).setData({ type: 'FeatureCollection', features: heatLines(grid) });
+          (map.getSource('heat') as Mapbox.GeoJSONSource).setData({ type: 'FeatureCollection', features: heatLines(grid) });
           this.heatNote.set(note);
           heatPoints = cellPoints(grid);
         }
@@ -403,7 +412,7 @@ export class ResortMap implements AfterViewInit, OnDestroy {
 
   private frameResort(points: LatLon[], bearing: number): void {
     const map = this.map;
-    const ml = this.maplibre;
+    const ml = this.mapbox;
     if (!map || !ml || !points.length) {
       return;
     }
@@ -412,7 +421,7 @@ export class ResortMap implements AfterViewInit, OnDestroy {
     // The zoom that fits the whole ski area, then pulled back: the mountain stands well above the
     // flat map the fit assumes, so a tilted camera at that zoom would sit in the slope.
     const camera = map.cameraForBounds(bounds, { padding: 40, bearing });
-    const zoom = Math.min((camera?.zoom ?? 13) - 0.7, MAX_3D_ZOOM);
+    const zoom = Math.min((camera?.zoom ?? 13) - 0.1, MAX_3D_ZOOM);
     // Centred in the space left of the card.
     const center = bounds.getCenter();
     map.flyTo({ center, zoom, pitch: PITCH_3D, bearing, padding: this.cardPadding(), duration: 2500 });
@@ -443,7 +452,7 @@ export class ResortMap implements AfterViewInit, OnDestroy {
       return;
     }
     for (const id of ['heat', 'lifts', 'runs']) {
-      (map.getSource(id) as MapLibre.GeoJSONSource).setData({ type: 'FeatureCollection', features: [] });
+      (map.getSource(id) as Mapbox.GeoJSONSource).setData(EMPTY);
     }
   }
 
@@ -454,9 +463,10 @@ export class ResortMap implements AfterViewInit, OnDestroy {
     }
     map.setLayoutProperty('heat', 'visibility', heat ? 'visible' : 'none');
     map.setLayoutProperty('lifts', 'visibility', lifts ? 'visible' : 'none');
-    map.setLayoutProperty('run-names', 'visibility', this.showNames() ? 'visible' : 'none');
-    map.setLayoutProperty('osm', 'visibility', satellite ? 'none' : 'visible');
+    // On the map, Outdoors names the runs itself; mine are for the satellite view.
+    map.setLayoutProperty('run-names', 'visibility', this.showNames() && satellite ? 'visible' : 'none');
     map.setLayoutProperty('satellite', 'visibility', satellite ? 'visible' : 'none');
+    map.setLayoutProperty('shade', 'visibility', satellite ? 'visible' : 'none');
   }
 
   /** Which webcam the card shows (index into the resort's webcams); starts at the featured one. */

@@ -25,3 +25,6 @@ Thumbs.db
 # Python packaging (created by pip install -e)
 *.egg-info/
 build/
+
+# Generated from frontend/.env by scripts/write-env.mjs
+frontend/src/app/env.generated.ts

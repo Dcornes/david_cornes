@@ -22,12 +22,18 @@
               {
                 "glob": "**/*",
                 "input": "public"
+              },
+              {
+                "glob": "mapbox-gl-csp-worker.js",
+                "input": "node_modules/mapbox-gl/dist",
+                "output": "/"
               }
             ],
-            "allowedCommonJsDependencies": ["leaflet", "maplibre-gl"],
+            "allowedCommonJsDependencies": ["leaflet", "maplibre-gl", "mapbox-gl"],
             "styles": [
               "node_modules/leaflet/dist/leaflet.css",
               "node_modules/maplibre-gl/dist/maplibre-gl.css",
+              "node_modules/mapbox-gl/dist/mapbox-gl.css",
               "src/styles.css"
             ]
           },
