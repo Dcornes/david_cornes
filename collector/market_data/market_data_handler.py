@@ -9,6 +9,7 @@ Run from the collector/ directory:
 import argparse
 import asyncio
 import logging
+import time
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -111,8 +112,10 @@ EXCHANGE_NAMES = {
 }
 
 # connecting: first connection, no quotes yet; live: quotes arriving;
-# reconnecting: the feed stopped and will be retried; stopped: it won't be retried.
-FeedState = Literal["connecting", "live", "reconnecting", "stopped"]
+# quiet: connected, but no quote message at all for a while (judged by our clock, from every
+# message, not just price changes); reconnecting: the feed stopped and will be retried;
+# stopped: it won't be retried.
+FeedState = Literal["connecting", "live", "quiet", "reconnecting", "stopped"]
 
 
 @dataclass(frozen=True)
@@ -207,6 +210,8 @@ class MarketDataHandler:
 
     RECONNECT_MIN_SECONDS = 5
     RECONNECT_MAX_SECONDS = 60
+    QUIET_AFTER_SECONDS = 60  # a live feed with no quote message for this long is quiet
+    QUIET_CHECK_SECONDS = 10
 
     def __init__(
         self,
@@ -225,6 +230,7 @@ class MarketDataHandler:
         self._shown: dict[str, tuple] = {}  # prices last sent per symbol
         self.on_status = on_status
         self._status = {name: FeedStatus(EXCHANGE_NAMES.get(name, name), "connecting") for name in self.streams}
+        self._last_message: dict[str, float] = {}  # feed -> time.monotonic() of its newest quote message
 
     def statuses(self) -> list[FeedStatus]:
         """Current health of every exchange's feed."""
@@ -276,7 +282,24 @@ class MarketDataHandler:
 
     async def run(self) -> None:
         """Stream from every exchange at once until cancelled (Ctrl+C)."""
-        await asyncio.gather(*(self._consume(name, stream) for name, stream in self.streams.items()))
+        watcher = asyncio.create_task(self._watch_quiet())
+        try:
+            await asyncio.gather(*(self._consume(name, stream) for name, stream in self.streams.items()))
+        finally:
+            watcher.cancel()  # the feeds are done (or cancelled): stop watching for quiet ones
+
+    def check_quiet(self, now: float | None = None) -> None:
+        """Mark live feeds with no quote message for QUIET_AFTER_SECONDS as quiet."""
+        now = time.monotonic() if now is None else now
+        for name, status in self._status.items():
+            last = self._last_message.get(name)
+            if status.state == "live" and last is not None and now - last >= self.QUIET_AFTER_SECONDS:
+                self._set_status(name, "quiet")
+
+    async def _watch_quiet(self) -> None:
+        while True:
+            await asyncio.sleep(self.QUIET_CHECK_SECONDS)
+            self.check_quiet()
 
     async def _consume(self, name: str, stream: Stream) -> None:
         """Feed one exchange's quotes into the handler. A failing exchange doesn't stop the others."""
@@ -285,6 +308,7 @@ class MarketDataHandler:
             exchanges_seen: set[str] = set()
             try:
                 async for quote in stream(*self.symbols):
+                    self._last_message[name] = time.monotonic()  # every message counts, price change or not
                     if self._status[name].state != "live":
                         self._set_status(name, "live")
                     exchanges_seen.add(quote.exchange)

@@ -208,3 +208,18 @@ def test_snapshot_lists_exchanges_alphabetically_ignoring_case() -> None:
         h.on_quote(quote(exchange, "100", "101"))
     names = [q["exchange"] for q in h.snapshot("BTC-USDT").to_dict()["exchanges"]]
     assert names == ["Binance.US", "bitFlyer", "BTC Markets", "OKX"]
+
+
+def test_feed_goes_quiet_only_when_no_messages_arrive(monkeypatch) -> None:
+    import time as _time
+
+    changes = []
+    h = MarketDataHandler(["BTC-USDT"], streams={"okx": None}, on_update=lambda s: None, on_status=changes.append)
+    h._set_status("okx", "live")
+    now = _time.monotonic()
+    h._last_message["okx"] = now - 30
+    h.check_quiet(now)
+    assert h.statuses()[0].state == "live"  # messages 30 s ago: still live
+    h._last_message["okx"] = now - 61
+    h.check_quiet(now)
+    assert h.statuses()[0].state == "quiet"

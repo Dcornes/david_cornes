@@ -50,7 +50,8 @@ export interface PriceMoves {
 /** paused: the server ended the stream after two hours; it stays closed until resume(). */
 export type StreamStatus = 'connecting' | 'live' | 'reconnecting' | 'paused';
 
-export type FeedState = 'connecting' | 'live' | 'reconnecting' | 'stopped';
+/** quiet: connected, but the server has had no message from the exchange for a minute. */
+export type FeedState = 'connecting' | 'live' | 'quiet' | 'reconnecting' | 'stopped';
 
 /** Health of one exchange's feed on the server, sent as a `status` event. */
 export interface FeedStatus {

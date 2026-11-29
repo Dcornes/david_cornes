@@ -250,10 +250,19 @@ describe('MarketsPage', () => {
     expect(page.querySelectorAll('.market').length).toBe(0);
   });
 
-  it('marks a live feed quiet when its last quote is over a minute old', () => {
+  it('stays live while connected even if prices have not changed for a while', () => {
     FakeEventSource.last.open();
     FakeEventSource.last.sendStatus([feed('OKX', 'live')]);
+    // The last price change was two minutes ago (or the viewer's clock is off): still live.
     push({ ...ETH, exchanges: [{ ...quote('OKX', '1', '2'), timestamp: new Date(Date.now() - 120_000).toISOString() }] });
+
+    expect(page.querySelector('.feeds li')!.className).toBe('live');
+  });
+
+  it('shows a feed as quiet when the server says so', () => {
+    FakeEventSource.last.open();
+    FakeEventSource.last.sendStatus([feed('OKX', 'quiet')]);
+    fixture.detectChanges();
 
     const row = page.querySelector('.feeds li')!;
     expect(row.className).toBe('quiet');

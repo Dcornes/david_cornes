@@ -1,19 +1,20 @@
 import { DatePipe } from '@angular/common';
-import { Component, computed, DestroyRef, inject, OnInit, signal } from '@angular/core';
+import { Component, computed, inject, OnInit, signal } from '@angular/core';
 import { RouterLink } from '@angular/router';
 import { SiteNav } from '../site-nav/site-nav';
 import { Direction, FeedState, MarketSnapshot, MarketStream } from './market-stream';
 import { TimeZonePipe } from './time-zone.pipe';
 import { withoutConverted } from './without-converted';
 
-/** A live feed with no new quote for this long is shown as quiet. */
-const QUIET_AFTER_MS = 60_000;
-
 /** Where the viewer's "show converted prices" choice is remembered (this browser only). */
 const SHOW_CONVERTED_KEY = 'markets.showConverted';
 
-/** quiet: connected but no recent quotes; unknown: we've lost our own connection to the server. */
-type FeedView = FeedState | 'quiet' | 'unknown';
+/**
+ * The server judges each feed (including "quiet": no message from the exchange for a minute,
+ * timed by its own clock, counting messages whose prices didn't change). unknown: we've lost
+ * our own connection to the server, so we can't say.
+ */
+type FeedView = FeedState | 'unknown';
 
 const FEED_LABELS: Record<FeedView, string> = {
   connecting: 'Connecting…',
@@ -42,27 +43,15 @@ export class MarketsPage implements OnInit {
     this.showConverted() ? this.market.snapshots() : this.market.snapshots().map(withoutConverted),
   );
 
-  /** Ticks every few seconds so a feed that goes quiet is noticed. */
-  private readonly now = signal(Date.now());
-
   /** One row per exchange for the status section. */
   protected readonly feedRows = computed(() => {
     const connected = this.market.status() === 'live';
-    const now = this.now();
     return this.market.feeds().map((feed) => {
       const lastUpdate = this.market.lastUpdates()[feed.exchange];
-      let view: FeedView = connected ? feed.state : 'unknown';
-      if (view === 'live' && lastUpdate !== undefined && now - lastUpdate > QUIET_AFTER_MS) {
-        view = 'quiet';
-      }
+      const view: FeedView = connected ? feed.state : 'unknown';
       return { ...feed, view, label: FEED_LABELS[view], lastUpdate };
     });
   });
-
-  constructor() {
-    const timer = setInterval(() => this.now.set(Date.now()), 5_000);
-    inject(DestroyRef).onDestroy(() => clearInterval(timer));
-  }
 
   ngOnInit(): void {
     this.market.connect();
