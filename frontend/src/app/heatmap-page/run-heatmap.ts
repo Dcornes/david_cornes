@@ -255,6 +255,8 @@ export class RunHeatmap implements AfterViewInit, OnDestroy {
   /** Which way the camera looks (degrees from north): west, up the mountain, by default. */
   readonly bearing = input(-100);
   readonly bestLap = input<BestLap | null>(null);
+  /** A run picked in the table: highlighted, and the map zooms to it. Its pieces, as point lists. */
+  readonly focus = input<LatLon[][] | null>(null);
   readonly showHeat = input(true);
   readonly showLap = input(true);
   /** Frame the best lap (with the mountain around it) rather than the runs or heat. */
@@ -272,12 +274,28 @@ export class RunHeatmap implements AfterViewInit, OnDestroy {
     effect(() => this.setRuns(this.runs(), this.counts(), this.lifts()));
     effect(() => this.setHeat(this.heat()));
     effect(() => this.setLap(this.bestLap(), this.showLap()));
+    effect(() => this.setFocus(this.focus()));
     effect(() => {
       const visible = this.showHeat();
       if (this.map && this.ready) {
         this.map.setLayoutProperty('heat', 'visibility', visible ? 'visible' : 'none');
       }
     });
+  }
+
+  private setFocus(pieces: LatLon[][] | null): void {
+    const map = this.map;
+    if (!map || !this.ready) {
+      return;
+    }
+    const flip = (points: LatLon[]) => points.map(([lat, lon]) => [lon, lat]);
+    (map.getSource('focus') as MapLibre.GeoJSONSource).setData({
+      type: 'FeatureCollection',
+      features: (pieces ?? []).map((points) => ({ type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: flip(points) } })),
+    });
+    if (pieces?.length) {
+      this.frame(pieces.flat()); // the whole run in view
+    }
   }
 
   private setLap(lap: BestLap | null, visible: boolean): void {
@@ -400,6 +418,7 @@ export class RunHeatmap implements AfterViewInit, OnDestroy {
           },
           lifts: { type: 'geojson', data: { type: 'FeatureCollection', features: [] } },
           lap: { type: 'geojson', data: { type: 'FeatureCollection', features: [] } },
+          focus: { type: 'geojson', data: { type: 'FeatureCollection', features: [] } },
         },
         layers: [
           { id: 'osm', type: 'raster', source: 'osm', paint: { 'raster-saturation': -0.25, 'raster-opacity': 0.9 } },
@@ -460,6 +479,21 @@ export class RunHeatmap implements AfterViewInit, OnDestroy {
             paint: { 'line-color': '#2f2f2f', 'line-width': 1.5, 'line-dasharray': [1, 2], 'line-opacity': 0.85 },
           },
           // The best lap: its lift solid and the way back down dashed, in blue (apart from the heat).
+          // A run picked in the table: a white casing with a bright line, above the heat.
+          {
+            id: 'focus-casing',
+            type: 'line',
+            source: 'focus',
+            layout: { 'line-cap': 'round', 'line-join': 'round' },
+            paint: { 'line-color': '#ffffff', 'line-width': 9, 'line-opacity': 0.95 },
+          },
+          {
+            id: 'focus-line',
+            type: 'line',
+            source: 'focus',
+            layout: { 'line-cap': 'round', 'line-join': 'round' },
+            paint: { 'line-color': '#7c3aed', 'line-width': 4.5 },
+          },
           {
             id: 'lap-route',
             type: 'line',
@@ -520,6 +554,7 @@ export class RunHeatmap implements AfterViewInit, OnDestroy {
       this.setRuns(this.runs(), this.counts(), this.lifts());
       this.setHeat(this.heat());
       this.setLap(this.bestLap(), this.showLap());
+      this.setFocus(this.focus());
       map.setLayoutProperty('heat', 'visibility', this.showHeat() ? 'visible' : 'none');
     });
   }

@@ -84,6 +84,22 @@ export class HeatmapPage implements OnInit {
   protected readonly error = signal<string | null>(null);
   protected readonly loading = signal(false);
   protected readonly showAll = signal(false);
+  /** The run picked in the table (by name), shown highlighted on the map. */
+  protected readonly focusRun = signal<string | null>(null);
+  /** Every mapped piece of the picked run. */
+  protected readonly focusPieces = computed(() => {
+    const name = this.focusRun();
+    const pieces = name ? (this.shapes()?.runs ?? []).filter((r) => r.name === name && !r.area).map((r) => r.points) : [];
+    return pieces.length ? pieces : null;
+  });
+
+  /** Pick a run in the table (or the same one again to clear it), and bring the map into view. */
+  protected pickRun(name: string): void {
+    this.focusRun.set(this.focusRun() === name ? null : name);
+    if (this.focusRun()) {
+      document.querySelector('.map-figure')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }
   /** Set when none of my days here reached the default, so the slider started at 0 instead. */
   protected readonly lowered = signal(false);
   private firstHeat = true;

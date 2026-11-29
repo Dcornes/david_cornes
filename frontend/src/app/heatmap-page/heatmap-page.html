@@ -115,6 +115,7 @@
           [bestLap]="bestLap()"
           [showHeat]="showHeat() && heatAvailable()"
           [showLap]="showLap()"
+          [focus]="focusPieces()"
           [label]="(heatAvailable() ? 'Heat map of where I skied at ' : 'Map of ') + s.resort"
         />
         <figcaption class="legend">
@@ -137,6 +138,7 @@
 
     @if (table().length) {
       <h3 class="table-heading">Most-skied runs at {{ minSnow() }}″+</h3>
+      <p class="muted table-hint">Select a run to see it on the map{{ focusRun() ? ' (select it again to clear)' : '' }}.</p>
       <div class="table-wrap">
         <table>
           <thead>
@@ -148,10 +150,12 @@
           </thead>
           <tbody>
             @for (row of showAll() ? table() : table().slice(0, 15); track row.name) {
-              <tr>
+              <tr class="pickable" [class.picked]="focusRun() === row.name" (click)="pickRun(row.name)">
                 <td>
-                  <span class="swatch" [style.background]="heatBin(row.times)?.color" aria-hidden="true"></span>
-                  {{ row.name }}
+                  <button type="button" class="run-link" [attr.aria-pressed]="focusRun() === row.name" (click)="$event.stopPropagation(); pickRun(row.name)">
+                    <span class="swatch" [style.background]="heatBin(row.times)?.color" aria-hidden="true"></span>
+                    {{ row.name }}
+                  </button>
                 </td>
                 <td class="muted">{{ row.difficulty ? (difficulty[row.difficulty] ?? row.difficulty) : '—' }}</td>
                 <td class="num">{{ row.times }}</td>
