@@ -109,10 +109,10 @@
                   <th scope="row">{{ q.exchange }}</th>
                   <td class="num muted">{{ q.bid_quantity == null ? '–' : (q.bid_quantity | number: '1.0-0') }}</td>
                   <td class="num price" [class]="moveClass(moves?.bid)" [class.best]="q.exchange === s.best_bid?.exchange">
-                    {{ cents(q.bid) }}
+                    <span class="value">{{ cents(q.bid) }}</span><span class="size">{{ q.bid_quantity == null ? '' : (q.bid_quantity | number: '1.0-0') }}</span>
                   </td>
                   <td class="num price" [class]="moveClass(moves?.ask)" [class.best]="q.exchange === s.best_ask?.exchange">
-                    {{ cents(q.ask) }}
+                    <span class="value">{{ cents(q.ask) }}</span><span class="size">{{ q.ask_quantity == null ? '' : (q.ask_quantity | number: '1.0-0') }}</span>
                   </td>
                   <td class="num muted">{{ q.ask_quantity == null ? '–' : (q.ask_quantity | number: '1.0-0') }}</td>
                   <td class="num muted">{{ q.timestamp | date: 'HH:mm:ss' }} {{ q.timestamp | timeZone }}</td>

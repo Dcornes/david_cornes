@@ -415,3 +415,39 @@ tbody th {
     transition: none;
   }
 }
+
+/* --- Phones: Exchange | Bid | Ask, with each size under its price; no sideways scrolling --- */
+.price .size {
+  display: none;
+}
+
+@media (max-width: 600px) {
+  table {
+    min-width: 0;
+    table-layout: auto;
+  }
+
+  col {
+    width: auto;
+  }
+
+  /* The size and time columns go, cells and columns together, so the rest stay aligned. */
+  .col-size,
+  .col-time,
+  thead th:nth-child(2),
+  thead th:nth-child(5),
+  thead th:nth-child(6),
+  tbody tr > :nth-child(2),
+  tbody tr > :nth-child(5),
+  tbody tr > :nth-child(6) {
+    display: none;
+  }
+
+  .price .size {
+    display: block;
+    margin-top: 0.1rem;
+    font-size: 0.6875rem;
+    font-weight: 400;
+    color: var(--muted);
+  }
+}

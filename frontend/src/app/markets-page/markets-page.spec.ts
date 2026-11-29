@@ -111,8 +111,8 @@ describe('MarketsPage', () => {
     const btc = markets[0];
     const rows = btc.querySelectorAll('tbody tr');
     expect([...rows].map((r) => r.querySelector('th')?.textContent?.trim())).toEqual(['Kraken', 'OKX']);
-    expect(btc.querySelector('td.best')?.textContent?.trim()).toBe('75017.6'); // Kraken's ask comes first
-    expect([...btc.querySelectorAll('td.best')].map((td) => td.textContent?.trim())).toEqual(['75017.6', '75022.2']);
+    expect(btc.querySelector('td.best .value')?.textContent?.trim()).toBe('75017.6'); // Kraken's ask comes first
+    expect([...btc.querySelectorAll('td.best .value')].map((v) => v.textContent?.trim())).toEqual(['75017.6', '75022.2']);
     expect(btc.querySelector('.overview')?.textContent).toContain('75022.2');
     expect(btc.querySelector('.tag')?.classList).not.toContain('hidden');
     expect(markets[1].querySelector('.tag')?.classList).toContain('hidden'); // ETH isn't crossed
@@ -181,7 +181,7 @@ describe('MarketsPage', () => {
     push({ ...ETH, exchanges: [quote('OKX', '2131.00', '2130.50')] });
 
     const [bid, ask] = page.querySelectorAll('.market td.price');
-    expect(bid.textContent?.trim()).toBe('2131.00');
+    expect(bid.querySelector('.value')?.textContent?.trim()).toBe('2131.00');
     expect(bid.classList).toContain('up');
     expect(ask.classList).toContain('down');
   });
@@ -239,7 +239,7 @@ describe('MarketsPage', () => {
     const market = page.querySelector('.market')!;
     const rows = [...market.querySelectorAll('tbody tr')].map((r) => r.querySelector('th')?.textContent?.trim());
     expect(rows).toEqual(['Bitstamp', 'OKX']); // Kraken removed, Bitstamp added, still sorted
-    expect(market.querySelector('td.best')?.textContent?.trim()).toBe('75030.0');
+    expect(market.querySelector('td.best .value')?.textContent?.trim()).toBe('75030.0');
     expect(market.querySelector('.overview')?.textContent).toContain('0.1');
     expect(market.querySelectorAll('.price.up').length).toBeGreaterThan(0); // OKX moved up
   });
