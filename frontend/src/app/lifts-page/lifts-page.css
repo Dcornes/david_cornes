@@ -427,3 +427,32 @@ td.mine {
 .show-unridden input {
   accent-color: #fc5200;
 }
+
+/* --- Lifts in the table can be picked to show them on the map --- */
+tr.pickable {
+  cursor: pointer;
+}
+
+tr.pickable:hover td,
+tr.pickable:hover th {
+  background: rgb(124 58 237 / 0.06);
+}
+
+tr.picked td,
+tr.picked th {
+  background: rgb(124 58 237 / 0.12);
+}
+
+.lift-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+tr.picked .lift-link {
+  color: #5b21b6;
+}

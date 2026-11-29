@@ -3,7 +3,7 @@ import { Component, computed, DestroyRef, effect, inject, input, OnInit, output,
 import { RouterLink } from '@angular/router';
 import { SiteNav } from '../site-nav/site-nav';
 import { LatLon, RouteMap } from './route-map';
-import { BestLap, RunHeatmap } from '../heatmap-page/run-heatmap';
+import { BestLap, FocusPiece, RunHeatmap } from '../heatmap-page/run-heatmap';
 
 export interface Lift {
   resort: string;
@@ -172,6 +172,29 @@ export class LiftsPage implements OnInit {
   readonly bearing = input(-100);
   /** False when only the best-lap pick is wanted (hidden, behind the heat map tab). */
   readonly showMap = input(true);
+  /** The lift picked in the table (by its Lift Blog name), highlighted on the map with its way down. */
+  protected readonly focusLift = signal<string | null>(null);
+
+  /** The mapped lift for a table row at the resort on show, if OpenStreetMap has it. */
+  protected mappedLift(lift: Lift) {
+    return this.plan()?.map.lifts.find((l) => l.key === liftKey(lift.name)) ?? null;
+  }
+
+  /** The picked lift's line, plus its mapped run back down when there is one. */
+  protected readonly focusPieces = computed<FocusPiece[] | null>(() => {
+    const name = this.focusLift();
+    const lift = name ? this.plan()?.map.lifts.find((l) => l.key === liftKey(name)) : null;
+    return lift ? [{ points: lift.line, uphill: true }, ...(lift.route ? [{ points: lift.route.points }] : [])] : null;
+  });
+
+  /** Pick a lift (or the same one again to clear it), and bring the map into view. */
+  protected pickLift(lift: Lift): void {
+    this.focusLift.set(this.focusLift() === lift.name ? null : lift.name);
+    if (this.focusLift()) {
+      document.querySelector('.lifts-map')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }
+
   /** The best lap drawn on the map: the lift and its way back down. */
   protected readonly lap = computed<BestLap | null>(() => {
     const best = this.plan()?.best;

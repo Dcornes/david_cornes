@@ -89,7 +89,9 @@ export class HeatmapPage implements OnInit {
   /** Every mapped piece of the picked run. */
   protected readonly focusPieces = computed(() => {
     const name = this.focusRun();
-    const pieces = name ? (this.shapes()?.runs ?? []).filter((r) => r.name === name && !r.area).map((r) => r.points) : [];
+    const pieces = name
+      ? (this.shapes()?.runs ?? []).filter((r) => r.name === name && !r.area).map((r) => ({ points: r.points }))
+      : [];
     return pieces.length ? pieces : null;
   });
 

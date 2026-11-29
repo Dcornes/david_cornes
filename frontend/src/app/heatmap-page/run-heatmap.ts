@@ -124,7 +124,19 @@ export interface BestLap {
   route: LatLon[];
 }
 export type View = '3d' | '2d';
+
+/** A piece of a picked run or lift: its line, and whether it's travelled uphill (a lift ride). */
+export interface FocusPiece {
+  points: LatLon[];
+  uphill?: boolean;
+}
 const PITCH_3D = 60;
+const MAX_3D_FRAME_ZOOM = 15;
+/**
+ * The picked run or lift's casing and line widths. In 3D they're painted on the tilted ground,
+ * so a line running across the view looks about half as thick; they're drawn wider there.
+ */
+const FOCUS_WIDTH: Record<View, [number, number]> = { '2d': [9, 4.5], '3d': [16, 8] };
 const EXAGGERATION = 1.3;
 
 const TERRAIN_TILES = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png';
@@ -255,8 +267,8 @@ export class RunHeatmap implements AfterViewInit, OnDestroy {
   /** Which way the camera looks (degrees from north): west, up the mountain, by default. */
   readonly bearing = input(-100);
   readonly bestLap = input<BestLap | null>(null);
-  /** A run picked in the table: highlighted, and the map zooms to it. Its pieces, as point lists. */
-  readonly focus = input<LatLon[][] | null>(null);
+  /** A run or lift picked in a table: highlighted, and the map zooms to it. */
+  readonly focus = input<FocusPiece[] | null>(null);
   readonly showHeat = input(true);
   readonly showLap = input(true);
   /** Frame the best lap (with the mountain around it) rather than the runs or heat. */
@@ -283,7 +295,7 @@ export class RunHeatmap implements AfterViewInit, OnDestroy {
     });
   }
 
-  private setFocus(pieces: LatLon[][] | null): void {
+  private setFocus(pieces: FocusPiece[] | null): void {
     const map = this.map;
     if (!map || !this.ready) {
       return;
@@ -291,11 +303,35 @@ export class RunHeatmap implements AfterViewInit, OnDestroy {
     const flip = (points: LatLon[]) => points.map(([lat, lon]) => [lon, lat]);
     (map.getSource('focus') as MapLibre.GeoJSONSource).setData({
       type: 'FeatureCollection',
-      features: (pieces ?? []).map((points) => ({ type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: flip(points) } })),
+      features: (pieces ?? []).map((piece) => ({
+        type: 'Feature',
+        properties: { uphill: !!piece.uphill },
+        geometry: { type: 'LineString', coordinates: flip(piece.points) },
+      })),
     });
     if (pieces?.length) {
-      this.frame(pieces.flat()); // the whole run in view
+      // In 3D, look up the lift or run from its bottom: the line then runs up the screen (lines
+      // across a tilted view look thin) and it's the view you'd have from the base.
+      this.frame(pieces.flatMap((p) => p.points), 0, this.uphillBearing(pieces[0].points) ?? this.bearing());
     }
+  }
+
+  /** The compass direction from the lower end of a line to its higher end (null without terrain heights). */
+  private uphillBearing(points: LatLon[]): number | null {
+    const map = this.map;
+    if (!map || points.length < 2) {
+      return null;
+    }
+    let [a, b] = [points[0], points[points.length - 1]];
+    const [ha, hb] = [map.queryTerrainElevation([a[1], a[0]]), map.queryTerrainElevation([b[1], b[0]])];
+    if (ha === null || hb === null) {
+      return null;
+    }
+    if (ha > hb) {
+      [a, b] = [b, a]; // a is the bottom
+    }
+    const kx = Math.cos((a[0] * Math.PI) / 180);
+    return (Math.atan2((b[1] - a[1]) * kx, b[0] - a[0]) * 180) / Math.PI;
   }
 
   private setLap(lap: BestLap | null, visible: boolean): void {
@@ -345,6 +381,8 @@ export class RunHeatmap implements AfterViewInit, OnDestroy {
     if (!map || !this.ready) {
       return;
     }
+    map.setPaintProperty('focus-casing', 'line-width', FOCUS_WIDTH[view][0]);
+    map.setPaintProperty('focus-line', 'line-width', FOCUS_WIDTH[view][1]);
     if (view === '3d') {
       map.setMaxPitch(80);
       map.setTerrain({ source: 'terrain', exaggeration: EXAGGERATION });
@@ -485,14 +523,15 @@ export class RunHeatmap implements AfterViewInit, OnDestroy {
             type: 'line',
             source: 'focus',
             layout: { 'line-cap': 'round', 'line-join': 'round' },
-            paint: { 'line-color': '#ffffff', 'line-width': 9, 'line-opacity': 0.95 },
+            paint: { 'line-color': '#ffffff', 'line-width': FOCUS_WIDTH['3d'][0], 'line-opacity': 0.95 },
           },
           {
             id: 'focus-line',
             type: 'line',
             source: 'focus',
             layout: { 'line-cap': 'round', 'line-join': 'round' },
-            paint: { 'line-color': '#7c3aed', 'line-width': 4.5 },
+            // Riding up (a lift) in grey, skiing down in purple.
+            paint: { 'line-color': ['case', ['get', 'uphill'], '#6b7280', '#7c3aed'], 'line-width': FOCUS_WIDTH['3d'][1] },
           },
           {
             id: 'lap-route',
@@ -610,7 +649,7 @@ export class RunHeatmap implements AfterViewInit, OnDestroy {
   }
 
   /** Fit these points in a tilted view looking up the mountain. */
-  private frame(points: LatLon[], zoomOut = 0): void {
+  private frame(points: LatLon[], zoomOut = 0, bearing = this.bearing()): void {
     const map = this.map;
     const ml = this.maplibre;
     if (!map || !ml || !points.length) {
@@ -618,10 +657,12 @@ export class RunHeatmap implements AfterViewInit, OnDestroy {
     }
     const bounds = new ml.LngLatBounds();
     points.forEach(([lat, lon]) => bounds.extend([lon, lat]));
-    const camera = map.cameraForBounds(bounds, { padding: 40, bearing: this.view() === '2d' ? 0 : this.bearing() });
+    const camera = map.cameraForBounds(bounds, { padding: 40, bearing: this.view() === '2d' ? 0 : bearing });
     if (camera) {
       const flat = this.view() === '2d';
-      map.jumpTo({ ...camera, zoom: (camera.zoom ?? 13) + (flat ? 0.1 : -0.25) - zoomOut, pitch: flat ? 0 : PITCH_3D, bearing: flat ? 0 : this.bearing() });
+      // In 3D, lines drawn on the terrain turn thin past zoom 15 (the terrain tiles' most detailed level).
+      const zoom = Math.min((camera.zoom ?? 13) + (flat ? 0.1 : -0.25) - zoomOut, flat ? 16 : MAX_3D_FRAME_ZOOM);
+      map.jumpTo({ ...camera, zoom, pitch: flat ? 0 : PITCH_3D, bearing: flat ? 0 : bearing });
     }
   }
 }

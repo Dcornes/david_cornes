@@ -84,9 +84,17 @@
           </thead>
           <tbody>
             @for (lift of lifts(); track lift.resort + lift.name; let i = $index) {
-              <tr>
+              <tr [class.pickable]="embedded() && showMap() && mappedLift(lift)" [class.picked]="focusLift() === lift.name"
+                (click)="embedded() && showMap() && mappedLift(lift) && pickLift(lift)">
                 <td class="rank muted">{{ i + 1 }}</td>
-                <th scope="row">{{ lift.name }}</th>
+                <th scope="row">
+                  @if (embedded() && showMap() && mappedLift(lift)) {
+                    <button type="button" class="lift-link" [attr.aria-pressed]="focusLift() === lift.name"
+                      (click)="$event.stopPropagation(); pickLift(lift)">{{ lift.name }}</button>
+                  } @else {
+                    {{ lift.name }}
+                  }
+                </th>
                 @if (resort() === null) {
                   <td>{{ lift.resort }}</td>
                 }
@@ -109,7 +117,9 @@
           </tbody>
         </table>
       </div>
-      <p class="muted note sort-note">Select a column heading to sort by it.</p>
+      <p class="muted note sort-note">
+        Select a column heading to sort by it@if (embedded() && resort() !== null) {, or a lift to see it on the map below: the ride up in grey, the way down in purple}.
+      </p>
     </section>
 
     @if (!embedded() || resort() !== null) {
@@ -186,6 +196,7 @@
                 [bestLap]="lap()"
                 [showHeat]="false"
                 [frameLap]="true"
+                [focus]="focusPieces()"
                 [bearing]="bearing()"
                 [label]="'Map of ' + p.resort + ' lifts, with the ' + best.day.name + ' and its ski route in blue'"
               />
