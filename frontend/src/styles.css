@@ -1,16 +1,16 @@
 :root {
-  /* Eggshell white */
-  --bg: #f0ead6;
-  --text: #4a4a4a;
-  /* Lighter grey for secondary text; still ≥4.5:1 contrast on --bg */
-  --muted: #666666;
-  /* --text at ~15% over --bg */
-  --line: #d7d2c1;
-  /* Panels and cards: a little lighter than the page */
-  --surface: #f7f3e6;
-  /* The one accent, for active tabs, chosen pills, toggles and focus rings (Strava-like orange,
-     darkened to 4.6:1 on the page); --on-accent is text on it (5.6:1) */
-  --accent: #b8400a;
+  /* "Alpine": a cool off-white page, near-black ink and a teal accent. */
+  --bg: #f4f6f5;
+  --text: #1d2a36; /* 13.5:1 on --bg */
+  /* Secondary text: 5.3:1 on --bg, 5.8:1 on cards */
+  --muted: #5b6773;
+  /* Hairlines and borders */
+  --line: #dde3e2;
+  /* Panels and cards: white on the off-white page */
+  --surface: #ffffff;
+  /* The one accent, for active tabs, chosen pills, toggles and focus rings (teal, 5.0:1 on the
+     page); --on-accent is text on it (5.5:1) */
+  --accent: #0f766e;
   --on-accent: #ffffff;
 
   /* Type scale: captions, small text, body, section titles, page titles */
@@ -22,17 +22,17 @@
   color-scheme: light;
 }
 
-/* Dark mode, following the device's setting. Each colour is chosen for the dark page (not an
-   automatic flip): text 13.8:1, secondary text 6.9:1, the accent 6.7:1. */
+/* Dark mode, following the device's setting: a deep blue-green night. Each colour is chosen for
+   the dark page (not an automatic flip): text 14.6:1, secondary text 6.9:1, the accent 9.5:1. */
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #1b1a17;
-    --text: #e9e5d9;
-    --muted: #a8a395;
-    --line: #38352e;
-    --surface: #24221e;
-    --accent: #ff7a3d;
-    --on-accent: #1b1a17;
+    --bg: #0f1a1f;
+    --text: #e3ebee;
+    --muted: #93a4ad;
+    --line: #263840;
+    --surface: #16242b;
+    --accent: #2dd4bf;
+    --on-accent: #0f1a1f;
     color-scheme: dark;
   }
 }
