@@ -6,7 +6,7 @@ import { HeatmapPage } from '../heatmap-page/heatmap-page';
 import type { BestLap } from '../heatmap-page/run-heatmap';
 import { LiftsPage } from '../lifts-page/lifts-page';
 import { SiteNav } from '../site-nav/site-nav';
-import { SnowPage } from '../snow-page/snow-page';
+import { SnowData, SnowPage, Stat } from '../snow-page/snow-page';
 import { latestSnow, RecentSnow, ResortMap } from './resort-map';
 
 /** A ski area on the Skiing page, and what there is for it. */
@@ -42,6 +42,20 @@ export type Feature = 'snow' | 'map' | 'webcams' | 'lifts';
 
 /** A resort gets a snowflake in the list when this much new snow fell in the last 24 hours. */
 export const FRESH_SNOW_INCHES = 2;
+
+/**
+ * Inches of new snow in a snow report's "Last 24 hours" figure (e.g. "2″", "0–1″" across
+ * stations: the top of the range, "5 cm"), or null when it isn't reported (a dash).
+ */
+export function last24Hours(summary: Stat[]): number | null {
+  const stat = summary.find((s) => s.label === 'Last 24 hours');
+  const numbers = (stat?.value ?? '').match(/\d+(?:\.\d+)?/g);
+  if (!numbers) {
+    return null;
+  }
+  const most = Math.max(...numbers.map(Number));
+  return /cm/i.test(stat!.value) ? Math.round((most / 2.54) * 10) / 10 : most;
+}
 
 /** The feature tabs a resort has, in order (the first is the default). */
 export function featuresFor(resort: SkiResort | null): { key: Feature; label: string }[] {
@@ -97,7 +111,9 @@ export class SkiPage {
     void this.router.navigate([], { queryParams: { view: view === 'map' ? 'map' : null }, queryParamsHandling: 'merge' });
   }
 
-  /** Newest morning's new snow per resort (for the snowflakes), from /api/snow/recent. */
+  /** New snow in the last 24 hours per resort, for the snowflakes: the resort's snow report's
+   *  "Last 24 hours" figure (the one its page shows), or its station's newest morning reading
+   *  (/api/snow/recent) when the report doesn't give one. */
   protected readonly newSnow = signal<Record<string, number | null>>({});
 
   protected freshSnow(slug: string): number | null {
@@ -106,8 +122,22 @@ export class SkiPage {
   }
 
   private async loadNewSnow(): Promise<void> {
+    let reported: Record<string, number | null> = {};
+    try {
+      const response = await fetch('/api/snow');
+      if (response.ok) {
+        const snow: SnowData = await response.json();
+        reported = Object.fromEntries(snow.resorts.map((r) => [r.id, last24Hours(r.summary)]));
+      }
+    } catch {
+      // Fall back to the stations for every resort.
+    }
     await Promise.all(
       SKI_RESORTS.map(async (r) => {
+        if (reported[r.slug] != null) {
+          this.newSnow.update((all) => ({ ...all, [r.slug]: reported[r.slug] }));
+          return;
+        }
         try {
           const response = await fetch(`/api/snow/recent?resort=${r.slug}`);
           if (response.ok) {
