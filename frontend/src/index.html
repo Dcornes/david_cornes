@@ -17,5 +17,16 @@
 </head>
 <body>
   <app-root></app-root>
+  <!-- Cloudflare Web Analytics (cookieless visitor counts), only on the live site so local
+       testing isn't counted. The token is public: it's in every visitor's browser anyway. -->
+  <script>
+    if (/(^|\.)davidcornes\.com$/.test(location.hostname)) {
+      var beacon = document.createElement('script');
+      beacon.type = 'module';
+      beacon.src = 'https://static.cloudflareinsights.com/beacon.min.js';
+      beacon.setAttribute('data-cf-beacon', '{"token": "da0967daa0884629b6c4b72432b3245c"}');
+      document.body.appendChild(beacon);
+    }
+  </script>
 </body>
 </html>
