@@ -283,3 +283,34 @@ def test_exchange_feeds_run_only_while_someone_watches(monkeypatch) -> None:
         task.cancel()
 
     asyncio.run(scenario())
+
+
+def test_exchanges_switched_in_the_database_are_followed(monkeypatch) -> None:
+    """follow_active_exchanges applies the database's active set to the running handler."""
+    applied: list[set] = []
+
+    class FakeHandler:
+        streams = {"binance": None, "kraken": None}
+
+        def set_exchanges(self, names):
+            applied.append(set(names))
+            FakeHandler.streams = dict.fromkeys(names)
+
+    answers = iter([["binance", "kraken"], ["binance", "kraken", "okx"], None, ["okx"]])
+    monkeypatch.setattr(quotes, "active_exchanges", lambda: next(answers, ["okx"]))
+
+    async def main() -> None:
+        task = asyncio.create_task(quotes.follow_active_exchanges(FakeHandler(), every=0.01))
+        await asyncio.sleep(0.2)
+        task.cancel()
+
+    asyncio.run(main())
+    # Unchanged: nothing applied; OKX turned on; no answer (database down): nothing; then only OKX.
+    assert applied == [{"binance", "kraken", "okx"}, {"okx"}]
+
+
+def test_no_database_means_the_default_exchanges(monkeypatch) -> None:
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    from app import db
+    db.engine.cache_clear()
+    assert quotes.active_exchanges() is None

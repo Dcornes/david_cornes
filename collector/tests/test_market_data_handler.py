@@ -223,3 +223,41 @@ def test_feed_goes_quiet_only_when_no_messages_arrive(monkeypatch) -> None:
     h._last_message["okx"] = now - 61
     h.check_quiet(now)
     assert h.statuses()[0].state == "quiet"
+
+
+def test_exchanges_can_be_turned_on_and_off_while_running(monkeypatch) -> None:
+    """set_exchanges starts a new feed and stops a removed one (dropping its prices), mid-run."""
+    from market_data import market_data_handler as handler_module
+
+    async def kraken(*symbols):
+        yield quote("Kraken", "100", "101")
+        await asyncio.Event().wait()  # stays connected
+
+    async def okx(*symbols):
+        yield quote("OKX", "99", "102")
+        await asyncio.Event().wait()
+
+    monkeypatch.setitem(handler_module.ALL_STREAMS, "kraken", kraken)
+    monkeypatch.setitem(handler_module.ALL_STREAMS, "okx", okx)
+    statuses: list[list] = []
+    h = MarketDataHandler(["BTC-USDT"], streams={"kraken": kraken}, on_update=lambda s: None, reconnect=True,
+                          on_status=statuses.append)
+
+    async def scenario() -> None:
+        run = asyncio.create_task(h.run())
+        await asyncio.sleep(0.01)
+        assert set(h.snapshot("BTC-USDT").quotes) == {"Kraken"}
+        h.set_exchanges(["kraken", "okx", "not-an-exchange"])  # unknown names are skipped
+        await asyncio.sleep(0.01)
+        assert set(h.snapshot("BTC-USDT").quotes) == {"Kraken", "OKX"}
+        h.set_exchanges(["okx"])
+        await asyncio.sleep(0.01)
+        assert set(h.snapshot("BTC-USDT").quotes) == {"OKX"}  # Kraken's prices are gone
+        assert [s.exchange for s in h.statuses()] == ["OKX"]
+        h.set_exchanges([])
+        await asyncio.sleep(0.01)
+        assert not run.done()  # with reconnect, it waits for exchanges to be turned on again
+        run.cancel()
+
+    asyncio.run(scenario())
+    assert set(h.streams) == set()

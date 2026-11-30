@@ -241,6 +241,9 @@ class MarketDataHandler:
         self.on_status = on_status
         self._status = {name: FeedStatus(EXCHANGE_NAMES.get(name, name), "connecting") for name in self.streams}
         self._last_message: dict[str, float] = {}  # feed -> time.monotonic() of its newest quote message
+        self._tasks: dict[str, asyncio.Task] = {}  # feed -> its running consumer, while run() runs
+        self._running = False
+        self._changed = asyncio.Event()  # set when feeds are added or removed, to wake run()
 
     def statuses(self) -> list[FeedStatus]:
         """Current health of every exchange's feed."""
@@ -292,12 +295,58 @@ class MarketDataHandler:
                 self._send_if_changed(symbol)
 
     async def run(self) -> None:
-        """Stream from every exchange at once until cancelled (Ctrl+C)."""
+        """Stream from every exchange at once until cancelled (Ctrl+C). Exchanges can be added or
+        removed meanwhile with set_exchanges. Without reconnect, returns once every feed has stopped;
+        with it, keeps running (even with none) for exchanges turned on later."""
         watcher = asyncio.create_task(self._watch_quiet())
+        self._running = True
+        for name, stream in self.streams.items():
+            self._tasks[name] = asyncio.create_task(self._consume(name, stream))
         try:
-            await asyncio.gather(*(self._consume(name, stream) for name, stream in self.streams.items()))
+            while self._tasks or self.reconnect:
+                changed = asyncio.create_task(self._changed.wait())
+                await asyncio.wait([*self._tasks.values(), changed], return_when=asyncio.FIRST_COMPLETED)
+                changed.cancel()
+                self._changed.clear()
+                for name in [n for n, task in self._tasks.items() if task.done()]:
+                    task = self._tasks.pop(name)
+                    # Feeds turned off are removed before they're cancelled, so this one ended on its
+                    # own: a cancellation or crash ends run(), as when the feeds were gathered.
+                    if task.cancelled():
+                        raise asyncio.CancelledError
+                    if task.exception():
+                        raise task.exception()
         finally:
+            self._running = False
             watcher.cancel()  # the feeds are done (or cancelled): stop watching for quiet ones
+            for task in self._tasks.values():
+                task.cancel()
+            self._tasks.clear()
+
+    def set_exchanges(self, names: Iterable[str]) -> None:
+        """Stream from exactly these exchanges (names from ALL_STREAMS; unknown ones are skipped):
+        start the new ones and stop the rest, dropping their prices. Takes effect at once while
+        run() is running."""
+        wanted = [name for name in names if name in ALL_STREAMS]
+        for name in [n for n in self.streams if n not in wanted]:
+            task = self._tasks.pop(name, None)
+            if task:
+                task.cancel()  # its consumer drops the prices it showed
+            del self.streams[name]
+            self._status.pop(name, None)
+            self._last_message.pop(name, None)
+            self.remove_exchange(EXCHANGE_NAMES.get(name, name))
+            log.info("%s feed turned off", EXCHANGE_NAMES.get(name, name))
+        for name in wanted:
+            if name not in self.streams:
+                self.streams[name] = ALL_STREAMS[name]
+                self._status[name] = FeedStatus(EXCHANGE_NAMES.get(name, name), "connecting")
+                if self._running:
+                    self._tasks[name] = asyncio.create_task(self._consume(name, self.streams[name]))
+                log.info("%s feed turned on", EXCHANGE_NAMES.get(name, name))
+        self._changed.set()
+        if self.on_status:
+            self.on_status(self.statuses())
 
     def check_quiet(self, now: float | None = None) -> None:
         """Mark live feeds with no quote message for QUIET_AFTER_SECONDS as quiet."""

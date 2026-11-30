@@ -4,7 +4,7 @@
 from datetime import date, datetime
 from decimal import Decimal
 
-from sqlalchemy import REAL, BigInteger, Date, DateTime, Index, Integer, Numeric, Text, func
+from sqlalchemy import REAL, BigInteger, Boolean, Date, DateTime, Index, Integer, Numeric, Text, false, func
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -64,3 +64,16 @@ class PriceSample(Base):
     sampled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
     bid: Mapped[Decimal | None] = mapped_column(Numeric)  # null when there was none at the time
     ask: Mapped[Decimal | None] = mapped_column(Numeric)
+
+
+class Exchange(Base):
+    """A crypto exchange the live markets page can stream from. Set active to turn it on or off;
+    the server picks the change up within 15 seconds while the page is being watched."""
+
+    __tablename__ = "exchanges"
+
+    key: Mapped[str] = mapped_column(Text, primary_key=True)  # the collector's stream name, e.g. 'binance'
+    name: Mapped[str] = mapped_column(Text)  # shown on the page, e.g. 'Binance.US'
+    active: Mapped[bool] = mapped_column(Boolean, server_default=false())
+    note: Mapped[str | None] = mapped_column(Text)  # e.g. 'KRW prices converted to USDT'
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
