@@ -63,6 +63,9 @@ class PriceHistory:
         cutoff = (now - self.seconds) * 1000
         while points and points[0][0] < cutoff:
             points.pop(0)
+        # Samples waiting to be saved expire too, so they can't pile up without a working database.
+        while self.unsaved and self.unsaved[0][1] < cutoff:
+            self.unsaved.pop(0)
 
     def prune(self) -> bool:
         """Drop points over an hour old (and symbols left empty). True if anything went."""
@@ -78,11 +81,11 @@ class PriceHistory:
         return removed
 
     def restore(self, saved: dict) -> None:
-        """Start from saved points (e.g. after a restart); any already recorded come after them."""
+        """Merge in saved points (e.g. after a restart), in time order. Ones already here are kept
+        as they are, so this can be done again later to pick up newly saved ones."""
         for symbol, points in saved.items():
-            current = self.points.get(symbol, [])
-            first = current[0][0] if current else float("inf")
-            self.points[symbol] = [p for p in points if p[0] < first] + current
+            by_time = {p[0]: p for p in points} | {p[0]: p for p in self.points.get(symbol, [])}
+            self.points[symbol] = [by_time[t] for t in sorted(by_time)]
         self.prune()
 
     def take_unsaved(self) -> list[tuple[str, int, dict]]:
@@ -291,6 +294,7 @@ async def event_stream(
     queue = source.subscribe()
     try:
         if source.history:  # the past hour for the charts, once (not part of a resync)
+            source.history.prune()
             yield sse(source.history.points, event="history")
         for message in source.initial_messages():
             yield message
@@ -310,11 +314,19 @@ async def event_stream(
 async def run_while_watched(
     source: QuoteBroadcaster, job: Callable[[], Awaitable[None]], name: str,
     idle_stop: float = IDLE_STOP_SECONDS, check: float = 5,
+    idle_job: Callable[[], Awaitable[None]] | None = None,
 ) -> None:
     """Run job() only while someone is subscribed to source: start it when the first viewer
-    connects, stop it idle_stop seconds after the last one leaves. Until cancelled."""
+    connects, stop it idle_stop seconds after the last one leaves. The rest of the time, run
+    idle_job() (if given) instead; the two never run together. Until cancelled."""
     while True:
-        await source.watched.wait()
+        idle = asyncio.create_task(idle_job()) if idle_job else None
+        try:
+            await source.watched.wait()
+        finally:
+            if idle:
+                idle.cancel()
+                await asyncio.gather(idle, return_exceptions=True)
         task = asyncio.create_task(job())
         idle_since: float | None = None
         try:

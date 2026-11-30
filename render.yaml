@@ -2,7 +2,8 @@ services:
   - type: web
     name: david-cornes
     runtime: docker
-    plan: free
+    # No plan here: Render keeps the one chosen in its dashboard (a paid one, so the server never
+    # sleeps and can fill the prediction charts in the background).
     dockerfilePath: ./Dockerfile
     healthCheckPath: /api/health
     autoDeploy: true

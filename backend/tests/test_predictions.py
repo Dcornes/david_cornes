@@ -208,3 +208,66 @@ def test_a_dropped_websocket_is_reconnected(monkeypatch) -> None:
                        and any(f["exchange"] == "Polymarket" and f["state"] == "live" for f in s.feeds))
     assert attempts["count"] == 3
     assert {f["exchange"]: f["state"] for f in source.feeds}["Polymarket"] == "live"
+
+
+def background(monkeypatch, over: set[str] = frozenset(), polymarket_down: bool = False,
+               done=lambda s: len(s.history.points) == 3) -> predictions.GameBroadcaster:
+    """Run the background sampling (nobody watching) until done; using a websocket would fail."""
+    stand_ins(monkeypatch, over=over, kalshi_key=True)
+
+    async def no_websocket(*args, **kwargs):
+        raise AssertionError("websockets aren't used in the background")
+
+    async def poly_prices(client, games):
+        if polymarket_down:
+            raise httpx.ConnectError("down")
+        return {g.slug: {code: quote(0.53, 0.54) for code in g.tokens} for g in games}
+
+    monkeypatch.setattr(kalshi_ws, "stream", no_websocket)
+    monkeypatch.setattr(polymarket_ws, "stream", no_websocket)
+    monkeypatch.setattr(polymarket, "prices", poly_prices)
+    source = predictions.GameBroadcaster()
+
+    async def main() -> None:
+        task = asyncio.create_task(predictions.run_background(source, every=0.02))
+        for _ in range(500):
+            await asyncio.sleep(0.01)
+            if done(source) or task.done():
+                break
+        assert not task.done()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(main())
+    return source
+
+
+def test_the_background_fills_the_charts_but_keeps_no_current_prices(monkeypatch) -> None:
+    source = background(monkeypatch)
+    assert set(source.history.points) == {"Seahawks win", "Giants win", "Ravens win"}
+    assert source.history.points["Seahawks win"][0][1] == {"Kalshi": [0.52, 0.53], "Polymarket": [0.53, 0.54]}
+    assert len(source.history.unsaved) == 3  # to be saved
+    assert source.latest == {} and source.sent == {}  # nothing old to show the next viewer
+
+
+def test_the_background_replaces_games_that_end(monkeypatch) -> None:
+    source = background(monkeypatch, over={SEA_SF.kalshi.event_ticker}, done=lambda s: "Patriots win" in s.history.points)
+    assert [g["symbol"] for g in source.games()] == ["Giants win", "Ravens win", "Patriots win"]
+    assert "Seahawks win" not in source.history.points
+
+
+def test_the_background_needs_both_platforms_for_a_point(monkeypatch) -> None:
+    source = background(monkeypatch, polymarket_down=True, over={SEA_SF.kalshi.event_ticker},
+                        done=lambda s: NE_LAC in s.matchups)
+    assert source.history.points == {}
+    assert source.finished == {SEA_SF.kalshi.event_ticker}  # still noticed
+
+
+def test_the_background_is_on_by_default_only_on_render(monkeypatch) -> None:
+    monkeypatch.delenv("PREDICTIONS_BACKGROUND", raising=False)
+    monkeypatch.delenv("RENDER", raising=False)
+    assert not predictions.background_enabled()
+    monkeypatch.setenv("RENDER", "true")
+    assert predictions.background_enabled()
+    monkeypatch.setenv("PREDICTIONS_BACKGROUND", "0")
+    assert not predictions.background_enabled()

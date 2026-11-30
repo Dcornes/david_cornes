@@ -13,6 +13,7 @@ asked every half minute whether a game is over. Nothing runs while nobody is wat
 import asyncio
 import contextlib
 import logging
+import os
 import time
 from datetime import datetime, timezone
 
@@ -27,6 +28,7 @@ from app.streaming import QuoteBroadcaster, event_stream, price_changed, run_whi
 log = logging.getLogger(__name__)
 
 POLL_SECONDS = 2  # Kalshi's prices when there's no API key for its websocket
+BACKGROUND_SECONDS = 30  # between price requests while nobody is watching (charts join points up to 60 s apart)
 CHECK_SECONDS = 30  # how often to ask Kalshi whether a game is over (and look for games, when short)
 RECONNECT_SECONDS = (1, 30)  # a dropped websocket is retried after 1 s, doubling up to 30 s
 GAMES = 3  # shown at once, most traded first
@@ -60,6 +62,27 @@ class GameBroadcaster(QuoteBroadcaster):
 
     def games(self) -> list[dict]:
         return [compare.game_info(m) for m in self.matchups]
+
+    def finish_games(self, status: dict[str, dict[str, dict]]) -> bool:
+        """Drop the games Kalshi has stopped trading (status: its prices()). True if any were."""
+        over = [m for m in self.matchups if kalshi.game_over(status.get(m.kalshi.event_ticker, {}))]
+        for m in over:
+            log.info("%s is over; looking for the next game", m.kalshi.title)
+            self.finished.add(m.kalshi.event_ticker)
+            self.matchups.remove(m)
+            self.remove(compare.symbol(m))
+        return bool(over)
+
+    async def find_games(self, client: httpx.AsyncClient) -> bool:
+        """Fill the empty places with the most traded games. True if any were found."""
+        skip = frozenset(self.finished | {m.kalshi.event_ticker for m in self.matchups})
+        try:
+            found = await compare.find_matchups(client, GAMES - len(self.matchups), skip=skip)
+        except httpx.HTTPError:
+            log.exception("Couldn't look for games; trying again in %ds", SEARCH_RETRY_SECONDS)
+            return False
+        self.matchups += found
+        return bool(found)
 
     def publish_games(self) -> None:
         self._broadcast(sse(self.games(), event="games"))
@@ -179,14 +202,7 @@ async def run_prices(source: GameBroadcaster = broadcaster, check: float = CHECK
             while True:
                 if len(source.matchups) < GAMES and time.monotonic() - searched_at >= SEARCH_RETRY_SECONDS:
                     searched_at = time.monotonic()
-                    skip = frozenset(source.finished | {m.kalshi.event_ticker for m in source.matchups})
-                    try:
-                        found = await compare.find_matchups(client, GAMES - len(source.matchups), skip=skip)
-                    except httpx.HTTPError:
-                        log.exception("Couldn't look for games; trying again in %ds", SEARCH_RETRY_SECONDS)
-                        found = []
-                    if found:
-                        source.matchups += found
+                    if await source.find_games(client):
                         source.publish_games()
                 # (Re)start the live feeds when the games change.
                 ids = tuple(m.kalshi.event_ticker for m in source.matchups)
@@ -201,13 +217,7 @@ async def run_prices(source: GameBroadcaster = broadcaster, check: float = CHECK
                     status = await kalshi.prices(client, [m.kalshi for m in source.matchups]) if source.matchups else {}
                 except (httpx.HTTPError, KeyError, ValueError):
                     status = {}
-                over = [m for m in source.matchups if kalshi.game_over(status.get(m.kalshi.event_ticker, {}))]
-                for m in over:
-                    log.info("%s is over; looking for the next game", m.kalshi.title)
-                    source.finished.add(m.kalshi.event_ticker)
-                    source.matchups.remove(m)
-                    source.remove(compare.symbol(m))
-                if over:
+                if source.finish_games(status):
                     source.publish_games()
                     searched_at = -SEARCH_RETRY_SECONDS  # fill the places straight away
         finally:
@@ -217,9 +227,64 @@ async def run_prices(source: GameBroadcaster = broadcaster, check: float = CHECK
                     await feeds
 
 
+async def sample_prices(source: GameBroadcaster, client: httpx.AsyncClient) -> None:
+    """Add one point per game to the chart history, with one request to each platform, and drop
+    the games that are over. Only the history changes: nothing is kept as a current price, so the
+    next viewer isn't shown an old one. Without both platforms' prices there's nothing to compare,
+    so that point is skipped."""
+    matchups = list(source.matchups)
+    on_kalshi, on_polymarket = await asyncio.gather(
+        kalshi.prices(client, [m.kalshi for m in matchups]),
+        polymarket.prices(client, [m.polymarket for m in matchups]),
+        return_exceptions=True,
+    )
+    for name, result in (("Kalshi", on_kalshi), ("Polymarket", on_polymarket)):
+        if isinstance(result, Exception):
+            log.warning("No background prices from %s (%s)", name, result.__class__.__name__)
+    if isinstance(on_kalshi, BaseException):
+        return  # can't tell which games are over, either
+    source.finish_games(on_kalshi)
+    if isinstance(on_polymarket, BaseException):
+        return
+    timestamp = datetime.now(timezone.utc).isoformat()
+    for m in source.matchups:
+        prices = {"Kalshi": on_kalshi.get(m.kalshi.event_ticker, {}), "Polymarket": on_polymarket.get(m.polymarket.slug, {})}
+        if all(m.kalshi.away in by_team for by_team in prices.values()):
+            source.history.record(compare.snapshot(m, prices, timestamp))
+
+
+async def run_background(source: GameBroadcaster = broadcaster, every: float = BACKGROUND_SECONDS) -> None:
+    """Keep the charts filled while nobody is watching, until cancelled. Uses little CPU: a
+    request to each platform every `every` seconds, instead of websockets, which send every
+    order book change."""
+    searched_at = -SEARCH_RETRY_SECONDS
+    async with httpx.AsyncClient(timeout=10, headers={"User-Agent": "davidcornes.com prediction markets"}) as client:
+        while True:
+            try:
+                if len(source.matchups) < GAMES and time.monotonic() - searched_at >= SEARCH_RETRY_SECONDS:
+                    searched_at = time.monotonic()
+                    await source.find_games(client)
+                if source.matchups:
+                    finished = len(source.finished)
+                    await sample_prices(source, client)
+                    if len(source.finished) > finished:
+                        searched_at = -SEARCH_RETRY_SECONDS  # fill the places next time round
+            except Exception:  # e.g. an unexpected reply: keep going, nobody is there to restart it
+                log.exception("Background prices failed; trying again in %ds", every)
+            await asyncio.sleep(every)
+
+
+def background_enabled() -> bool:
+    """On by default only on Render (which sets RENDER), so a local server doesn't also collect
+    prices into the live site's database. PREDICTIONS_BACKGROUND=1 or 0 turns it on or off."""
+    return os.environ.get("PREDICTIONS_BACKGROUND", "1" if os.environ.get("RENDER") else "0") != "0"
+
+
 async def run_prices_on_demand(source: GameBroadcaster = broadcaster) -> None:
-    """Fetch prices only while someone is watching the page. Until cancelled."""
-    await run_while_watched(source, lambda: run_prices(source), "prediction market prices")
+    """Stream prices while someone is watching the page; otherwise just sample them for the
+    charts (if background_enabled). Until cancelled."""
+    await run_while_watched(source, lambda: run_prices(source), "prediction market prices",
+                            idle_job=(lambda: run_background(source)) if background_enabled() else None)
 
 
 router = APIRouter(prefix="/api/predictions", tags=["predictions"])

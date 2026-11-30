@@ -1,4 +1,6 @@
-from app.streaming import CrossWindow, PriceHistory, QuoteBroadcaster
+import asyncio
+
+from app.streaming import CrossWindow, PriceHistory, QuoteBroadcaster, run_while_watched
 
 
 def snapshot(bid: str, ask: str, crossed: bool, symbol: str = "BTC-USDT") -> dict:
@@ -89,3 +91,43 @@ def test_a_new_browser_gets_the_history_first_once() -> None:
 
 def test_history_is_off_unless_asked_for() -> None:
     assert QuoteBroadcaster().history is None
+
+
+def test_unsaved_samples_expire_after_an_hour() -> None:
+    clock = Clock()
+    history = PriceHistory(clock=clock)
+    history.record(snapshot("1", "2", False))
+    clock.now += 3601
+    history.record(snapshot("3", "4", False))
+    assert len(history.unsaved) == 1  # with no database, they don't pile up
+
+
+def test_the_idle_job_runs_only_while_nobody_is_watching() -> None:
+    running: set[str] = set()
+    seen: list[set[str]] = []
+
+    async def job(name: str) -> None:
+        running.add(name)
+        try:
+            await asyncio.Event().wait()
+        finally:
+            running.discard(name)
+
+    async def main() -> None:
+        source = QuoteBroadcaster()
+        task = asyncio.create_task(run_while_watched(source, lambda: job("live"), "test", idle_stop=0.02, check=0.01,
+                                                     idle_job=lambda: job("idle")))
+        await asyncio.sleep(0.05)
+        seen.append(set(running))
+        queue = source.subscribe()
+        await asyncio.sleep(0.05)
+        seen.append(set(running))
+        source.unsubscribe(queue)
+        await asyncio.sleep(0.3)
+        seen.append(set(running))
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        seen.append(set(running))
+
+    asyncio.run(main())
+    assert seen == [{"idle"}, {"live"}, {"idle"}, set()]

@@ -1,7 +1,8 @@
 """Keeps each markets page's chart history (the past hour of bids and asks) in the database's
-price_samples table, so a restart or deploy doesn't empty the charts. Once a minute, the new
-samples are inserted and rows over an hour old are deleted (even while nobody is watching, so
-the table empties after an idle hour)."""
+price_samples table, so a restart or deploy doesn't empty the charts. Every 30 minutes, and when
+the server shuts down, the new samples are inserted and rows over an hour old are deleted. The
+charts are served from memory, so saving rarely doesn't delay them; it lets the database (Neon,
+which sleeps after 5 idle minutes) sleep in between. A crash loses at most the last 30 minutes."""
 
 import asyncio
 import logging
@@ -17,7 +18,10 @@ from app.streaming import PriceHistory
 
 log = logging.getLogger(__name__)
 
-SAVE_SECONDS = 60
+SAVE_SECONDS = 30 * 60
+# In a deploy the new server starts before the old one stops and saves its last samples, so the
+# new one loads the saved history again this long after starting.
+RELOAD_SECONDS = 3 * 60
 
 
 def utc(moment: datetime) -> datetime:
@@ -39,7 +43,7 @@ class PriceSamples:
         points: dict[str, dict[int, dict]] = {}
         with Session(self.engine) as session:
             for row in session.scalars(query):
-                t = int(utc(row.sampled_at).timestamp() * 1000)
+                t = round(utc(row.sampled_at).timestamp() * 1000)  # exactly the saved time, so reloading adds no copies
                 quotes = points.setdefault(row.symbol, {}).setdefault(t, {})
                 quotes[row.venue] = [None if row.bid is None else float(row.bid), None if row.ask is None else float(row.ask)]
         return {symbol: [[t, quotes] for t, quotes in sorted(by_time.items())] for symbol, by_time in points.items()}
@@ -67,30 +71,47 @@ class PriceSamples:
             session.execute(delete(PriceSample).where(PriceSample.sampled_at < cutoff))
 
 
+async def load_history(history: PriceHistory, page: str, store: PriceSamples) -> None:
+    try:
+        saved = await asyncio.to_thread(store.load, page, history.seconds)
+        history.restore(saved)
+        log.info("Loaded %s chart history (%d symbols)", page, len(saved))
+    except Exception:
+        log.exception("Couldn't load %s chart history", page)
+
+
+async def save_history(history: PriceHistory, page: str, store: PriceSamples) -> None:
+    """Insert the new samples and delete rows over an hour old."""
+    history.prune()
+    samples = history.take_unsaved()
+    try:
+        if samples:
+            await asyncio.to_thread(store.save, page, samples)
+            samples = []  # stored, even if deleting the old rows fails
+        await asyncio.to_thread(store.delete_older_than, history.seconds)
+    except Exception:
+        log.exception("Couldn't save %s chart history", page)
+    finally:
+        # Not stored (an error, or shutting down part way): try again next time. Any that were
+        # stored after all are skipped then.
+        history.unsaved = samples + history.unsaved
+
+
 async def keep_history_saved(history: PriceHistory, page: str, store: PriceSamples | None = None,
-                             every: float = SAVE_SECONDS) -> None:
-    """Load the page's saved history, then every `every` seconds insert new samples and delete
-    rows over an hour old. Does nothing without a database (DATABASE_URL). Until cancelled."""
+                             every: float = SAVE_SECONDS, reload_after: float = RELOAD_SECONDS) -> None:
+    """Load the page's saved history (and again after reload_after seconds), then save it every
+    `every` seconds and once more when cancelled. Does nothing without a database (DATABASE_URL)."""
     if store is None:
         engine = default_engine()
         if engine is None:
             return
         store = PriceSamples(engine)
     try:
-        saved = await asyncio.to_thread(store.load, page, history.seconds)
-        history.restore(saved)
-        log.info("Restored %s chart history (%d symbols)", page, len(saved))
-    except Exception:
-        log.exception("Couldn't load %s chart history; starting empty", page)
-    history.take_unsaved()  # what was just loaded is already stored
-    while True:
-        await asyncio.sleep(every)
-        history.prune()
-        samples = history.take_unsaved()
-        try:
-            if samples:
-                await asyncio.to_thread(store.save, page, samples)
-            await asyncio.to_thread(store.delete_older_than, history.seconds)
-        except Exception:
-            history.unsaved = samples + history.unsaved  # try again next time
-            log.exception("Couldn't save %s chart history", page)
+        await load_history(history, page, store)
+        await asyncio.sleep(reload_after)
+        await load_history(history, page, store)
+        while True:
+            await asyncio.sleep(every)
+            await save_history(history, page, store)
+    finally:
+        await save_history(history, page, store)  # shutting down

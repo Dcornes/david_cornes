@@ -42,4 +42,7 @@ COPY --from=frontend /frontend/dist/frontend/browser ./static
 
 # Render provides PORT; default to 8000 for local runs.
 EXPOSE 8000
-CMD ["sh", "-c", "fastapi run app/main.py --host 0.0.0.0 --port ${PORT:-8000}"]
+# On shutdown, open price streams get 10 seconds before they're closed (the default is to wait for
+# them forever), so the chart history is saved before Render's 30-second limit. exec: uvicorn
+# itself gets the shutdown signal, not the shell.
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --timeout-graceful-shutdown 10"]

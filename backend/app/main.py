@@ -30,7 +30,10 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Little runs in the background, to keep CPU and requests to other sites down:
     # - exchange quotes stream only while someone has the markets page open (MARKET_DATA_ENABLED=0: never);
-    # - Kalshi and Polymarket prices are fetched only while someone has that page open (PREDICTIONS_ENABLED=0: never);
+    # - Kalshi and Polymarket prices stream only while someone has that page open; otherwise, on Render,
+    #   they're requested every 30 seconds for the charts (PREDICTIONS_BACKGROUND=0: not then;
+    #   PREDICTIONS_ENABLED=0: never);
+    # - chart history is saved every 30 minutes and on shutdown, so the database can sleep in between;
     # - snow totals and Lift Blog data are fetched when asked for and stale, and kept in the database
     #   (SNOW_ENABLED=0 stops snow fetching);
     # - Strava is checked daily and the lift maps monthly (LIFTS_ENABLED=0 turns both off).
@@ -54,8 +57,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     yield
     for task in tasks:
         task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+    # Wait for them all, even if one had failed: the chart history is saved as it stops.
+    await asyncio.gather(*tasks, return_exceptions=True)
 
 
 app = FastAPI(title="API", lifespan=lifespan)

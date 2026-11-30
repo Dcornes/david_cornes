@@ -4,7 +4,7 @@ import time
 from sqlalchemy import create_engine
 from sqlalchemy.pool import StaticPool
 
-from app.history_store import PriceSamples, keep_history_saved
+from app.history_store import PriceSamples, keep_history_saved, save_history
 from app.models import PriceSample
 from app.streaming import PriceHistory
 
@@ -48,7 +48,7 @@ def test_the_saver_restores_then_inserts_new_samples() -> None:
     history = PriceHistory()
 
     async def main() -> None:
-        task = asyncio.create_task(keep_history_saved(history, "markets", store, every=0.05))
+        task = asyncio.create_task(keep_history_saved(history, "markets", store, every=0.05, reload_after=0))
         await asyncio.sleep(0.1)
         history.record({"symbol": "BTC-USDT", "exchanges": [{"exchange": "OKX", "bid": "101", "ask": "102"}]})
         await asyncio.sleep(0.2)
@@ -65,3 +65,42 @@ def test_no_database_no_saving(monkeypatch) -> None:
     from app import db
     db.engine.cache_clear()
     asyncio.run(asyncio.wait_for(keep_history_saved(PriceHistory(), "markets"), 1))  # returns at once
+
+
+def test_unsaved_samples_are_saved_on_shutdown() -> None:
+    store = sqlite_store()
+    history = PriceHistory()
+
+    async def main() -> None:
+        task = asyncio.create_task(keep_history_saved(history, "markets", store))  # won't save for 30 minutes
+        await asyncio.sleep(0.1)
+        history.record({"symbol": "BTC-USDT", "exchanges": [{"exchange": "OKX", "bid": "101", "ask": "102"}]})
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(main())
+    assert [p[1]["OKX"] for p in store.load("markets", 3600)["BTC-USDT"]] == [[101.0, 102.0]]
+
+
+def test_reloading_picks_up_what_the_old_server_saved_without_copies() -> None:
+    store = sqlite_store()
+    t1, t2, t3 = ms(90), ms(60), ms(30)
+    store.save("markets", [("BTC-USDT", t1, {"OKX": [1, 2]})])
+    history = PriceHistory()
+    history.restore(store.load("markets", 3600))
+    history.points["BTC-USDT"].append([t3, {"OKX": [5, 6]}])  # recorded by this server
+    store.save("markets", [("BTC-USDT", t2, {"OKX": [3, 4]})])  # the old server's last save
+    for _ in range(2):
+        history.restore(store.load("markets", 3600))
+    assert [p[0] for p in history.points["BTC-USDT"]] == [t1, t2, t3]
+
+
+def test_samples_that_fail_to_save_are_kept_for_next_time() -> None:
+    class Broken(PriceSamples):
+        def save(self, page, samples) -> None:
+            raise RuntimeError("down")
+
+    history = PriceHistory()
+    history.record({"symbol": "BTC-USDT", "exchanges": []})
+    asyncio.run(save_history(history, "markets", Broken(sqlite_store().engine)))
+    assert len(history.unsaved) == 1
