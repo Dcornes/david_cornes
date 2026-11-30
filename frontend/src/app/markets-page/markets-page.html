@@ -53,8 +53,16 @@
     </ul>
   </section>
 
+  @if (snapshots().length > 1) {
+    <nav class="jump" aria-label="Jump to a pair">
+      @for (s of snapshots(); track s.symbol) {
+        <a [href]="'#pair-' + s.symbol" (click)="jump($event, 'pair-' + s.symbol)">{{ s.symbol }}</a>
+      }
+    </nav>
+  }
+
   @for (s of snapshots(); track s.symbol) {
-    <section class="market" [attr.aria-labelledby]="'m-' + s.symbol">
+    <section class="market" [id]="'pair-' + s.symbol" [attr.aria-labelledby]="'m-' + s.symbol">
       <div class="market-head">
         <h2 [id]="'m-' + s.symbol">
           {{ s.symbol }}

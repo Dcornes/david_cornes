@@ -35,7 +35,7 @@ a:hover {
   justify-content: space-between;
   align-items: flex-start;
   gap: 1rem;
-  padding-bottom: clamp(3rem, 10vh, 6rem);
+  padding-bottom: 1.25rem; /* the data starts right away */
   border-bottom: 1px solid var(--line);
 }
 
@@ -166,6 +166,51 @@ nav a {
 section {
   padding-top: 1.25rem;
   border-top: 1px solid var(--line);
+}
+
+/* Each currency pair or game: a card. */
+section.market {
+  margin-top: 1.5rem;
+  padding: 1.25rem 1.5rem 1.5rem;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  scroll-margin-top: 4rem; /* clear of the sticky jump links */
+}
+
+section.market + section.market {
+  margin-top: 1.25rem;
+}
+
+/* Links to each pair or game, kept at the top while scrolling. */
+.jump {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  display: flex;
+  justify-content: flex-start; /* not the site menu's right alignment */
+  gap: 0.5rem;
+  margin: 1rem 0 0;
+  padding: 0.6rem 0;
+  overflow-x: auto;
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+}
+
+.jump a {
+  flex: none;
+  padding: 0.3rem 0.8rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.jump a:hover {
+  opacity: 1;
+  border-color: var(--muted);
 }
 
 section + section {
@@ -370,6 +415,10 @@ tbody th {
 }
 
 @media (max-width: 860px) {
+  section.market {
+    padding: 1rem 0.9rem 1.25rem;
+  }
+
 
   .page {
     padding: 1.25rem 1rem 1.5rem;

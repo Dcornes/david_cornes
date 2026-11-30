@@ -6,6 +6,8 @@
   --muted: #666666;
   /* --text at ~15% over --bg */
   --line: #d7d2c1;
+  /* Panels and cards: a little lighter than the page */
+  --surface: #f7f3e6;
   color-scheme: light;
 }
 
@@ -15,6 +17,7 @@
     --text: #000000;
     --muted: #555555;
     --line: #cccccc;
+    --surface: #ffffff;
     color-scheme: light;
   }
 }

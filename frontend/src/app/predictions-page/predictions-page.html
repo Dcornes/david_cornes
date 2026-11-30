@@ -53,10 +53,18 @@
     </ul>
   </section>
 
+  @if (rows().length > 1) {
+    <nav class="jump" aria-label="Jump to a game">
+      @for (row of rows(); track row.game.id) {
+        <a [href]="'#game-' + $index" (click)="jump($event, 'game-' + $index)">{{ row.game.title }}</a>
+      }
+    </nav>
+  }
+
   @for (row of rows(); track row.game.id) {
     @let g = row.game;
     @let s = row.snapshot;
-    <section class="market" [attr.aria-labelledby]="'g-' + $index">
+    <section class="market" [id]="'game-' + $index" [attr.aria-labelledby]="'g-' + $index">
       <p class="game-line muted">
         <strong class="game-title" [id]="'g-' + $index">{{ g.title }}</strong>
         @if (g.start) {

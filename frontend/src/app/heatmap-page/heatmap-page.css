@@ -32,7 +32,7 @@ a:hover {
   justify-content: space-between;
   align-items: flex-start;
   gap: 1rem;
-  padding-bottom: clamp(3rem, 10vh, 6rem);
+  padding-bottom: 1.25rem; /* the data starts right away */
   border-bottom: 1px solid var(--line);
 }
 

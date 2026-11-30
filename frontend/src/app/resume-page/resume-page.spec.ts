@@ -37,10 +37,21 @@ describe('ResumePage', () => {
     });
   });
 
+  it('shows each project as a card linking to it', () => {
+    const fixture = TestBed.createComponent(ResumePage);
+    fixture.detectChanges();
+    const cards = [...(fixture.nativeElement as HTMLElement).querySelectorAll<HTMLAnchorElement>('.projects a.project')];
+    expect(cards.map((c) => c.getAttribute('href'))).toEqual(['/markets', '/predictions', '/ski']);
+    expect(cards[0].textContent).toContain('Live markets');
+    expect(cards[0].querySelector('.live')?.textContent).toContain('Live');
+    expect(cards[2].querySelector('.live')).toBeNull(); // Ski Stats isn't a live stream
+    expect(cards.every((c) => c.querySelector('img')?.getAttribute('src')?.startsWith('/projects/'))).toBe(true);
+  });
+
   it('links to the project pages from the Projects menu', () => {
     const fixture = TestBed.createComponent(ResumePage);
     fixture.detectChanges();
-    const page = fixture.nativeElement as HTMLElement;
+    const page = (fixture.nativeElement as HTMLElement).querySelector('app-site-nav') as HTMLElement;
     const button = page.querySelector<HTMLButtonElement>('.menu-button')!;
     expect(button.textContent).toContain('Projects');
     expect(page.querySelector('a[href="/markets"]')).toBeNull(); // closed by default

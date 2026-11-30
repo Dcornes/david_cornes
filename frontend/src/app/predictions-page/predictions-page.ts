@@ -93,6 +93,12 @@ export class PredictionsPage implements OnInit {
   /** A chart axis or tooltip price in cents. */
   protected readonly formatCents = (value: number): string => this.cents(String(value));
 
+  /** Scroll to a pair or game (without the router treating the link as a navigation). */
+  protected jump(event: Event, id: string): void {
+    event.preventDefault();
+    document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+
   protected moveClass(direction: Direction | undefined): string {
     return direction === 1 ? 'up' : direction === -1 ? 'down' : '';
   }

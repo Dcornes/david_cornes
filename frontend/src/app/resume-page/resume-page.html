@@ -9,6 +9,28 @@
     </app-site-nav>
   </header>
 
+  <section class="projects" aria-labelledby="projects-heading">
+    <h2 id="projects-heading">Projects</h2>
+    <ul class="project-list">
+      @for (project of projects; track project.path) {
+        <li>
+          <a class="project" [routerLink]="project.path">
+            <img [src]="project.image" alt="" width="800" height="450" loading="lazy" />
+            <span class="project-text">
+              <span class="project-title">
+                {{ project.title }}
+                @if (project.live) {
+                  <span class="live"><span class="live-dot" aria-hidden="true"></span>Live</span>
+                }
+              </span>
+              <span class="project-description">{{ project.description }}</span>
+            </span>
+          </a>
+        </li>
+      }
+    </ul>
+  </section>
+
   <div class="layout">
     <aside class="intro">
       <p class="summary">{{ resume.summary }}</p>

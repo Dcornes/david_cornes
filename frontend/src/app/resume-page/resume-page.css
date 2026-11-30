@@ -23,14 +23,117 @@ a:hover {
   opacity: 0.6;
 }
 
-/* --- Top bar + empty hero space --- */
+/* --- Top bar --- */
 .topbar {
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
   gap: 1rem;
-  padding-bottom: clamp(6rem, 18vh, 14rem);
+  padding-bottom: clamp(2.5rem, 7vh, 4.5rem);
   border-bottom: 1px solid var(--line);
+}
+
+/* --- Projects: a card each, with a screenshot --- */
+.projects {
+  padding: 1.5rem 0 3rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.project-list {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1.25rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.project {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  transition: border-color 0.15s, box-shadow 0.15s, transform 0.15s;
+}
+
+.project:hover {
+  opacity: 1;
+  border-color: var(--muted);
+  box-shadow: 0 6px 18px rgb(0 0 0 / 0.08);
+  transform: translateY(-2px);
+}
+
+.project:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
+}
+
+.project img {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  object-position: top;
+  border-bottom: 1px solid var(--line);
+}
+
+.project-text {
+  display: grid;
+  gap: 0.35rem;
+  padding: 0.9rem 1rem 1.1rem;
+}
+
+.project-title {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+.project-description {
+  color: var(--muted);
+  font-size: 0.8125rem;
+  line-height: 1.5;
+}
+
+.live {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.1rem 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 0.6875rem;
+  font-weight: 600;
+}
+
+.live-dot {
+  width: 0.45rem;
+  height: 0.45rem;
+  border-radius: 50%;
+  background: #2f6f45;
+}
+
+@media (max-width: 860px) {
+  .project-list {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .project {
+    transition: none;
+  }
+
+  .project:hover {
+    transform: none;
+  }
 }
 
 h1 {
