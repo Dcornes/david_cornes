@@ -28,7 +28,7 @@ from app.streaming import QuoteBroadcaster, event_stream, price_changed, run_whi
 log = logging.getLogger(__name__)
 
 POLL_SECONDS = 2  # Kalshi's prices when there's no API key for its websocket
-BACKGROUND_SECONDS = 30  # between price requests while nobody is watching (charts join points up to 60 s apart)
+BACKGROUND_SECONDS = 30  # between price requests while nobody is watching (charts join points up to 90 s apart)
 CHECK_SECONDS = 30  # how often to ask Kalshi whether a game is over (and look for games, when short)
 RECONNECT_SECONDS = (1, 30)  # a dropped websocket is retried after 1 s, doubling up to 30 s
 GAMES = 3  # shown at once, most traded first

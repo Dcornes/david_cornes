@@ -4,7 +4,9 @@ import { HISTORY_MS, HistoryPoint } from './market-stream';
 
 const HEIGHT = 190;
 const MARGIN = { top: 10, right: 12, bottom: 24, left: 58 };
-const GAP_MS = 60_000; // points further apart than this weren't streaming in between: the line breaks
+/** Points further apart than this weren't being collected in between: the line breaks. Background
+ * points are 30 s apart (plus request time), so one missed point doesn't break it. */
+const GAP_MS = 90_000;
 
 /** One moment's best bid and ask across exchanges, and where each was. */
 interface Best {
