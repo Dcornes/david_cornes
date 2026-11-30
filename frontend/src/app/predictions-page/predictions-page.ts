@@ -1,7 +1,7 @@
 import { DatePipe, DecimalPipe } from '@angular/common';
 import { Component, computed, inject, OnInit, signal } from '@angular/core';
 import { RouterLink } from '@angular/router';
-import { Direction, FeedState, MarketSnapshot, MarketStream } from '../shared/markets/market-stream';
+import { Direction, FeedState, MarketSnapshot, MarketStream, StreamStatus } from '../shared/markets/market-stream';
 import { TimeZonePipe } from '../shared/time-zone.pipe';
 import { PriceChart } from '../shared/markets/price-chart';
 import { SiteNav } from '../site-nav/site-nav';
@@ -33,6 +33,13 @@ const FEED_LABELS: Record<FeedView, string> = {
  * exchanges. Prices are dollars per contract that pays $1 if the team wins, so 53¢ is also a
  * 53% chance.
  */
+const STATUS_LABELS: Record<StreamStatus, string> = {
+  connecting: 'Connecting…',
+  live: 'Live',
+  reconnecting: 'Reconnecting…',
+  paused: 'Paused',
+};
+
 @Component({
   imports: [DatePipe, DecimalPipe, PriceChart, RouterLink, SiteNav, TimeZonePipe],
   providers: [MarketStream],
@@ -54,6 +61,9 @@ export class PredictionsPage implements OnInit {
   protected readonly snapshots = computed(() =>
     this.rows().flatMap((r) => (r.snapshot ? [r.snapshot] : [])),
   );
+
+  /** The badge by the page's name: whether prices are streaming. */
+  protected readonly statusLabel = computed(() => STATUS_LABELS[this.market.status()]);
 
   protected readonly feedRows = computed(() => {
     const connected = this.market.status() === 'live';

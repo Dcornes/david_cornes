@@ -25,7 +25,7 @@ p {
 }
 
 h1 {
-  font-size: 1.125rem;
+  font-size: var(--text-base);
   font-weight: 600;
   line-height: 1.3;
 }
@@ -38,9 +38,14 @@ h1 a:hover {
   opacity: 0.6;
 }
 
+/* "David Cornes" small above; the page's name as the headline. */
 h1 .muted {
   display: block;
-  font-weight: 400;
+  margin-top: 0.1rem;
+  color: var(--text);
+  font-size: var(--text-xl);
+  font-weight: 600;
+  letter-spacing: -0.01em;
 }
 
 /* --- Resort switcher: pills, the chosen one filled --- */
@@ -70,6 +75,7 @@ h1 .muted {
 
 .resorts a:hover {
   border-color: var(--text);
+  background: var(--surface);
 }
 
 .resorts a.active {
@@ -145,11 +151,12 @@ h1 .muted {
 
 .features a:hover {
   color: var(--text);
+  border-bottom-color: var(--line);
 }
 
 .features a.active {
   color: var(--text);
-  border-bottom-color: #fc5200;
+  border-bottom-color: var(--accent);
 }
 
 .feature {
@@ -210,9 +217,13 @@ h1 .muted {
   border-left: 1px solid var(--text);
 }
 
+.view-toggle button:not(.active):hover {
+  background: var(--surface);
+}
+
 .view-toggle button.active {
-  background: #fc5200;
-  color: #fff;
+  background: var(--accent);
+  color: var(--on-accent);
 }
 
 .map-view {

@@ -39,6 +39,7 @@ import { filter } from 'rxjs';
     .current,
     .menu-button.current {
       text-decoration: underline;
+      text-decoration-color: var(--accent);
       text-decoration-thickness: 2px;
       text-underline-offset: 6px;
     }

@@ -247,7 +247,7 @@ describe('MarketsPage', () => {
   it('ignores an update for a pair it has no snapshot for', () => {
     FakeEventSource.last.sendEvent('update', { symbol: 'XRP-USD', changed: [], removed: [], best_bid: null, best_ask: null, spread: null, crossed: false });
     fixture.detectChanges();
-    expect(page.querySelectorAll('.market').length).toBe(0);
+    expect(page.querySelectorAll('.market:not(.skeleton-card)').length).toBe(0); // only loading placeholders
   });
 
   it('stays live while connected even if prices have not changed for a while', () => {

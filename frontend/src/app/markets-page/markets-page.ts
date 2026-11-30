@@ -2,7 +2,7 @@ import { DatePipe } from '@angular/common';
 import { Component, computed, inject, OnInit, signal } from '@angular/core';
 import { RouterLink } from '@angular/router';
 import { SiteNav } from '../site-nav/site-nav';
-import { Direction, FeedState, MarketSnapshot, MarketStream } from '../shared/markets/market-stream';
+import { Direction, FeedState, MarketSnapshot, MarketStream, StreamStatus } from '../shared/markets/market-stream';
 import { TimeZonePipe } from '../shared/time-zone.pipe';
 import { PriceChart } from '../shared/markets/price-chart';
 import { withoutConverted } from './without-converted';
@@ -26,6 +26,13 @@ const FEED_LABELS: Record<FeedView, string> = {
   unknown: 'Unknown',
 };
 
+const STATUS_LABELS: Record<StreamStatus, string> = {
+  connecting: 'Connecting…',
+  live: 'Live',
+  reconnecting: 'Reconnecting…',
+  paused: 'Paused',
+};
+
 @Component({
   imports: [DatePipe, PriceChart, RouterLink, SiteNav, TimeZonePipe],
   providers: [MarketStream],
@@ -45,6 +52,9 @@ export class MarketsPage implements OnInit {
   );
 
   /** One row per exchange for the status section. */
+  /** The badge by the page's name: whether prices are streaming. */
+  protected readonly statusLabel = computed(() => STATUS_LABELS[this.market.status()]);
+
   protected readonly feedRows = computed(() => {
     const connected = this.market.status() === 'live';
     return this.market.feeds().map((feed) => {

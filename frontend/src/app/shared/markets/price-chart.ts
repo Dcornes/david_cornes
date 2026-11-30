@@ -168,13 +168,6 @@ interface Line {
       padding-left: 0.75rem;
       font-weight: 600;
     }
-
-    .empty {
-      display: grid;
-      place-items: center;
-      color: var(--muted);
-      font-size: 0.8125rem;
-    }
   `,
   template: `
     <div class="head">
@@ -227,7 +220,8 @@ interface Line {
           </div>
         }
       } @else {
-        <div class="empty" [style.height.px]="height">Waiting for prices…</div>
+        <!-- A placeholder in the chart's shape until there are prices to draw. -->
+        <div class="skeleton" [style.height.px]="height" aria-label="Waiting for prices" role="img"></div>
       }
     </div>
   `,

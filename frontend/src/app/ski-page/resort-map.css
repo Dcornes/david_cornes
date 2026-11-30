@@ -116,7 +116,7 @@ figure {
 }
 
 :host ::ng-deep .resort-marker:focus-visible .label {
-  outline: 2px solid #fc5200;
+  outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
 
@@ -347,8 +347,8 @@ figure {
   padding: 0.55rem;
   border: 0;
   border-radius: 6px;
-  background: #fc5200;
-  color: #fff;
+  background: var(--accent);
+  color: var(--on-accent);
   font: inherit;
   font-weight: 600;
   cursor: pointer;
@@ -375,7 +375,7 @@ figure {
 }
 
 .layers input {
-  accent-color: #fc5200;
+  accent-color: var(--accent);
 }
 
 .layers + .small {

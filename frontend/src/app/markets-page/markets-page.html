@@ -2,7 +2,11 @@
   <header class="topbar">
     <h1>
       <a routerLink="/">David Cornes</a>
-      <span class="muted">Live markets</span>
+      <span class="muted">Live markets
+        <span class="live-badge" [class]="market.status()" role="status">
+          <span class="dot" aria-hidden="true"></span>{{ statusLabel() }}
+        </span>
+      </span>
     </h1>
     <app-site-nav />
   </header>
@@ -139,14 +143,22 @@
           </table>
         </div>
       } @else {
-        <p class="muted empty">Waiting for prices…</p>
+        <div class="skeleton table" aria-hidden="true"></div>
       }
       <app-price-chart class="chart" title="Past hour" [points]="market.history()[s.symbol] ?? []" [format]="formatPrice" />
       <app-price-chart class="chart" title="Spread, past hour" mode="spread" [points]="market.history()[s.symbol] ?? []" [format]="formatPrice" />
     </section>
   } @empty {
-    @if (market.status() === 'live') {
-      <p class="muted empty">Waiting for the first prices…</p>
+    @if (market.status() !== 'paused') {
+      <p class="visually-hidden" role="status">Loading prices…</p>
+      @for (placeholder of [1, 2]; track placeholder) {
+    <section class="market skeleton-card" aria-hidden="true">
+          <div class="skeleton bar" style="width: 9rem"></div>
+          <div class="skeleton bar tall" style="width: 14rem"></div>
+          <div class="skeleton table"></div>
+          <div class="skeleton chart"></div>
+        </section>
+      }
     }
   }
 

@@ -38,14 +38,19 @@ a:hover {
 }
 
 h1 {
-  font-size: 1.125rem;
+  font-size: var(--text-base);
   font-weight: 600;
   line-height: 1.3;
 }
 
+/* "David Cornes" small above; the page's name as the headline. */
 h1 .muted {
   display: block;
-  font-weight: 400;
+  margin-top: 0.1rem;
+  color: var(--text);
+  font-size: var(--text-xl);
+  font-weight: 600;
+  letter-spacing: -0.01em;
 }
 
 .empty {
@@ -504,7 +509,7 @@ tbody th {
 
 .thumb-btn.current img,
 .thumb-btn.current .live-tile {
-  border-color: #fc5200;
+  border-color: var(--accent);
 }
 
 .live-tile {
