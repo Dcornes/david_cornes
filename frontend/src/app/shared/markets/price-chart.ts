@@ -6,14 +6,6 @@ const HEIGHT = 190;
 const MARGIN = { top: 10, right: 12, bottom: 24, left: 58 };
 const GAP_MS = 60_000; // points further apart than this weren't streaming in between: the line breaks
 
-type Side = 'bid' | 'ask';
-// Two series as solid lines: the best bid in blue and the best ask in red (from the chart palette),
-// named in the legend above the chart.
-const SERIES: { side: Side; label: string; color: string }[] = [
-  { side: 'bid', label: 'Best bid', color: '#2a78d6' },
-  { side: 'ask', label: 'Best ask', color: '#e34948' },
-];
-
 /** One moment's best bid and ask across exchanges, and where each was. */
 interface Best {
   t: number;
@@ -21,8 +13,35 @@ interface Best {
   ask: { value: number; venue: string } | null;
 }
 
+/** A line on the chart: what it shows at each moment (a value, and where it came from). */
+interface Series {
+  key: string;
+  label: string;
+  color: string;
+  read: (p: Best) => { value: number; venue: string } | null;
+}
+
+/** The prices chart: the best bid in blue and the best ask in red (solid lines, from the chart palette). */
+const PRICES: Series[] = [
+  { key: 'bid', label: 'Best bid', color: '#2a78d6', read: (p) => p.bid },
+  { key: 'ask', label: 'Best ask', color: '#e34948', read: (p) => p.ask },
+];
+
+/** The spread chart: best ask minus best bid (below zero: crossed), one violet line. */
+const SPREAD: Series[] = [
+  {
+    key: 'spread',
+    label: 'Spread',
+    color: '#6250d6',
+    read: (p) => (p.bid && p.ask ? {
+      value: Math.round((p.ask.value - p.bid.value) * 1e8) / 1e8, // without float noise
+      venue: p.bid.venue === p.ask.venue ? p.bid.venue : `bid ${p.bid.venue}, ask ${p.ask.venue}`,
+    } : null),
+  },
+];
+
 interface Line {
-  side: Side;
+  key: string;
   label: string;
   color: string;
   path: string;
@@ -30,9 +49,10 @@ interface Line {
 }
 
 /**
- * The past hour of a symbol's best bid and best ask across exchanges (a blue and a red line),
- * moving with time. Where the bid line rises above the ask line, the market was crossed. Hover for
- * both prices at that moment and the exchanges they were on. Drawn as SVG, sized to its container.
+ * The past hour of a symbol's best bid and best ask across exchanges (mode "prices": a blue and a
+ * red line; where the bid rises above the ask, the market was crossed), or of the spread between
+ * them (mode "spread": one line, with zero marked; below it, crossed). Moves with time; hover for
+ * the values at that moment and the exchanges they were on. Drawn as SVG, sized to its container.
  */
 @Component({
   selector: 'app-price-chart',
@@ -87,6 +107,11 @@ interface Line {
 
     .grid {
       stroke: var(--line);
+      stroke-width: 1;
+    }
+
+    .zero {
+      stroke: var(--muted);
       stroke-width: 1;
     }
 
@@ -154,7 +179,7 @@ interface Line {
   template: `
     <div class="head">
       <span class="title">{{ title() }}</span>
-      @for (series of series; track series.side) {
+      @for (series of legend(); track series.key) {
         <span class="key">
           <span class="swatch" [style.background]="series.color" [style.color]="series.color"></span>
           {{ series.label }}
@@ -164,23 +189,26 @@ interface Line {
     <div #box>
       @if (lines().length) {
         <svg [attr.viewBox]="'0 0 ' + width() + ' ' + height" [attr.height]="height" role="img"
-          [attr.aria-label]="title() + ': best bid and best ask across exchanges over the past hour'"
+          [attr.aria-label]="title() + (mode() === 'spread' ? ': spread between the best bid and ask' : ': best bid and best ask across exchanges') + ' over the past hour'"
           (pointermove)="hover($event)" (pointerleave)="hovered.set(null)">
           <g class="axis">
             @for (tick of yTicks(); track tick.value) {
               <line class="grid" [attr.x1]="margin.left" [attr.x2]="width() - margin.right" [attr.y1]="tick.y" [attr.y2]="tick.y" />
               <text [attr.x]="margin.left - 6" [attr.y]="tick.y" text-anchor="end" dominant-baseline="middle">{{ format()(tick.value) }}</text>
             }
+            @if (zeroY() !== null) {
+              <line class="zero" [attr.x1]="margin.left" [attr.x2]="width() - margin.right" [attr.y1]="zeroY()" [attr.y2]="zeroY()" />
+            }
             @for (tick of xTicks(); track tick.t) {
               <text [attr.x]="tick.x" [attr.y]="height - 6" text-anchor="middle">{{ tick.t | date: 'HH:mm' }}</text>
             }
           </g>
-          @for (line of lines(); track line.side) {
+          @for (line of lines(); track line.key) {
             <path class="line" [attr.d]="line.path" [attr.stroke]="line.color" />
           }
           @if (hovered(); as h) {
             <line class="crosshair" [attr.x1]="h.x" [attr.x2]="h.x" [attr.y1]="margin.top" [attr.y2]="height - margin.bottom" />
-            @for (row of h.rows; track row.side) {
+            @for (row of h.rows; track row.key) {
               <circle class="dot" [attr.cx]="h.x" [attr.cy]="row.y" r="4" [attr.fill]="row.color" />
             }
           }
@@ -190,7 +218,7 @@ interface Line {
         @if (hovered(); as h) {
           <div class="tooltip" [style.left.px]="h.tipLeft" [style.top.px]="margin.top + 22">
             <div class="time">{{ h.t | date: 'HH:mm:ss' }}</div>
-            @for (row of h.rows; track row.side) {
+            @for (row of h.rows; track row.key) {
               <div class="row">
                 <span class="swatch" [style.background]="row.color" [style.color]="row.color"></span>
                 {{ row.label }} <span class="venue">{{ row.venue }}</span><span>{{ format()(row.value) }}</span>
@@ -210,6 +238,8 @@ export class PriceChart implements AfterViewInit, OnDestroy {
   readonly format = input<(value: number) => string>((v) => String(v));
   /** The y-axis spans at least this much (e.g. 5¢), so a flat price doesn't fill it with one value. */
   readonly minSpan = input(0);
+  /** "prices": the best bid and best ask; "spread": best ask minus best bid. */
+  readonly mode = input<'prices' | 'spread'>('prices');
 
   protected readonly height = HEIGHT;
   protected readonly margin = MARGIN;
@@ -220,14 +250,16 @@ export class PriceChart implements AfterViewInit, OnDestroy {
     x: number;
     t: number;
     tipLeft: number;
-    rows: { side: Side; label: string; venue: string; color: string; value: number; y: number }[];
+    rows: { key: string; label: string; venue: string; color: string; value: number; y: number }[];
   } | null>(null);
   private resize?: ResizeObserver;
   private tick?: ReturnType<typeof setInterval>;
 
   protected readonly plotWidth = computed(() => Math.max(10, this.width() - MARGIN.left - MARGIN.right));
 
-  protected readonly series = SERIES;
+  private readonly series = computed(() => (this.mode() === 'spread' ? SPREAD : PRICES));
+  /** A single line needs no legend: the title names it. */
+  protected readonly legend = computed(() => (this.series().length > 1 ? this.series() : []));
 
   /** Each point in the window as its best bid (highest) and best ask (lowest) across exchanges. */
   private readonly best = computed<Best[]>(() => {
@@ -246,9 +278,13 @@ export class PriceChart implements AfterViewInit, OnDestroy {
   });
 
   private readonly yDomain = computed<[number, number]>(() => {
-    const values = this.best().flatMap((p) => [p.bid?.value, p.ask?.value]).filter((v): v is number => v != null);
+    const values = this.best().flatMap((p) => this.series().map((series) => series.read(p)?.value))
+      .filter((v): v is number => v != null);
     if (!values.length) {
       return [0, 1];
+    }
+    if (this.mode() === 'spread') {
+      values.push(0); // zero always shows: the line between a normal and a crossed market
     }
     const [low, high] = [Math.min(...values), Math.max(...values)];
     // At least minSpan (or 0.02% of the price) tall, centred on the prices, plus a little room.
@@ -268,12 +304,12 @@ export class PriceChart implements AfterViewInit, OnDestroy {
 
   protected readonly lines = computed<Line[]>(() => {
     this.width();
-    return SERIES.map(({ side, label, color }) => {
+    return this.series().map(({ key, label, color, read }) => {
       let path = '';
       let previous: number | null = null;
       let end: Line['end'] = null;
       for (const p of this.best()) {
-        const value = p[side]?.value;
+        const value = read(p)?.value;
         if (value == null) {
           previous = null;
           continue;
@@ -283,9 +319,12 @@ export class PriceChart implements AfterViewInit, OnDestroy {
         previous = p.t;
         end = { x, y, value };
       }
-      return { side, label, color, path, end };
+      return { key, label, color, path, end };
     }).filter((line) => line.path);
   });
+
+  /** Where zero is on the spread chart (null on the prices chart). */
+  protected readonly zeroY = computed(() => (this.mode() === 'spread' ? this.y(0) : null));
 
   protected readonly yTicks = computed(() => {
     const [low, high] = this.yDomain();
@@ -318,9 +357,9 @@ export class PriceChart implements AfterViewInit, OnDestroy {
     const t = this.now() - HISTORY_MS + ((px - MARGIN.left) / this.plotWidth()) * HISTORY_MS;
     const nearest = points.reduce((best, p) => (Math.abs(p.t - t) < Math.abs(best.t - t) ? p : best));
     const x = this.x(nearest.t);
-    const rows = SERIES.flatMap(({ side, label, color }) => {
-      const best = nearest[side];
-      return best ? [{ side, label, color, venue: best.venue, value: best.value, y: this.y(best.value) }] : [];
+    const rows = this.series().flatMap(({ key, label, color, read }) => {
+      const found = read(nearest);
+      return found ? [{ key, label, color, venue: found.venue, value: found.value, y: this.y(found.value) }] : [];
     }).sort((a, b) => b.value - a.value);
     const tipWidth = 190;
     const tipLeft = x + tipWidth + 16 > this.width() ? x - tipWidth - 10 : x + 10;

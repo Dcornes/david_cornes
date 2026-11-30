@@ -134,6 +134,7 @@
         <p class="muted empty">Waiting for prices…</p>
       }
       <app-price-chart class="chart" title="Past hour" [points]="market.history()[s.symbol] ?? []" [format]="formatPrice" />
+      <app-price-chart class="chart" title="Spread, past hour" mode="spread" [points]="market.history()[s.symbol] ?? []" [format]="formatPrice" />
     </section>
   } @empty {
     @if (market.status() === 'live') {

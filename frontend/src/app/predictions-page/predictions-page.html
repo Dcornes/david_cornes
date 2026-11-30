@@ -133,6 +133,7 @@
         <p class="muted empty">Waiting for prices…</p>
       }
       <app-price-chart class="chart" title="Past hour" [points]="market.history()[g.symbol] ?? []" [format]="formatCents" [minSpan]="0.05" />
+      <app-price-chart class="chart" title="Spread, past hour" mode="spread" [points]="market.history()[g.symbol] ?? []" [format]="formatCents" [minSpan]="0.03" />
     </section>
   }
 
