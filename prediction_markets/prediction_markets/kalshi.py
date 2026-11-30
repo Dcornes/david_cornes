@@ -13,6 +13,7 @@ import httpx
 
 API = "https://api.elections.kalshi.com/trade-api/v2"
 NFL_GAMES = "KXNFLGAME"
+NBA_GAMES = "KXNBAGAME"
 # Market states once trading has stopped for good (a pause mid-game isn't one of these).
 FINISHED = {"closed", "determined", "settled", "finalized"}
 
@@ -87,7 +88,7 @@ def game_over(prices: dict[str, dict]) -> bool:
 
 
 async def open_games(client: httpx.AsyncClient, series: str = NFL_GAMES) -> list[KalshiGame]:
-    """Every open game in the series (this week's and the next few), most traded first."""
+    """The series' open games (up to 100, including upcoming ones), most traded first."""
     response = await client.get(f"{API}/events", params={
         "series_ticker": series, "status": "open", "with_nested_markets": "true", "limit": 100})
     response.raise_for_status()

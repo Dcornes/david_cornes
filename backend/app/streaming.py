@@ -95,6 +95,7 @@ class PriceHistory:
 
     def forget(self, symbol: str) -> None:
         self.points.pop(symbol, None)
+        self.unsaved = [sample for sample in self.unsaved if sample[0] != symbol]
 
 
 def number(value) -> float | None:
@@ -135,6 +136,9 @@ class CrossWindow:
         for old in [m for m in buckets if m <= oldest]:
             del buckets[old]
         return max(buckets.values(), key=lambda entry: entry[0])[1] if buckets else None
+
+    def forget(self, symbol: str) -> None:
+        self.buckets.pop(symbol, None)
 
 
 def price_changed(old: dict | None, new: dict) -> bool:

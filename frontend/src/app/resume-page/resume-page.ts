@@ -15,7 +15,7 @@ const PROJECTS = [
   {
     path: '/predictions',
     title: 'Prediction markets',
-    description: "This week's most traded sports games on Kalshi and Polymarket, side by side over websockets.",
+    description: 'Heavily traded sports games on Kalshi and Polymarket, side by side over websockets.',
     image: '/projects/predictions.jpg',
     live: true,
   },

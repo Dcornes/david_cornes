@@ -1,5 +1,9 @@
+import asyncio
 import json
 from datetime import date
+
+import httpx
+import pytest
 
 from prediction_markets import compare, kalshi, polymarket
 
@@ -116,3 +120,63 @@ def test_snapshot_is_the_away_teams_contract() -> None:
                                       "Polymarket": {"SEA": quote(0.53, 0.54)}}, "t")
     assert snap["symbol"] == "Seahawks win"
     assert [q["exchange"] for q in snap["exchanges"]] == ["Kalshi", "Polymarket"]
+
+
+def listed(series: str, day: str, away: str, home: str, volume: float, top: float = 0.5) -> kalshi.KalshiGame:
+    return kalshi.KalshiGame(f"{series}-{day}{away}{home}", series, "", date(2026, 11, 30), away, home, {}, {}, volume, top)
+
+
+NUGGETS = listed("KXNBAGAME", "26NOV30", "DEN", "DET", 500)
+NUGGETS_LATER = listed("KXNBAGAME", "26DEC02", "DEN", "PHI", 400)
+LAKERS = listed("KXNBAGAME", "26NOV30", "LAL", "HOU", 300)
+PANTHERS = listed("KXNFLGAME", "26NOV30", "CAR", "TB", 900)
+CHIEFS = listed("KXNFLGAME", "26DEC03", "KC", "LAR", 350)
+DECIDED = listed("KXNFLGAME", "26NOV30", "BUF", "NE", 9999, top=0.97)
+
+
+def find(monkeypatch, count: int, **kwargs) -> tuple[list[str], list[str]]:
+    """find_matchups over those games: the picked games' tickers, and the sports looked up."""
+    sports = []
+
+    async def open_games(client, series):
+        return [g for g in (DECIDED, PANTHERS, CHIEFS, NUGGETS, NUGGETS_LATER, LAKERS) if g.series == series]
+
+    async def find_game(client, sport, day, away, home):
+        sports.append(sport)
+        return polymarket.PolymarketGame(f"{sport}-{away}-{home}", "", None, {away: away, home: home}, {})
+
+    monkeypatch.setattr(kalshi, "open_games", open_games)
+    monkeypatch.setattr(polymarket, "find_game", find_game)
+    found = asyncio.run(compare.find_matchups(None, count, **kwargs))
+    return [m.kalshi.event_ticker for m in found], sports
+
+
+def test_games_are_ranked_by_volume_across_leagues(monkeypatch) -> None:
+    tickers, sports = find(monkeypatch, 2)
+    assert tickers == [PANTHERS.event_ticker, NUGGETS.event_ticker]  # not the decided one
+    assert sports == ["nfl", "nba"]  # each looked up in its own league
+
+
+def test_only_one_game_per_symbol_is_picked(monkeypatch) -> None:
+    tickers, _ = find(monkeypatch, 4)
+    assert tickers == [g.event_ticker for g in (PANTHERS, NUGGETS, CHIEFS, LAKERS)]  # not the later Nuggets game
+    skip = frozenset({PANTHERS.event_ticker, NUGGETS.event_ticker})
+    tickers, _ = find(monkeypatch, 1, skip=skip, taken=frozenset({"DEN win"}))
+    assert tickers == [CHIEFS.event_ticker]  # the Nuggets' first game is still on show
+    tickers, _ = find(monkeypatch, 1, skip=skip)
+    assert tickers == [NUGGETS_LATER.event_ticker]  # it has ended
+
+
+def test_a_league_that_cant_be_fetched_fails_the_search(monkeypatch) -> None:
+    async def open_games(client, series):
+        if series == kalshi.NFL_GAMES:
+            raise httpx.ConnectError("down")
+        return [NUGGETS]
+
+    monkeypatch.setattr(kalshi, "open_games", open_games)
+    with pytest.raises(httpx.HTTPError):
+        asyncio.run(compare.find_matchups(None, 1))
+
+
+def test_nba_polymarket_slugs_use_kalshis_codes() -> None:
+    assert polymarket.slugs("nba", date(2026, 11, 30), "LAC", "PHX")[0] == "nba-lac-phx-2026-11-30"

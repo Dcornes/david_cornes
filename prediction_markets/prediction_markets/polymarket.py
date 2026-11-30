@@ -14,7 +14,7 @@ import httpx
 GAMMA = "https://gamma-api.polymarket.com"
 CLOB = "https://clob.polymarket.com"
 
-# Kalshi team codes that Polymarket writes differently.
+# Kalshi team codes that Polymarket writes differently (NFL; the NBA's are all the same).
 ALIASES = {"JAC": "jax", "LAR": "la"}
 
 
@@ -22,7 +22,7 @@ ALIASES = {"JAC": "jax", "LAR": "la"}
 class PolymarketGame:
     slug: str
     title: str
-    start: str | None  # kickoff (ISO time), when given
+    start: str | None  # when the game starts (ISO time), when given
     names: dict[str, str]  # Kalshi team code -> Polymarket's name, e.g. SEA -> Seahawks
     tokens: dict[str, str]  # Kalshi team code -> that team's token id
 

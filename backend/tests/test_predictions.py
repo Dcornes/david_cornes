@@ -60,7 +60,7 @@ def stand_ins(monkeypatch, over: set[str] = frozenset(), kalshi_down: bool = Fal
     monkeypatch.setattr(kalshi_ws.KalshiKey, "from_env", classmethod(lambda cls: object() if kalshi_key else None))
     monkeypatch.setattr(predictions, "POLL_SECONDS", 0.01)
 
-    async def find(client, count, skip=frozenset()):
+    async def find(client, count, skip=frozenset(), taken=frozenset()):
         searches.append(skip)
         return [m for m in ALL if m.kalshi.event_ticker not in skip][:count]
 
@@ -178,8 +178,21 @@ def test_remove_forgets_a_symbol() -> None:
     source = predictions.GameBroadcaster()
     source.publish({"symbol": "Seahawks win", "exchanges": [], "best_bid": None, "best_ask": None,
                     "spread": None, "crossed": False})
+    source.crosses.record({"symbol": "Seahawks win", "crossed": True, "best_bid": {"price": "0.6", "exchange": "Kalshi"},
+                           "best_ask": {"price": "0.5", "exchange": "Polymarket"}})
     source.remove("Seahawks win")
     assert "Seahawks win" not in source.sent and "Seahawks win" not in source.latest
+    # Nothing is left for the team's next game, which has the same symbol.
+    assert source.crosses.buckets == {} and source.history.points == {} and source.history.unsaved == []
+
+
+def test_late_prices_for_a_game_that_ended_are_ignored() -> None:
+    source = predictions.GameBroadcaster()
+    source.matchups = [SEA_SF]
+    feeds = predictions.GameFeeds(source, predictions.FeedHealth(source), [SEA_SF], None, None)
+    source.matchups = []  # it ended, but its feeds are still connected
+    feeds.update("Polymarket", SEA_SF, quote(0.99, 1.0))
+    assert source.latest == {} and source.history.points == {}
 
 
 def test_kalshi_streams_over_its_websocket_with_a_key(monkeypatch) -> None:

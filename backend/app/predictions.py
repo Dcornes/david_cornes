@@ -1,13 +1,14 @@
 """The same game's prices on Kalshi and Polymarket, streamed to browsers like the live markets page.
 
-The games are the three most traded open NFL games on Kalshi that aren't all but decided and
-that Polymarket also lists. Each is watched to the end: kept until Kalshi stops trading it (the
+The games are the three most traded open NFL and NBA games on Kalshi (when they're picked) that
+aren't all but decided and that Polymarket also lists, at most one per first-listed team. Each is watched to the end: kept until Kalshi stops trading it (the
 game is over), then the next most traded one takes its place straight away. While someone has
 the page open, both platforms' live order books stream in over websockets (Kalshi's with the
 site's API key; without one, its prices are polled instead) and each game's first-listed team's
 "wins" contract is published like a crypto pair on the markets page: each platform's bid and
 ask, the best of each across them, the spread and whether it's crossed. Kalshi's REST API is
-asked every half minute whether a game is over. Nothing runs while nobody is watching.
+asked every half minute whether a game is over. While nobody is watching, prices are only
+sampled for the charts, if that's on (see run_background).
 """
 
 import asyncio
@@ -76,8 +77,9 @@ class GameBroadcaster(QuoteBroadcaster):
     async def find_games(self, client: httpx.AsyncClient) -> bool:
         """Fill the empty places with the most traded games. True if any were found."""
         skip = frozenset(self.finished | {m.kalshi.event_ticker for m in self.matchups})
+        taken = frozenset(compare.symbol(m) for m in self.matchups)
         try:
-            found = await compare.find_matchups(client, GAMES - len(self.matchups), skip=skip)
+            found = await compare.find_matchups(client, GAMES - len(self.matchups), skip=skip, taken=taken)
         except httpx.HTTPError:
             log.exception("Couldn't look for games; trying again in %ds", SEARCH_RETRY_SECONDS)
             return False
@@ -91,12 +93,14 @@ class GameBroadcaster(QuoteBroadcaster):
         return [sse(self.games(), event="games")] + super().initial_messages()
 
     def remove(self, symbol: str) -> None:
-        """Forget a symbol (its game is over), so new viewers aren't sent it."""
+        """Forget a symbol (its game is over), so new viewers aren't sent it and the team's next
+        game starts afresh."""
         handle = self._scheduled.pop(symbol, None)
         if handle:
             handle.cancel()
         for prices in (self.latest, self.sent, self._last_sent):
             prices.pop(symbol, None)
+        self.crosses.forget(symbol)
         if self.history:
             self.history.forget(symbol)
 
@@ -136,6 +140,8 @@ class GameFeeds:
 
     def update(self, platform: str, matchup: compare.Matchup, quote: dict) -> None:
         """A platform's new quote for a game: publish the game's comparison."""
+        if matchup not in self.source.matchups:
+            return  # it's over; these feeds are about to be replaced
         self.health.set(platform, "live")
         game_id = matchup.kalshi.event_ticker
         self.quotes[platform][game_id] = quote

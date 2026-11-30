@@ -19,13 +19,13 @@
   }
 
   <p class="intro muted">
-    This week's three most traded sports games on Kalshi that Polymarket also lists, each followed to the
-    final whistle; then the next one comes up.
+    Three of the most traded sports games on Kalshi that Polymarket also lists, each followed until it
+    ends; then the next one comes up.
   </p>
   @if (games()?.length === 0) {
-    <p class="muted empty">There's no open NFL game listed on both Kalshi and Polymarket right now.</p>
+    <p class="muted empty">There's no open sports game listed on both Kalshi and Polymarket right now.</p>
   } @else if (games() === undefined) {
-    <p class="visually-hidden" role="status">Finding this week's games…</p>
+    <p class="visually-hidden" role="status">Finding games…</p>
     @for (placeholder of [1, 2, 3]; track placeholder) {
     <section class="market skeleton-card" aria-hidden="true">
         <div class="skeleton bar" style="width: 9rem"></div>

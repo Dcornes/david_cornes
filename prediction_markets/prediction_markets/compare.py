@@ -8,6 +8,7 @@ the exchanges. Prices are dollars per contract (0 to 1), which is also the marke
 that team winning.
 """
 
+import asyncio
 from dataclasses import dataclass
 
 import httpx
@@ -16,6 +17,8 @@ from market_compare import Side
 
 from . import kalshi, polymarket
 
+# The leagues games are picked from: Kalshi's series -> the start of Polymarket's slugs.
+LEAGUES = {kalshi.NFL_GAMES: "nfl", kalshi.NBA_GAMES: "nba"}
 DECIDED_PRICE = 0.95  # a game whose favourite trades this high is all but over; pick another
 MAX_LOOKUPS = 12  # Polymarket lookups per search, most traded Kalshi games first
 
@@ -74,19 +77,29 @@ def game_info(matchup: Matchup) -> dict:
     }
 
 
-async def find_matchups(client: httpx.AsyncClient, count: int, series: str = kalshi.NFL_GAMES, sport: str = "nfl",
-                        skip: frozenset[str] = frozenset()) -> list[Matchup]:
-    """Up to `count` of the most traded open games on Kalshi that aren't all but decided, aren't
-    in `skip` (event tickers already shown or watched to the end) and Polymarket also lists."""
-    games = [g for g in await kalshi.open_games(client, series)
-             if g.top_price < DECIDED_PRICE and g.event_ticker not in skip]
-    found = []
+async def find_matchups(client: httpx.AsyncClient, count: int, skip: frozenset[str] = frozenset(),
+                        taken: frozenset[str] = frozenset()) -> list[Matchup]:
+    """Up to `count` of the most traded open games on Kalshi, across every league, that aren't all
+    but decided, aren't in `skip` (event tickers already shown or watched to the end) and
+    Polymarket also lists. Prices are kept by symbol ("Nuggets win"), and a team can have several
+    open games, so only one game per symbol is picked, and none whose symbol is in `taken` (the
+    ones on show). If any league can't be fetched the search fails, rather than filling the
+    places from the others."""
+    by_league = await asyncio.gather(*(kalshi.open_games(client, series) for series in LEAGUES))
+    games = sorted((g for league in by_league for g in league
+                    if g.top_price < DECIDED_PRICE and g.event_ticker not in skip),
+                   key=lambda g: g.volume, reverse=True)
+    found: list[Matchup] = []
+    symbols = set(taken)
     for game in games[:MAX_LOOKUPS]:
         if len(found) == count:
             break
-        poly = await polymarket.find_game(client, sport, game.day, game.away, game.home)
+        poly = await polymarket.find_game(client, LEAGUES[game.series], game.day, game.away, game.home)
         if poly:
-            found.append(Matchup(game, poly))
+            matchup = Matchup(game, poly)
+            if symbol(matchup) not in symbols:
+                symbols.add(symbol(matchup))
+                found.append(matchup)
     return found
 
 
