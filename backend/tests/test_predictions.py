@@ -276,6 +276,16 @@ def test_the_background_needs_both_platforms_for_a_point(monkeypatch) -> None:
     assert source.finished == {SEA_SF.kalshi.event_ticker}  # still noticed
 
 
+def test_background_errors_are_logged_with_their_http_code() -> None:
+    def reply(status: int, headers: dict | None = None) -> httpx.HTTPStatusError:
+        request = httpx.Request("GET", "https://example.com")
+        return httpx.HTTPStatusError("", request=request, response=httpx.Response(status, headers=headers, request=request))
+
+    assert predictions.describe(reply(429, {"Retry-After": "2"})) == "HTTP 429, retry after 2"
+    assert predictions.describe(reply(503)) == "HTTP 503"
+    assert predictions.describe(httpx.ConnectTimeout("")) == "ConnectTimeout"
+
+
 def test_the_background_is_on_by_default_only_on_render(monkeypatch) -> None:
     monkeypatch.delenv("PREDICTIONS_BACKGROUND", raising=False)
     monkeypatch.delenv("RENDER", raising=False)

@@ -233,6 +233,15 @@ async def run_prices(source: GameBroadcaster = broadcaster, check: float = CHECK
                     await feeds
 
 
+def describe(error: Exception) -> str:
+    """An error for the log: for an HTTP error reply, its code (e.g. 429, too many requests) and
+    how long it asks us to wait, if it says; otherwise the kind of error."""
+    if not isinstance(error, httpx.HTTPStatusError):
+        return error.__class__.__name__
+    wait = error.response.headers.get("retry-after")
+    return f"HTTP {error.response.status_code}" + (f", retry after {wait}" if wait else "")
+
+
 async def sample_prices(source: GameBroadcaster, client: httpx.AsyncClient) -> None:
     """Add one point per game to the chart history, with one request to each platform, and drop
     the games that are over. Only the history changes: nothing is kept as a current price, so the
@@ -246,7 +255,7 @@ async def sample_prices(source: GameBroadcaster, client: httpx.AsyncClient) -> N
     )
     for name, result in (("Kalshi", on_kalshi), ("Polymarket", on_polymarket)):
         if isinstance(result, Exception):
-            log.warning("No background prices from %s (%s)", name, result.__class__.__name__)
+            log.warning("No background prices from %s (%s)", name, describe(result))
     if isinstance(on_kalshi, BaseException):
         return  # can't tell which games are over, either
     source.finish_games(on_kalshi)
