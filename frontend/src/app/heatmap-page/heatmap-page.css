@@ -327,11 +327,11 @@ tr.pickable {
 }
 
 tr.pickable:hover td {
-  background: rgb(124 58 237 / 0.06);
+  background: var(--picked-hover);
 }
 
 tr.picked td {
-  background: rgb(124 58 237 / 0.12);
+  background: var(--picked);
 }
 
 .run-link {
@@ -346,17 +346,5 @@ tr.picked td {
 
 tr.picked .run-link {
   font-weight: 600;
-  color: #5b21b6;
-}
-
-@media (prefers-color-scheme: dark) {
-  tr.picked td,
-  tr.picked th {
-    background: rgb(167 139 250 / 0.16);
-  }
-
-  tr.picked .run-link,
-  tr.picked .lift-link {
-    color: #c4b5fd;
-  }
+  color: var(--picked-text);
 }

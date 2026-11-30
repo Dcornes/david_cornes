@@ -1,7 +1,8 @@
-import { Component, ElementRef, inject, signal } from '@angular/core';
+import { Component, computed, ElementRef, inject, signal } from '@angular/core';
 import { NavigationEnd, Router, RouterLink, RouterLinkActive } from '@angular/router';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { filter } from 'rxjs';
+import { next, Theme, ThemeChoice } from '../theme';
 
 /**
  * The site's navigation, at the top right of every page: Home, and a Projects menu with the
@@ -92,6 +93,40 @@ import { filter } from 'rxjs';
       text-underline-offset: 4px;
     }
 
+    .theme-button {
+      display: inline-grid;
+      place-items: center;
+      align-self: center;
+      width: 2rem;
+      height: 2rem;
+      padding: 0;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      background: transparent;
+      color: var(--text);
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s;
+    }
+
+    .theme-button:hover {
+      border-color: var(--accent);
+      background: var(--surface);
+    }
+
+    .theme-button svg {
+      width: 1.05rem;
+      height: 1.05rem;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 2;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    .theme-button .fill {
+      fill: currentColor;
+    }
+
     @media print {
       :host {
         display: none;
@@ -128,6 +163,19 @@ import { filter } from 'rxjs';
         }
       </div>
       <ng-content />
+      <button type="button" class="theme-button" (click)="theme.cycle()" [attr.aria-label]="themeLabel()" [title]="themeLabel()">
+        @switch (theme.choice()) {
+          @case ('light') {
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4" /><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" /></svg>
+          }
+          @case ('dark') {
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8 8 0 0 1 9.5 4 8 8 0 1 0 20 14.5z" class="fill" /></svg>
+          }
+          @default {
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8" /><path d="M12 4a8 8 0 0 1 0 16z" class="fill" /></svg>
+          }
+        }
+      </button>
     </nav>
   `,
 })
@@ -138,6 +186,12 @@ export class SiteNav {
     { path: '/ski', label: 'Ski Stats' },
   ];
   protected readonly open = signal(false);
+  protected readonly theme = inject(Theme);
+  /** What the theme button says (and does): the current choice, and the next one. */
+  protected readonly themeLabel = computed(() => {
+    const names: Record<ThemeChoice, string> = { auto: 'match your device', light: 'light', dark: 'dark' };
+    return `Theme: ${names[this.theme.choice()]}. Switch to ${names[next(this.theme.choice())]}`;
+  });
   protected readonly onProject = signal(false);
   private readonly router = inject(Router);
   private readonly element = inject(ElementRef<HTMLElement>);

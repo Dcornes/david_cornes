@@ -1,9 +1,6 @@
 /* Layout shared by the live markets and prediction markets pages: crossed list, per-symbol
    tables, status. Each page adds its own stylesheet for the rest. */
 .page {
-  --up: #2f6f45;
-  --down: #a3392c;
-  --warn: #a8701c;
   max-width: 90rem;
   margin: 0 auto;
   padding: 1.5rem 2rem 2rem;
@@ -523,15 +520,6 @@ tbody th {
     font-size: 0.6875rem;
     font-weight: 400;
     color: var(--muted);
-  }
-}
-
-/* Dark mode: price moves and warnings in lighter steps (7.4:1, 6.5:1) for the dark page. */
-@media (prefers-color-scheme: dark) {
-  .page {
-    --up: #6cc28a;
-    --down: #f08a7a;
-    --warn: #e0a54a;
   }
 }
 

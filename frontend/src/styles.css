@@ -19,22 +19,16 @@
   --text-base: 0.9375rem;
   --text-lg: 1.125rem;
   --text-xl: 1.625rem;
-  color-scheme: light;
-}
 
-/* Dark mode, following the device's setting: a deep blue-green night. Each colour is chosen for
-   the dark page (not an automatic flip): text 14.6:1, secondary text 6.9:1, the accent 9.5:1. */
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #0f1a1f;
-    --text: #e3ebee;
-    --muted: #93a4ad;
-    --line: #263840;
-    --surface: #16242b;
-    --accent: #2dd4bf;
-    --on-accent: #0f1a1f;
-    color-scheme: dark;
-  }
+  /* Price moves and warnings (markets pages), 6:1 and above on the cards */
+  --up: #2f6f45;
+  --down: #a3392c;
+  --warn: #a8701c;
+  /* A row picked in a table (Ski Stats): its hover and picked tints, and its text */
+  --picked-hover: rgb(124 58 237 / 0.06);
+  --picked: rgb(124 58 237 / 0.12);
+  --picked-text: #5b21b6;
+  color-scheme: light;
 }
 
 @media print {
@@ -48,8 +42,44 @@
   }
 }
 
-* {
-  box-sizing: border-box;
+/* Dark mode: a deep blue-green night. Each colour is chosen for the dark page (not an automatic
+   flip): text 14.6:1, secondary text 6.9:1, the accent 9.5:1, price moves 7.4:1 and 6.5:1.
+   It follows the device's setting, unless the visitor picked light or dark with the button in the
+   header (data-theme on <html>, see app/theme.ts). */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    --bg: #0f1a1f;
+    --text: #e3ebee;
+    --muted: #93a4ad;
+    --line: #263840;
+    --surface: #16242b;
+    --accent: #2dd4bf;
+    --on-accent: #0f1a1f;
+    --up: #6cc28a;
+    --down: #f08a7a;
+    --warn: #e0a54a;
+    --picked-hover: rgb(167 139 250 / 0.08);
+    --picked: rgb(167 139 250 / 0.16);
+    --picked-text: #c4b5fd;
+    color-scheme: dark;
+  }
+}
+
+:root[data-theme='dark'] {
+  --bg: #0f1a1f;
+  --text: #e3ebee;
+  --muted: #93a4ad;
+  --line: #263840;
+  --surface: #16242b;
+  --accent: #2dd4bf;
+  --on-accent: #0f1a1f;
+  --up: #6cc28a;
+  --down: #f08a7a;
+  --warn: #e0a54a;
+  --picked-hover: rgb(167 139 250 / 0.08);
+  --picked: rgb(167 139 250 / 0.16);
+  --picked-text: #c4b5fd;
+  color-scheme: dark;
 }
 
 /* Keyboard focus: a ring in the accent colour on everything focusable. */

@@ -1,5 +1,4 @@
 .page {
-  --warn: #a8701c;
   max-width: 90rem;
   margin: 0 auto;
   padding: 1.5rem 2rem 2rem;
@@ -440,12 +439,12 @@ tr.pickable {
 
 tr.pickable:hover td,
 tr.pickable:hover th {
-  background: rgb(124 58 237 / 0.06);
+  background: var(--picked-hover);
 }
 
 tr.picked td,
 tr.picked th {
-  background: rgb(124 58 237 / 0.12);
+  background: var(--picked);
 }
 
 .lift-link {
@@ -459,7 +458,7 @@ tr.picked th {
 }
 
 tr.picked .lift-link {
-  color: #5b21b6;
+  color: var(--picked-text);
 }
 
 .link-button {
@@ -475,16 +474,4 @@ tr.picked .lift-link {
 /* Room above the summary heading for the Ski Stats page's sticky resort bar when scrolled to. */
 #route-heading {
   scroll-margin-top: 9rem;
-}
-
-@media (prefers-color-scheme: dark) {
-  tr.picked td,
-  tr.picked th {
-    background: rgb(167 139 250 / 0.16);
-  }
-
-  tr.picked .run-link,
-  tr.picked .lift-link {
-    color: #c4b5fd;
-  }
 }
