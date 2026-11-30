@@ -28,7 +28,7 @@ const FEED_LABELS: Record<FeedView, string> = {
 };
 
 /**
- * The three most traded NFL games on Kalshi and Polymarket, compared like the live markets page:
+ * The three most traded sports games on Kalshi and Polymarket, compared like the live markets page:
  * each game's first-listed team's "wins" contract is a pair, and the two platforms are its
  * exchanges. Prices are dollars per contract that pays $1 if the team wins, so 53¢ is also a
  * 53% chance.
