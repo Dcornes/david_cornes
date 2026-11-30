@@ -1,81 +1,67 @@
 import asyncio
+import time
 
-from app.history_store import keep_history_saved
+from sqlalchemy import create_engine
+from sqlalchemy.pool import StaticPool
+
+from app.history_store import PriceSamples, keep_history_saved
+from app.models import PriceSample
 from app.streaming import PriceHistory
 
 
-class Clock:
-    def __init__(self) -> None:
-        self.now = 1_700_000_000.0
-
-    def __call__(self) -> float:
-        return self.now
-
-
-class FakeStore:
-    def __init__(self, saved: dict | None = None) -> None:
-        self.saved = saved
-        self.saves: list[dict] = []
-
-    def load_entry(self, key: str):
-        return (self.saved, 0.0) if self.saved is not None else None
-
-    def save_entry(self, key: str, data: dict) -> None:
-        self.saves.append({k: [list(p) for p in v] for k, v in data.items()})
+def sqlite_store() -> PriceSamples:
+    # One shared connection: an in-memory database exists only on the connection that made it,
+    # and the saver uses it from another thread.
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    PriceSample.__table__.create(engine)
+    return PriceSamples(engine)
 
 
-def snapshot(bid: float) -> dict:
-    return {"symbol": "BTC-USDT", "exchanges": [{"exchange": "OKX", "bid": str(bid), "ask": str(bid + 1)}]}
+def ms(seconds_ago: float) -> int:
+    return int((time.time() - seconds_ago) * 1000)
 
 
-def run(history: PriceHistory, store: FakeStore, steps) -> None:
-    """Run the saver; between its checks, call each step (e.g. record a price or move the clock)."""
+def test_saves_and_loads_samples_as_chart_points() -> None:
+    store = sqlite_store()
+    t1, t2 = ms(120), ms(110)
+    store.save("predictions", [("Giants win", t1, {"Kalshi": [0.52, 0.53], "Polymarket": [0.53, None]}),
+                               ("Giants win", t2, {"Kalshi": [0.54, 0.55]})])
+    store.save("predictions", [("Giants win", t2, {"Kalshi": [0.54, 0.55]})])  # already stored: skipped
+    store.save("markets", [("BTC-USDT", t1, {"Kraken": [60000.1, 60000.5]})])
+    points = store.load("predictions", 3600)
+    assert list(points) == ["Giants win"]  # each page has its own
+    assert points["Giants win"][0][1] == {"Kalshi": [0.52, 0.53], "Polymarket": [0.53, None]}
+    assert points["Giants win"][1][1] == {"Kalshi": [0.54, 0.55]}
+    assert abs(points["Giants win"][0][0] - t1) < 1000
+
+
+def test_deletes_rows_over_an_hour_old() -> None:
+    store = sqlite_store()
+    store.save("markets", [("BTC-USDT", ms(4000), {"Kraken": [1, 2]}), ("BTC-USDT", ms(60), {"Kraken": [3, 4]})])
+    store.delete_older_than(3600)
+    assert [p[1] for p in store.load("markets", 10_000)["BTC-USDT"]] == [{"Kraken": [3.0, 4.0]}]
+
+
+def test_the_saver_restores_then_inserts_new_samples() -> None:
+    store = sqlite_store()
+    store.save("markets", [("BTC-USDT", ms(300), {"OKX": [99.0, 100.0]})])
+    history = PriceHistory()
 
     async def main() -> None:
-        task = asyncio.create_task(keep_history_saved(history, "key", store, every=0.01))
-        for step in steps:
-            await asyncio.sleep(0.1)
-            step()
-        await asyncio.sleep(0.15)
+        task = asyncio.create_task(keep_history_saved(history, "markets", store, every=0.05))
+        await asyncio.sleep(0.1)
+        history.record({"symbol": "BTC-USDT", "exchanges": [{"exchange": "OKX", "bid": "101", "ask": "102"}]})
+        await asyncio.sleep(0.2)
         task.cancel()
 
     asyncio.run(main())
+    saved = store.load("markets", 3600)["BTC-USDT"]
+    assert [p[1]["OKX"] for p in saved] == [[99.0, 100.0], [101.0, 102.0]]  # restored, then the new one
+    assert history.unsaved == []
 
 
-def test_restores_saved_history_dropping_points_over_an_hour_old() -> None:
-    clock = Clock()
-    now_ms = int(clock.now * 1000)
-    saved = {"BTC-USDT": [[now_ms - 4_000_000, {"OKX": [1, 2]}], [now_ms - 60_000, {"OKX": [3, 4]}]]}
-    history = PriceHistory(clock=clock)
-    run(history, FakeStore(saved), [])
-    assert history.points == {"BTC-USDT": [[now_ms - 60_000, {"OKX": [3, 4]}]]}
-
-
-def test_saves_new_points_and_then_the_removal_of_old_ones() -> None:
-    clock = Clock()
-    history = PriceHistory(clock=clock)
-    store = FakeStore()
-
-    def record() -> None:
-        history.record(snapshot(100))
-
-    def an_hour_later() -> None:
-        clock.now += 3601
-
-    run(history, store, [record, an_hour_later])
-    assert store.saves[0]["BTC-USDT"][0][1] == {"OKX": [100.0, 101.0]}
-    assert store.saves[-1] == {}  # over an hour old: removed from the database too
-    assert len(store.saves) == 2  # nothing saved while nothing changed
-
-
-def test_no_database_no_saving() -> None:
-    async def main() -> None:
-        await keep_history_saved(PriceHistory(), "key", store=None)  # returns at once without DATABASE_URL
-
-    import os
-    url = os.environ.pop("DATABASE_URL", None)
-    try:
-        asyncio.run(asyncio.wait_for(main(), 1))
-    finally:
-        if url:
-            os.environ["DATABASE_URL"] = url
+def test_no_database_no_saving(monkeypatch) -> None:
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    from app import db
+    db.engine.cache_clear()
+    asyncio.run(asyncio.wait_for(keep_history_saved(PriceHistory(), "markets"), 1))  # returns at once

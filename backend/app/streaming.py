@@ -50,7 +50,7 @@ class PriceHistory:
                  clock: Callable[[], float] = time.time) -> None:
         self.seconds, self.sample, self.clock = seconds, sample, clock
         self.points: dict[str, list[list]] = {}  # symbol -> [[time ms, {exchange: [bid, ask]}], ...]
-        self.changed = False  # since it was last saved (see app/history_store.py)
+        self.unsaved: list[tuple[str, int, dict]] = []  # (symbol, time ms, quotes) not yet saved (app/history_store.py)
 
     def record(self, snapshot: dict) -> None:
         now = self.clock()
@@ -59,7 +59,7 @@ class PriceHistory:
             return
         quotes = {q["exchange"]: [number(q.get("bid")), number(q.get("ask"))] for q in snapshot.get("exchanges", [])}
         points.append([int(now * 1000), quotes])
-        self.changed = True
+        self.unsaved.append((snapshot["symbol"], int(now * 1000), quotes))
         cutoff = (now - self.seconds) * 1000
         while points and points[0][0] < cutoff:
             points.pop(0)
@@ -75,8 +75,6 @@ class PriceHistory:
                 self.points[symbol] = kept
             if not kept:
                 del self.points[symbol]
-        if removed:
-            self.changed = True
         return removed
 
     def restore(self, saved: dict) -> None:
@@ -87,9 +85,13 @@ class PriceHistory:
             self.points[symbol] = [p for p in points if p[0] < first] + current
         self.prune()
 
+    def take_unsaved(self) -> list[tuple[str, int, dict]]:
+        """The samples recorded since the last call (to save them)."""
+        samples, self.unsaved = self.unsaved, []
+        return samples
+
     def forget(self, symbol: str) -> None:
         self.points.pop(symbol, None)
-        self.changed = True
 
 
 def number(value) -> float | None:

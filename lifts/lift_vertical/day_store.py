@@ -38,32 +38,8 @@ class SkiDay:
         return (self.date is not None) + (self.runs is not None) + (self.heat is not None)
 
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS ski_days (
-    activity_id bigint PRIMARY KEY,
-    resort text,
-    rides jsonb NOT NULL,
-    laps jsonb NOT NULL,
-    analysed_at timestamptz NOT NULL DEFAULT now()
-);
-ALTER TABLE ski_days ADD COLUMN IF NOT EXISTS start_date date;
-ALTER TABLE ski_days ADD COLUMN IF NOT EXISTS runs jsonb;
-ALTER TABLE ski_days ADD COLUMN IF NOT EXISTS heat jsonb;
-CREATE TABLE IF NOT EXISTS snow_days (
-    resort text NOT NULL,
-    day date NOT NULL,
-    window_hours int NOT NULL,
-    new_snow_in real,
-    station text NOT NULL,
-    fetched_at timestamptz NOT NULL DEFAULT now(),
-    PRIMARY KEY (resort, day, window_hours)
-);
-CREATE TABLE IF NOT EXISTS cache_entries (
-    key text PRIMARY KEY,
-    data jsonb NOT NULL,
-    saved_at timestamptz NOT NULL DEFAULT now()
-);
-"""
+# The tables (ski_days, snow_days, cache_entries) are created and changed by the website's
+# database migrations (backend/migrations), which run when the backend starts.
 
 SNOW_UPSERT = """
 INSERT INTO snow_days (resort, day, window_hours, new_snow_in, station) VALUES (%s, %s, %s, %s, %s)
@@ -85,7 +61,6 @@ class PostgresDays:
 
     def __init__(self, url: str) -> None:
         self.url = url
-        self._ready = False
 
     @classmethod
     def from_env(cls) -> "PostgresDays | None":
@@ -95,13 +70,7 @@ class PostgresDays:
     def _connect(self):
         import psycopg  # only needed when a database is configured
 
-        connection = psycopg.connect(self.url, connect_timeout=15)
-        if not self._ready:
-            with connection.cursor() as cursor:
-                cursor.execute(SCHEMA)
-            connection.commit()
-            self._ready = True
-        return connection
+        return psycopg.connect(self.url, connect_timeout=15)
 
     def load(self) -> dict[int, SkiDay]:
         with self._connect() as connection, connection.cursor() as cursor:

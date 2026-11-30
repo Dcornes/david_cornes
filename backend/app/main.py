@@ -13,6 +13,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.quotes import configured_symbols, router as quotes_router, run_market_data_on_demand
 from app.lifts import router as lifts_router, run_my_laps, run_routes
+from app.db import migrate
 from app.history_store import keep_history_saved
 from app.predictions import broadcaster as predictions_broadcaster, router as predictions_router, run_prices_on_demand
 from app.quotes import broadcaster as quotes_broadcaster
@@ -33,14 +34,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # - snow totals and Lift Blog data are fetched when asked for and stale, and kept in the database
     #   (SNOW_ENABLED=0 stops snow fetching);
     # - Strava is checked daily and the lift maps monthly (LIFTS_ENABLED=0 turns both off).
+    # Bring the database up to date first (backend/migrations; nothing to do without DATABASE_URL).
+    try:
+        await asyncio.to_thread(migrate)
+    except Exception:
+        logging.getLogger(__name__).exception("Database migrations failed")
     tasks = []
     if os.environ.get("MARKET_DATA_ENABLED", "1") != "0":
         tasks.append(asyncio.create_task(run_market_data_on_demand(configured_symbols())))
     if os.environ.get("PREDICTIONS_ENABLED", "1") != "0":
         tasks.append(asyncio.create_task(run_prices_on_demand()))
     # Both pages' chart history (the past hour), kept in the database across restarts.
-    tasks.append(asyncio.create_task(keep_history_saved(quotes_broadcaster.history, "chart_history_markets")))
-    tasks.append(asyncio.create_task(keep_history_saved(predictions_broadcaster.history, "chart_history_predictions")))
+    tasks.append(asyncio.create_task(keep_history_saved(quotes_broadcaster.history, "markets")))
+    tasks.append(asyncio.create_task(keep_history_saved(predictions_broadcaster.history, "predictions")))
     snow_report.enabled = os.environ.get("SNOW_ENABLED", "1") != "0"
     if os.environ.get("LIFTS_ENABLED", "1") != "0":
         tasks.append(asyncio.create_task(run_my_laps()))  # Strava does nothing without STRAVA_ variables

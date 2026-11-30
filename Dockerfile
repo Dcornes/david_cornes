@@ -35,6 +35,9 @@ COPY prediction_markets/prediction_markets /prediction_markets/prediction_market
 RUN pip install --no-cache-dir -r requirements.txt /market_compare /collector /snow /lifts /prediction_markets
 
 COPY backend/app ./app
+# Database migrations (Alembic), applied when the server starts.
+COPY backend/alembic.ini ./alembic.ini
+COPY backend/migrations ./migrations
 COPY --from=frontend /frontend/dist/frontend/browser ./static
 
 # Render provides PORT; default to 8000 for local runs.

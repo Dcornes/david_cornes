@@ -1,2 +1,4 @@
 fastapi[standard]>=0.115
 python-dotenv>=1.0  # reads backend/.env locally
+sqlalchemy>=2.0  # database models (backend/app/models.py)
+alembic>=1.13  # database migrations (backend/migrations)
