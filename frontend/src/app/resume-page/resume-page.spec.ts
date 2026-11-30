@@ -21,7 +21,7 @@ describe('ResumePage', () => {
     expect(page.querySelector('.summary')?.textContent).toContain(RESUME.summary);
     expect(page.querySelector(`a[href="mailto:${RESUME.email}"]`)).toBeTruthy();
     expect(page.querySelector('a[href="/resume.pdf"]')).toBeTruthy();
-    expect(page.querySelector('a[href="tel:+13127713328"]')?.textContent).toContain(RESUME.phone);
+    expect(page.querySelector('a[href^="tel:"]')).toBeNull(); // no phone number on the public site
     expect(page.querySelector(`a[href="${RESUME.linkedin}"]`)?.getAttribute('target')).toBe('_blank');
   });
 

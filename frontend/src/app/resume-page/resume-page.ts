@@ -38,5 +38,4 @@ export class ResumePage {
   protected readonly projects = PROJECTS;
   protected readonly resume = RESUME;
   protected readonly year = new Date().getFullYear();
-  protected readonly phoneHref = 'tel:+1' + RESUME.phone.replace(/\D/g, '');
 }

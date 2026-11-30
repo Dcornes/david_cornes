@@ -23,7 +23,6 @@ export interface Resume {
   summary: string;
   location: string;
   email: string;
-  phone: string;
   linkedin: string;
   skills: SkillGroup[];
   experience: Job[];
@@ -37,7 +36,6 @@ export const RESUME: Resume = {
     'A Chicago-based software engineer with a background in trading. I build reliable backend systems, APIs and compliance tooling for trading firms and crypto exchanges.',
   location: 'Chicago, IL',
   email: 'dcornesjr@gmail.com',
-  phone: '(312) 771-3328',
   linkedin: 'https://www.linkedin.com/in/dcornesjr',
   skills: [
     {
