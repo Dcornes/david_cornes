@@ -210,6 +210,10 @@ const EXAGGERATION = 1.3;
       color: #fff;
     }
 
+    .map.compact {
+      height: 28rem;
+    }
+
     .hint {
       position: absolute;
       left: 0.6rem;
@@ -230,8 +234,13 @@ const EXAGGERATION = 1.3;
     }
 
     @media (max-width: 860px) {
-      .map {
+      .map,
+      .map.compact {
         height: 28rem;
+      }
+
+      .map.compact {
+        height: 22rem;
       }
 
       .hint {
@@ -240,7 +249,7 @@ const EXAGGERATION = 1.3;
     }
   `,
   template: `
-    <div #map class="map" role="img" [attr.aria-label]="label()"></div>
+    <div #map class="map" [class.compact]="compact()" role="img" [attr.aria-label]="label()"></div>
     <div class="switches">
       <div class="segmented" role="group" aria-label="2D or 3D">
         <button type="button" [class.active]="view() === '2d'" [attr.aria-pressed]="view() === '2d'" (click)="setView('2d')">
@@ -264,7 +273,7 @@ const EXAGGERATION = 1.3;
         </button>
       </div>
     </div>
-    <span class="hint">{{ view() === '3d' ? 'Scroll to zoom · drag to move · right-drag or Ctrl-drag to tilt and turn' : 'Scroll to zoom · drag to move' }}</span>
+    <span class="hint">{{ compact() ? 'Ctrl or ⌘ + scroll to zoom · drag to move' : view() === '3d' ? 'Scroll to zoom · drag to move · right-drag or Ctrl-drag to tilt and turn' : 'Scroll to zoom · drag to move' }}</span>
   `,
 })
 export class RunHeatmap implements AfterViewInit, OnDestroy {
@@ -282,6 +291,9 @@ export class RunHeatmap implements AfterViewInit, OnDestroy {
   readonly showLap = input(true);
   /** Frame the best lap (with the mountain around it) rather than the runs or heat. */
   readonly frameLap = input(false);
+  /** For "All resorts": shorter, scrolling moves the page (Ctrl or ⌘ + scroll zooms the map, and two
+   *  fingers move it), and no falling snow, which would keep the map drawing non-stop. */
+  readonly compact = input(false);
   protected readonly basemap = signal<Basemap>('map');
   protected readonly view = signal<View>('3d');
 
@@ -290,6 +302,7 @@ export class RunHeatmap implements AfterViewInit, OnDestroy {
   private map?: Mapbox.Map;
   private ready = false;
   private framed = false;
+  private destroyed = false;
 
   constructor() {
     effect(() => this.setRuns(this.runs(), this.counts(), this.lifts()));
@@ -386,7 +399,7 @@ export class RunHeatmap implements AfterViewInit, OnDestroy {
     if (view === '3d') {
       map.setMaxPitch(80);
       map.setTerrain({ source: 'mapbox-dem', exaggeration: EXAGGERATION });
-      map.setSnow(SNOWFALL);
+      map.setSnow(this.compact() ? null : SNOWFALL);
       map.dragRotate.enable();
       map.touchZoomRotate.enableRotation();
       map.easeTo({ pitch: PITCH_3D, bearing: this.bearing(), duration: 800 });
@@ -409,6 +422,9 @@ export class RunHeatmap implements AfterViewInit, OnDestroy {
       return; // no token at build time: the map stays empty
     }
     const ml = await loadMapbox();
+    if (this.destroyed) {
+      return; // left the page while it was loading
+    }
     this.mapbox = ml;
     const [lat, lon] = this.runs()[0]?.points[0] ?? [45.28, -111.4];
     const map = new ml.Map({
@@ -422,7 +438,8 @@ export class RunHeatmap implements AfterViewInit, OnDestroy {
       maxPitch: 80,
       maxZoom: 16, // closer, the 10 m grid would show
       projection: 'mercator',
-      scrollZoom: true, // the mouse wheel zooms
+      scrollZoom: true, // the mouse wheel zooms (with Ctrl or ⌘ when compact)
+      cooperativeGestures: this.compact(),
       attributionControl: false,
     });
     map.addControl(new ml.AttributionControl({ compact: true }));
@@ -454,7 +471,7 @@ export class RunHeatmap implements AfterViewInit, OnDestroy {
       this.addLayers(map);
       map.setTerrain({ source: 'mapbox-dem', exaggeration: EXAGGERATION });
       map.setFog(FOG);
-      map.setSnow(SNOWFALL);
+      map.setSnow(this.compact() ? null : SNOWFALL);
       this.ready = true;
       this.setBasemap(this.basemap());
       if (this.view() === '2d') {
@@ -589,6 +606,7 @@ export class RunHeatmap implements AfterViewInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.destroyed = true;
     this.map?.remove();
   }
 

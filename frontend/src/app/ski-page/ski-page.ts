@@ -7,6 +7,7 @@ import type { BestLap } from '../heatmap-page/run-heatmap';
 import { LiftsPage } from '../lifts-page/lifts-page';
 import { SiteNav } from '../site-nav/site-nav';
 import { SnowData, SnowPage, Stat } from '../snow-page/snow-page';
+import { AllHeatmaps } from './all-heatmaps';
 import { latestSnow, RecentSnow, ResortMap } from './resort-map';
 
 /** A ski area on the Skiing page, and what there is for it. */
@@ -62,6 +63,7 @@ export function featuresFor(resort: SkiResort | null): { key: Feature; label: st
   if (!resort) {
     return [
       { key: 'snow', label: 'Snow report' },
+      { key: 'map', label: 'Powder heatmap' },
       { key: 'webcams', label: 'Webcams' },
       { key: 'lifts', label: 'Lifts' },
     ];
@@ -77,11 +79,11 @@ export function featuresFor(resort: SkiResort | null): { key: Feature; label: st
 /**
  * Everything skiing in one place, by resort, with a tab per feature: today's snow, a 3D map
  * with my powder-day heatmap and the best lift to lap, the webcams, and the lift table.
- * "All resorts" has the snow report and lift table across every ski area. Each tab has its
+ * "All resorts" has the snow report, webcams and lift table across every ski area, and a powder heatmap to pick by resort. Each tab has its
  * own address (/ski/big-sky/map), and only the open tab loads.
  */
 @Component({
-  imports: [HeatmapPage, LiftsPage, ResortMap, RouterLink, SiteNav, SnowPage],
+  imports: [AllHeatmaps, HeatmapPage, LiftsPage, ResortMap, RouterLink, SiteNav, SnowPage],
   selector: 'app-ski-page',
   styleUrl: './ski-page.css',
   templateUrl: './ski-page.html',

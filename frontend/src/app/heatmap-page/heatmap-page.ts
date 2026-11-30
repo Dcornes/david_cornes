@@ -67,6 +67,8 @@ export class HeatmapPage implements OnInit {
   /** Inside the Skiing page: no header or resort toggle; the page picks the resort. */
   readonly embedded = input(false);
   readonly only = input<string | null>(null);
+  /** On "All resorts" (all-heatmaps.ts): just the slider, totals and a smaller map. */
+  readonly compact = input(false);
   /** Whether there's powder heat for this resort (otherwise just the map). */
   readonly heatAvailable = input(true);
   readonly bearing = input(-100);

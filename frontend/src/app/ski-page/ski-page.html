@@ -65,7 +65,11 @@
           <app-snow-page [embedded]="true" [resort]="resort()?.slug ?? null" [part]="resort() ? 'stats' : 'all'" />
         }
         @case ('map') {
-          <app-heatmap-page [embedded]="true" [only]="r.name" [heatAvailable]="r.heat" [bearing]="r.bearing" [bestLap]="bestLap()" />
+          @if (resort()) {
+            <app-heatmap-page [embedded]="true" [only]="r.name" [heatAvailable]="r.heat" [bearing]="r.bearing" [bestLap]="bestLap()" />
+          } @else {
+            <app-all-heatmaps [resorts]="resorts" />
+          }
         }
         @case ('webcams') {
           <app-snow-page [embedded]="true" [resort]="resort()?.slug ?? null" part="webcams" />
@@ -74,7 +78,7 @@
           <app-lifts-page [embedded]="true" [only]="resort()?.name ?? null" [bearing]="r.bearing" (bestLap)="setBestLap($event)" />
         }
       }
-      @if (feature() === 'map' && r.lifts) {
+      @if (feature() === 'map' && resort() && r.lifts) {
         <!-- Works out the best lap for the map (it's drawn there, not shown here). -->
         <div hidden>
           <app-lifts-page [embedded]="true" [only]="r.name" [showMap]="false" (bestLap)="setBestLap($event)" />

@@ -9,7 +9,7 @@
     </header>
   }
 
-  <section aria-labelledby="heatmap-heading" [class.embedded]="embedded()">
+  <section [attr.aria-labelledby]="compact() ? null : 'heatmap-heading'" [class.embedded]="embedded()">
     @if (!embedded()) {
     <div class="resort-toggle" role="group" aria-label="Ski area">
       @for (r of resorts; track r) {
@@ -19,6 +19,7 @@
       }
     </div>
     }
+    @if (!compact()) {
     <h2 id="heatmap-heading">{{ heatAvailable() ? 'Where I ski on powder days' + (embedded() ? '' : ' at ' + resort()) : 'Map' }}</h2>
     @if (heatAvailable()) {
     <p class="muted note">
@@ -44,6 +45,7 @@
       <p class="muted note">
         Lifts and runs from OpenStreetMap on 3D terrain. I haven't skied here on Strava yet, so there's no heat map.
       </p>
+    }
     }
 
     @if (heatAvailable()) {
@@ -88,7 +90,7 @@
     </div>
     }
 
-    @if (embedded()) {
+    @if (embedded() && !compact()) {
       <div class="layers" role="group" aria-label="Map layers">
         <span class="muted">Show:</span>
         @if (heatAvailable()) {
@@ -116,6 +118,7 @@
           [showHeat]="showHeat() && heatAvailable()"
           [showLap]="showLap()"
           [focus]="focusPieces()"
+          [compact]="compact()"
           [label]="(heatAvailable() ? 'Heat map of where I skied at ' : 'Map of ') + s.resort"
         />
         <figcaption class="legend">
@@ -136,7 +139,7 @@
       }
     }
 
-    @if (table().length) {
+    @if (table().length && !compact()) {
       <h3 class="table-heading">Most-skied runs at {{ minSnow() }}″+</h3>
       <p class="muted table-hint">Select a run to see it on the map{{ focusRun() ? ' (select it again to clear)' : '' }}.</p>
       <div class="table-wrap">
@@ -169,11 +172,11 @@
           {{ showAll() ? 'Show fewer' : 'Show all ' + table().length + ' runs' }}
         </button>
       }
-    } @else if (heat() && !loading()) {
+    } @else if (heat() && !loading() && !table().length) {
       <p class="empty">No runs on days with {{ minSnow() }}″ or more. Try a lower threshold.</p>
     }
 
-    @if (heatAvailable()) {
+    @if (heatAvailable() && !compact()) {
     <p class="muted footer">
       The heat map sums every pass through each 10 m square over those days, lift rides included. In the table, a run
       counts once each time I skied down it (at least 10 seconds on it, matched to OpenStreetMap's runs); a run made of
