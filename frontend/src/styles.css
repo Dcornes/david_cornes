@@ -13,6 +13,11 @@
   --accent: #0f766e;
   --on-accent: #ffffff;
 
+  /* Outlines of cards and the side tabs: near the text colour, softened a little */
+  --outline: color-mix(in srgb, var(--text) 75%, var(--bg));
+  /* Labels and the side tabs: a monospace font the device already has (nothing to download) */
+  --mono: ui-monospace, 'Cascadia Mono', 'SF Mono', Menlo, Consolas, monospace;
+
   /* Type scale: captions, small text, body, section titles, page titles */
   --text-xs: 0.75rem;
   --text-sm: 0.8125rem;
@@ -97,6 +102,14 @@ body {
   line-height: 1.5;
   letter-spacing: -0.005em;
   -webkit-font-smoothing: antialiased;
+}
+
+/* Room for the menu's tabs down the right edge, so they never cover the page. The same
+   condition as in app/site-nav/site-nav.ts. */
+@media screen and (min-width: 861px) and (min-height: 600px) {
+  body {
+    padding-right: 3.25rem;
+  }
 }
 
 a {

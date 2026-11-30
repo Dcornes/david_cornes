@@ -5,9 +5,10 @@ import { filter } from 'rxjs';
 import { next, Theme, ThemeChoice } from '../theme';
 
 /**
- * The site's navigation, at the top right of every page: Home, and a Projects menu with the
- * project pages. The current page is underlined (Projects too, on a project page). Extra
- * links can be projected after them.
+ * The site's navigation, on every page: Home, and a Projects menu with the project pages. Extra
+ * links can be projected after them. On larger screens it's folder tabs down the right edge, with
+ * the current page's filled in (Projects, on a project page); on small ones it's at the top right,
+ * with the current page underlined.
  */
 @Component({
   imports: [RouterLink, RouterLinkActive],
@@ -125,6 +126,87 @@ import { next, Theme, ThemeChoice } from '../theme';
 
     .theme-button .fill {
       fill: currentColor;
+    }
+
+    /* Larger screens: folder tabs down the right edge, staying put as the page scrolls. The page
+       leaves room for them (body's padding in styles.css, under the same condition). */
+    @media screen and (min-width: 861px) and (min-height: 600px) {
+      nav {
+        position: fixed;
+        top: 6rem;
+        right: 0;
+        z-index: 1000; /* its menu goes above the maps */
+        flex-flow: column;
+        align-items: flex-end;
+        gap: 0.6rem;
+      }
+
+      nav ::ng-deep > a,
+      .menu-button,
+      .theme-button {
+        box-sizing: border-box;
+        width: 2.75rem;
+        border: 2px solid var(--outline);
+        border-right: 0;
+        border-radius: 8px 0 0 8px;
+        background: var(--surface);
+        transition: width 0.15s;
+      }
+
+      nav ::ng-deep > a,
+      .menu-button {
+        display: flex;
+        align-items: center;
+        padding: 0.9rem 0;
+        font-family: var(--mono);
+        font-size: var(--text-sm);
+        line-height: 2.4rem;
+        white-space: nowrap;
+        writing-mode: vertical-rl;
+      }
+
+      /* A tab slides out a little under the pointer. */
+      nav ::ng-deep > a:hover,
+      .menu-button:hover,
+      .theme-button:hover,
+      .open .menu-button {
+        width: 3.1rem;
+        border-color: var(--outline);
+        opacity: 1;
+      }
+
+      nav > a.current,
+      .menu-button.current {
+        background: var(--accent);
+        color: var(--on-accent);
+        text-decoration: none;
+      }
+
+      .caret {
+        margin: 0.3rem 0 0;
+        transform: rotate(90deg); /* points left, where the menu opens */
+      }
+
+      .theme-button {
+        align-self: flex-end;
+        height: 2.75rem;
+      }
+
+      .menu {
+        top: 0;
+        right: calc(100% + 0.5rem);
+        border: 2px solid var(--outline);
+        border-radius: 6px;
+        box-shadow: 4px 4px 0 var(--accent);
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      nav ::ng-deep > a,
+      .menu-button,
+      .theme-button {
+        transition: none;
+      }
     }
 
     @media print {

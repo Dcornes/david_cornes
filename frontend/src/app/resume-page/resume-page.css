@@ -53,17 +53,23 @@ a:hover {
   flex-direction: column;
   height: 100%;
   overflow: hidden;
-  border: 1px solid var(--line);
-  border-radius: 10px;
+  border: 2px solid var(--outline);
+  border-radius: 6px;
   background: var(--surface);
-  transition: border-color 0.15s, box-shadow 0.15s, transform 0.15s;
+  box-shadow: 4px 4px 0 var(--accent);
+  transition: box-shadow 0.15s, transform 0.15s;
 }
 
+/* The card lifts away from its shadow, and presses into it when clicked. */
 .project:hover {
   opacity: 1;
-  border-color: var(--accent);
-  box-shadow: 0 6px 18px rgb(0 0 0 / 0.08);
-  transform: translateY(-2px);
+  box-shadow: 7px 7px 0 var(--accent);
+  transform: translate(-3px, -3px);
+}
+
+.project:active {
+  box-shadow: 1px 1px 0 var(--accent);
+  transform: translate(3px, 3px);
 }
 
 .project img {
@@ -73,7 +79,7 @@ a:hover {
   aspect-ratio: 16 / 9;
   object-fit: cover;
   object-position: top;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 2px solid var(--outline);
 }
 
 .project-text {
@@ -102,10 +108,13 @@ a:hover {
   gap: 0.3rem;
   padding: 0.1rem 0.5rem;
   border: 1px solid var(--line);
-  border-radius: 999px;
+  border-radius: 4px;
   color: var(--muted);
+  font-family: var(--mono);
   font-size: 0.6875rem;
   font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
 }
 
 .live-dot {
@@ -126,24 +135,32 @@ a:hover {
     transition: none;
   }
 
-  .project:hover {
+  .project:hover,
+  .project:active {
+    box-shadow: 4px 4px 0 var(--accent);
     transform: none;
   }
 }
 
 h1 {
-  font-size: var(--text-xl);
+  font-size: clamp(2.75rem, 6vw, 4.5rem);
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: -0.04em;
+}
+
+/* The job title, highlighted */
+h1 .role {
+  display: block;
+  width: fit-content;
+  margin-top: 1rem;
+  padding: 0.3rem 0.6rem;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: clamp(1.125rem, 2vw, 1.5rem);
   font-weight: 600;
   line-height: 1.2;
   letter-spacing: -0.01em;
-}
-
-h1 .muted {
-  display: block;
-  margin-top: 0.15rem;
-  font-size: var(--text-base);
-  font-weight: 400;
-  letter-spacing: 0;
 }
 
 nav {
@@ -196,9 +213,10 @@ section + section {
 
 h2 {
   padding-bottom: 1.5rem;
+  font-family: var(--mono);
   font-size: var(--text-sm);
   font-weight: 600;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.06em;
   text-transform: uppercase;
 }
 
@@ -269,6 +287,14 @@ h3 {
     padding: 1.25rem 1rem 1.5rem;
   }
 
+  /* The menu goes above the name, which needs the width. */
+  .topbar {
+    flex-direction: column-reverse;
+    align-items: stretch;
+    gap: 2rem;
+    padding-bottom: 2rem;
+  }
+
   .layout {
     grid-template-columns: 1fr;
   }
@@ -300,6 +326,18 @@ h3 {
 
   .topbar {
     padding-bottom: 1rem;
+  }
+
+  h1 {
+    font-size: 2rem;
+  }
+
+  h1 .role {
+    margin-top: 0.25rem;
+    padding: 0;
+    background: none;
+    color: inherit;
+    font-size: 1rem;
   }
 
   nav,
