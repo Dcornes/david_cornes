@@ -4,6 +4,7 @@ import { DomSanitizer, SafeResourceUrl } from '@angular/platform-browser';
 import { RouterLink } from '@angular/router';
 import { TimeZonePipe } from '../shared/time-zone.pipe';
 import { SiteNav } from '../site-nav/site-nav';
+import { SnowForecast } from './snow-forecast';
 
 export interface Stat {
   label: string;
@@ -64,7 +65,7 @@ const WEBCAM_CACHE_MS = 5 * 60_000;
 const OPENED_KEY = 'snow.opened';
 
 @Component({
-  imports: [DatePipe, NgTemplateOutlet, RouterLink, SiteNav, TimeZonePipe],
+  imports: [DatePipe, NgTemplateOutlet, RouterLink, SiteNav, SnowForecast, TimeZonePipe],
   selector: 'app-snow-page',
   styleUrl: './snow-page.css',
   templateUrl: './snow-page.html',

@@ -1,0 +1,60 @@
+.forecast {
+  margin-top: 1.25rem;
+}
+
+h3 {
+  font-size: var(--text-sm, 0.875rem);
+  font-weight: 600;
+  margin: 0;
+}
+
+.bars {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 0.4rem;
+  height: 8rem;
+  margin: 0.5rem 0 0.4rem;
+}
+
+.bar {
+  display: grid;
+  grid-template-rows: auto 1fr auto auto;
+  text-align: center;
+  min-width: 0;
+}
+
+.value {
+  font-size: var(--text-xs, 0.75rem);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.fill {
+  display: block;
+  align-self: end;
+  min-height: 2px;
+  margin: 0 auto;
+  width: min(100%, 2.25rem);
+  border-radius: 4px 4px 0 0;
+  background: var(--accent);
+}
+
+.fill.none {
+  background: var(--line);
+}
+
+.day {
+  font-size: var(--text-xs, 0.75rem);
+  padding-top: 0.2rem;
+  border-top: 1px solid var(--line);
+}
+
+.date {
+  font-size: 0.6875rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.note {
+  font-size: var(--text-xs, 0.75rem);
+  margin: 0;
+}

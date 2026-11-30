@@ -63,6 +63,9 @@
           <p class="message">{{ r.message }}</p>
         }
       </div>
+      @if (resort()) {
+        <app-snow-forecast [resort]="r.id" />
+      }
       <!-- One resort: every stat shown, no drop-down. -->
       <div class="all-stats">
         @for (t of r.tables; track t.title) {

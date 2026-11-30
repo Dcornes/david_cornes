@@ -41,3 +41,30 @@ def test_stale_report_is_refreshed_once_in_the_background(monkeypatch) -> None:
     first, second, third = asyncio.run(scenario())
     assert first["fetched_at"] == "old" and second["fetched_at"] == "old" and third["fetched_at"] == "new"
     assert len(calls) == 1
+
+
+
+def test_forecast_is_the_next_seven_days_from_tomorrow() -> None:
+    body = {"daily": {
+        "time": [f"2026-11-{d}" for d in range(22, 30)],
+        "snowfall_sum": [9.9, 0.11, 0.551, None, 0, 0, 2.315, 0],
+        "temperature_2m_max": [30] * 8,
+        "temperature_2m_min": [10] * 8,
+    }}
+    forecast = snow.parse_forecast("big-sky", body)
+    assert [d["date"] for d in forecast["days"]] == [f"2026-11-{d}" for d in range(23, 30)]  # today (22nd) left out
+    assert [d["inches"] for d in forecast["days"]] == [0.1, 0.6, 0, 0, 0, 2.3, 0]
+    assert forecast["total_inches"] == 3.0
+    assert forecast["elevation_ft"] == 8860  # 2,700 m
+    assert forecast["source"] == "Open-Meteo"
+
+
+def test_forecast_for_an_unknown_resort_is_404() -> None:
+    from fastapi.testclient import TestClient
+
+    assert TestClient(app).get("/api/snow/forecast?resort=nowhere").status_code == 404
+
+
+def test_every_ski_stats_resort_has_a_forecast_point() -> None:
+    assert set(snow.FORECAST_POINTS) == {"big-sky", "bridger-bowl", "jackson-hole", "grand-targhee", "revelstoke",
+                                         "palisades-tahoe"}

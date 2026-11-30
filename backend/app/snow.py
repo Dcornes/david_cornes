@@ -61,6 +61,72 @@ async def recent_snow(response: Response, resort: str) -> dict:
     return data
 
 
+FORECAST_MAX_AGE = 60 * 60  # Open-Meteo is asked at most hourly per resort
+FORECAST_DAYS = 7
+# Where each resort's forecast is for: the base area, at mid-mountain elevation (metres), since snow
+# changes a lot with height. In the resort's own time zone, so days are the resort's days.
+FORECAST_POINTS = {
+    "big-sky": (45.2836, -111.4014, 2700, "America/Denver"),
+    "bridger-bowl": (45.8174, -110.8966, 2250, "America/Denver"),
+    "jackson-hole": (43.5875, -110.8279, 2550, "America/Denver"),
+    "grand-targhee": (43.7896, -110.9585, 2650, "America/Denver"),
+    "revelstoke": (50.9583, -118.1636, 1500, "America/Vancouver"),
+    "palisades-tahoe": (39.1969, -120.2358, 2300, "America/Los_Angeles"),
+}
+OPEN_METEO = "https://api.open-meteo.com/v1/forecast"
+_forecasts: dict[str, StoredValue] = {}
+
+
+def parse_forecast(slug: str, body: dict) -> dict:
+    """The next FORECAST_DAYS days (from tomorrow) of an Open-Meteo daily forecast."""
+    daily = body["daily"]
+    days = [
+        {"date": date, "inches": round(snow or 0, 1), "high_f": high, "low_f": low}
+        for date, snow, high, low in zip(daily["time"], daily["snowfall_sum"], daily["temperature_2m_max"],
+                                         daily["temperature_2m_min"])
+    ][1:FORECAST_DAYS + 1]  # the first day is today, much of which has passed
+    return {
+        "resort": slug,
+        "source": "Open-Meteo",
+        "source_url": "https://open-meteo.com/",
+        "elevation_ft": round(FORECAST_POINTS[slug][2] * 3.28084 / 10) * 10,
+        "days": days,
+        "total_inches": round(sum(d["inches"] for d in days), 1),
+    }
+
+
+def forecast_for(slug: str) -> StoredValue:
+    if slug not in _forecasts:
+        lat, lon, elevation, timezone = FORECAST_POINTS[slug]
+
+        async def fetch(previous: dict | None) -> dict:
+            params = {
+                "latitude": lat, "longitude": lon, "elevation": elevation, "timezone": timezone,
+                "daily": "snowfall_sum,temperature_2m_max,temperature_2m_min", "forecast_days": FORECAST_DAYS + 1,
+                "precipitation_unit": "inch", "temperature_unit": "fahrenheit",
+            }
+            async with httpx.AsyncClient(timeout=20, headers={"User-Agent": "davidcornes.com snow page"}) as client:
+                response = await client.get(OPEN_METEO, params=params)
+                response.raise_for_status()
+                return parse_forecast(slug, response.json())
+
+        _forecasts[slug] = StoredValue(f"snow_forecast:{slug}", FORECAST_MAX_AGE, fetch)
+        _forecasts[slug].enabled = report.enabled
+    return _forecasts[slug]
+
+
+@router.get("/forecast")
+async def snow_forecast(response: Response, resort: str) -> dict:
+    """Expected new snow on each of the next 7 days at a resort (by id), from Open-Meteo, at most an hour old."""
+    if resort not in FORECAST_POINTS:
+        raise HTTPException(404, f"No forecast for {resort}.")
+    data = await forecast_for(resort).get()
+    if data is None:
+        raise HTTPException(503, "The snow forecast isn't available yet; try again shortly.")
+    response.headers["Cache-Control"] = "public, max-age=1800"
+    return data
+
+
 @router.get("")
 async def snow_totals(response: Response) -> dict:
     """Each resort's summary stats, webcams and detail tables, at most an hour old."""
