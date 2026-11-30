@@ -5,6 +5,7 @@ one yes/no market per team ("San Francisco wins"). A team's price is its market'
 in dollars (0 to 1), which is also the market's chance of that team winning.
 """
 
+import re
 from dataclasses import dataclass
 from datetime import date, datetime
 
@@ -31,7 +32,9 @@ class KalshiGame:
 
     @property
     def url(self) -> str:
-        return f"https://kalshi.com/markets/{self.series.lower()}"
+        """This game's page on Kalshi (the middle part is just readable; Kalshi goes by the ticker)."""
+        slug = re.sub(r"[^a-z0-9]+", "-", self.title.lower()).strip("-") or "game"
+        return f"https://kalshi.com/markets/{self.series.lower()}/{slug}/{self.event_ticker.lower()}"
 
 
 def parse_game(event: dict) -> KalshiGame | None:

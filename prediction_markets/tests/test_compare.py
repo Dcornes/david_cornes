@@ -20,6 +20,7 @@ def test_kalshi_game_from_its_ticker() -> None:
     assert (game.day, game.away, game.home) == (date(2026, 11, 29), "SEA", "SF")
     assert game.names == {"SF": "San Francisco", "SEA": "Seattle"}
     assert game.volume == 2000 and game.top_price == 0.52
+    assert game.url == "https://kalshi.com/markets/kxnflgame/seattle-vs-san-francisco/kxnflgame-26nov29seasf"
 
 
 def test_kalshi_codes_that_are_prefixes_of_each_other() -> None:
