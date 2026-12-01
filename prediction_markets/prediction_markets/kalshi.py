@@ -16,6 +16,11 @@ NFL_GAMES = "KXNFLGAME"
 NBA_GAMES = "KXNBAGAME"
 # Market states once trading has stopped for good (a pause mid-game isn't one of these).
 FINISHED = {"closed", "determined", "settled", "finalized"}
+# Taker fees are 0.07 x a multiplier x price x (1 - price) per contract for these fee types (they
+# differ only in maker fees). The API gives the type and multiplier but not the 0.07, which is from
+# Kalshi's fee schedule; docs.kalshi.com/getting_started/fee_rounding has an example that uses it.
+BASE_TAKER_RATE = 0.07
+QUADRATIC_FEES = {"quadratic", "quadratic_with_maker_fees", "quadratic_with_combo_maker_fees"}
 
 
 @dataclass(frozen=True)
@@ -30,6 +35,8 @@ class KalshiGame:
     tickers: dict[str, str]  # code -> that team's market ticker
     volume: float  # contracts traded, both markets
     top_price: float  # the favourite's yes bid when listed (near 1 once a game is all but decided)
+    # (fee type, multiplier) if this game has its own, instead of its series' (when listed)
+    own_fee: tuple[str | None, float | None] | None = None
 
     @property
     def url(self) -> str:
@@ -63,7 +70,13 @@ def parse_game(event: dict) -> KalshiGame | None:
         tickers={c: m["ticker"] for c, m in codes.items()},
         volume=sum(float(m.get("volume_fp") or 0) for m in markets),
         top_price=max(number(m.get("yes_bid_dollars")) or 0 for m in markets),
+        own_fee=own_fee(event),
     )
+
+
+def own_fee(event: dict) -> tuple[str | None, float | None] | None:
+    fee = (event.get("fee_type_override"), number(event.get("fee_multiplier_override")))
+    return None if fee == (None, None) else fee
 
 
 def number(value) -> float | None:
@@ -71,6 +84,22 @@ def number(value) -> float | None:
         return float(value)
     except (TypeError, ValueError):
         return None
+
+
+def taker_rate(fee_type: str | None, multiplier: float | None) -> float | None:
+    """The rate in a taker's fee per contract, rate x price x (1 - price), or None if this kind of
+    fee isn't worked out that way."""
+    if fee_type not in QUADRATIC_FEES or multiplier is None:
+        return None
+    return round(BASE_TAKER_RATE * multiplier, 6)
+
+
+async def series_taker_rate(client: httpx.AsyncClient, series: str) -> float | None:
+    """The taker rate of a series' games (those without their own fee)."""
+    response = await client.get(f"{API}/series/{series}")
+    response.raise_for_status()
+    found = response.json()["series"]
+    return taker_rate(found.get("fee_type"), number(found.get("fee_multiplier")))
 
 
 def quote(market: dict) -> dict:

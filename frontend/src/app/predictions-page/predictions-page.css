@@ -18,3 +18,114 @@
 .game-line a {
   text-decoration: underline;
 }
+
+/* Without fees | With fees: one choice for every game's charts. */
+.chart-fees {
+  display: flex;
+  margin-top: 1.5rem;
+}
+
+.chart-fees button {
+  padding: 0.3rem 0.8rem;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.chart-fees button:first-child {
+  border-radius: 999px 0 0 999px;
+}
+
+.chart-fees button:last-child {
+  margin-left: -1px;
+  border-radius: 0 999px 999px 0;
+}
+
+.chart-fees button:hover:enabled {
+  border-color: var(--accent);
+}
+
+.chart-fees button[aria-pressed='true'] {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.chart-fees button:focus-visible {
+  z-index: 1;
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.chart-fees button:disabled {
+  color: var(--muted);
+  cursor: default;
+}
+
+/* The fee table at the bottom of each game, closed until it's clicked. */
+.fees {
+  margin-top: 1.5rem;
+}
+
+.fees summary {
+  width: fit-content;
+  padding: 0.25rem 0;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.fees summary:hover {
+  color: var(--accent);
+}
+
+.fees summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Price | Kalshi | Polymarket: narrow, and all shown on phones. */
+.fee-schedule {
+  width: 100%;
+  min-width: 0;
+  max-width: 28rem;
+  margin-top: 0.35rem;
+  table-layout: fixed;
+}
+
+.fee-schedule th,
+.fee-schedule td {
+  padding-top: 0.35rem;
+  padding-bottom: 0.35rem;
+}
+
+.fee-schedule tr > :nth-child(2) {
+  display: table-cell; /* the prices table hides its second column on phones */
+}
+
+.fee-note {
+  max-width: 28rem;
+  margin: 0.5rem 0 0;
+  font-size: 0.75rem;
+  line-height: 1.5;
+}
+
+/* Room for "+0.9¢ after fees" under the spread. */
+.overview {
+  grid-template-columns: 8rem 8rem 6.5rem;
+}
+
+@media (max-width: 860px) {
+  .overview {
+    grid-template-columns: 1fr 1fr 6.5rem;
+  }
+
+  /* Under the spread below instead, so rows keep one height. */
+  .crossed .net {
+    display: none;
+  }
+}

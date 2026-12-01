@@ -107,7 +107,7 @@ def test_missing_sides_leave_no_best_or_spread() -> None:
 
 def test_game_info_lists_away_then_home_with_links() -> None:
     matchup = compare.Matchup(kalshi.parse_game(EVENT), polymarket.parse_game(POLY_EVENT, "SEA", "SF"))
-    info = compare.game_info(matchup)
+    info = compare.game_info(matchup, {})
     assert info["teams"] == [{"code": "SEA", "name": "Seahawks"}, {"code": "SF", "name": "49ers"}]
     assert info["id"] == "KXNFLGAME-26NOV29SEASF" and info["symbol"] == "Seahawks win"
     assert set(info["links"]) == {"Kalshi", "Polymarket"}
@@ -180,3 +180,52 @@ def test_a_league_that_cant_be_fetched_fails_the_search(monkeypatch) -> None:
 
 def test_nba_polymarket_slugs_use_kalshis_codes() -> None:
     assert polymarket.slugs("nba", date(2026, 11, 30), "LAC", "PHX")[0] == "nba-lac-phx-2026-11-30"
+
+
+def test_kalshis_rate_matches_the_example_in_its_docs() -> None:
+    rate = kalshi.taker_rate("quadratic_with_maker_fees", 1.0)
+    # docs.kalshi.com/getting_started/fee_rounding: a contract at 5.5 cents has a fee of $0.00363825.
+    assert rate == 0.07 and rate * 0.055 * 0.945 == pytest.approx(0.00363825, abs=1e-12)
+    assert kalshi.taker_rate("quadratic", 0.5) == 0.035
+    assert kalshi.taker_rate("quadratic", 0.0) == 0.0  # free, not unknown
+    for unknown in (("flat", 1.0), ("something_new", 1.0), (None, 1.0), ("quadratic", None)):
+        assert kalshi.taker_rate(*unknown) is None
+
+
+def test_a_series_rate_comes_from_kalshi() -> None:
+    def reply(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/series/KXNFLGAME")
+        return httpx.Response(200, json={"series": {"fee_type": "quadratic_with_maker_fees", "fee_multiplier": 1}})
+
+    async def main() -> float | None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as client:
+            return await kalshi.series_taker_rate(client, "KXNFLGAME")
+
+    assert asyncio.run(main()) == 0.07
+
+
+def test_polymarkets_rate_comes_from_the_games_market() -> None:
+    schedule = {"exponent": 1, "rate": 0.05, "takerOnly": True, "rebateRate": 0.15}
+    # (takerBaseFee isn't the rate.)
+    assert polymarket.taker_rate({"feesEnabled": True, "feeSchedule": schedule, "takerBaseFee": 1000}) == 0.05
+    assert polymarket.taker_rate({"feesEnabled": False}) == 0.0
+    for unknown in ({}, {"feesEnabled": True}, {"feesEnabled": True, "feeSchedule": None},
+                    {"feesEnabled": True, "feeSchedule": {**schedule, "exponent": 2}},
+                    {"feesEnabled": True, "feeSchedule": {**schedule, "rate": None}}):
+        assert polymarket.taker_rate(unknown) is None
+
+
+def test_game_info_has_each_platforms_rate() -> None:
+    moneyline = {**POLY_EVENT["markets"][1], "feesEnabled": True, "feeSchedule": {"exponent": 1, "rate": 0.05}}
+    poly = polymarket.parse_game({**POLY_EVENT, "markets": [moneyline]}, "SEA", "SF")
+
+    def fees(event: dict, rates: dict) -> dict:
+        return compare.game_info(compare.Matchup(kalshi.parse_game(event), poly), rates)["fees"]
+
+    assert fees(EVENT, {"KXNFLGAME": 0.07}) == {"Kalshi": 0.07, "Polymarket": 0.05}
+    assert fees(EVENT, {"KXNBAGAME": 0.07}) == {"Kalshi": None, "Polymarket": 0.05}  # not known yet
+    # A game's own fee is used instead of its series'.
+    own = {**EVENT, "fee_type_override": "quadratic", "fee_multiplier_override": 2}
+    assert fees(own, {"KXNFLGAME": 0.07})["Kalshi"] == 0.14
+    flat = {**EVENT, "fee_type_override": "flat", "fee_multiplier_override": 1}
+    assert fees(flat, {"KXNFLGAME": 0.07})["Kalshi"] is None

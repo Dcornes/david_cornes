@@ -25,6 +25,7 @@ class PolymarketGame:
     start: str | None  # when the game starts (ISO time), when given
     names: dict[str, str]  # Kalshi team code -> Polymarket's name, e.g. SEA -> Seahawks
     tokens: dict[str, str]  # Kalshi team code -> that team's token id
+    taker_rate: float | None = None  # a taker's fee per share is this x price x (1 - price); None: unknown
 
     @property
     def url(self) -> str:
@@ -44,6 +45,18 @@ def iso_time(text: str | None) -> str | None:
     try:
         return datetime.fromisoformat(text).isoformat()
     except ValueError:
+        return None
+
+
+def taker_rate(market: dict) -> float | None:
+    """The rate in a taker's fee per share, rate x price x (1 - price): 0 without fees, or None if
+    it isn't given or the fee isn't worked out that way (an exponent other than 1)."""
+    if market.get("feesEnabled") is False:
+        return 0.0
+    schedule = market.get("feeSchedule") or {}
+    try:
+        return float(schedule["rate"]) if float(schedule["exponent"]) == 1 else None
+    except (KeyError, TypeError, ValueError):
         return None
 
 
@@ -69,6 +82,7 @@ def parse_game(event: dict, away: str, home: str) -> PolymarketGame | None:
         start=iso_time(moneyline.get("gameStartTime") or event.get("endDate")),
         names={away: teams[0], home: teams[1]},
         tokens={away: by_name[teams[0]], home: by_name[teams[1]]},
+        taker_rate=taker_rate(moneyline),
     )
 
 

@@ -71,7 +71,11 @@ def stand_ins(monkeypatch, over: set[str] = frozenset(), kalshi_down: bool = Fal
                                  g.home: quote(0.47, 0.48, g.event_ticker not in over)} for g in games}
 
     monkeypatch.setattr(compare, "find_matchups", find)
+    async def series_rate(client, series):
+        return 0.07
+
     monkeypatch.setattr(kalshi, "prices", k)
+    monkeypatch.setattr(kalshi, "series_taker_rate", series_rate)
     return searches
 
 
@@ -367,3 +371,55 @@ def test_the_key_isnt_used_if_it_cant_be_read(monkeypatch) -> None:
 
     monkeypatch.setattr(kalshi_ws.KalshiKey, "from_env", classmethod(broken))
     assert predictions.kalshi_key() is None
+
+
+def test_fee_rates_are_sent_with_the_games(monkeypatch) -> None:
+    stand_ins(monkeypatch)
+    source = run_until(predictions.GameBroadcaster(), lambda s: len(s.sent) == 3 and s.kalshi_rates)
+    assert source.kalshi_rates == {"KXNFLGAME": 0.07, "KXNBAGAME": 0.07}
+    games = dict(messages(source))["games"]
+    assert [g["fees"] for g in games] == [{"Kalshi": 0.07, "Polymarket": None}] * 3  # no Polymarket fees given
+
+
+def test_prices_stream_without_fees_if_kalshi_wont_give_them(monkeypatch) -> None:
+    stand_ins(monkeypatch)
+
+    async def limited(client, series):
+        request = httpx.Request("GET", "https://example.com")
+        raise httpx.HTTPStatusError("", request=request, response=httpx.Response(429, request=request))
+
+    monkeypatch.setattr(kalshi, "series_taker_rate", limited)
+    source = run_until(predictions.GameBroadcaster(), lambda s: len(s.sent) == 3)
+    assert len(source.sent) == 3 and source.games()[0]["fees"]["Kalshi"] is None
+
+
+def test_fees_are_retried_and_kept_after_an_error(monkeypatch) -> None:
+    replies = {"KXNFLGAME": [KeyError("series"), 0.07, httpx.ConnectError("down"), 0.14],
+               "KXNBAGAME": [0.07, 0.07, 0.07, 0.07]}
+    seen, sent = [], []
+    source = predictions.GameBroadcaster()
+
+    async def series_rate(client, series):
+        if not replies[series]:
+            await asyncio.Event().wait()  # no more answers: stop here
+        reply = replies[series].pop(0)
+        if series == "KXNFLGAME":
+            seen.append(dict(source.kalshi_rates))
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(kalshi, "series_taker_rate", series_rate)
+    monkeypatch.setattr(source, "publish_games", lambda: sent.append(dict(source.kalshi_rates)))
+
+    async def main() -> None:
+        task = asyncio.create_task(predictions.follow_fees(source, None, every=0.01, retry=0.01))
+        await asyncio.sleep(0.3)
+        assert not task.done()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(main())
+    nba, both = {"KXNBAGAME": 0.07}, {"KXNFLGAME": 0.07, "KXNBAGAME": 0.07}
+    assert seen == [{}, nba, both, both]  # the third request failed, and the rate was kept
+    assert sent == [nba, both, {**both, "KXNFLGAME": 0.14}]  # only sent when a rate changed

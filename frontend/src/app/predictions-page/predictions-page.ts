@@ -1,10 +1,11 @@
 import { DatePipe, DecimalPipe } from '@angular/common';
 import { Component, computed, inject, OnInit, signal } from '@angular/core';
 import { RouterLink } from '@angular/router';
-import { Direction, FeedState, MarketSnapshot, MarketStream, StreamStatus } from '../shared/markets/market-stream';
+import { Direction, FeedState, HistoryPoint, MarketSnapshot, MarketStream, StreamStatus } from '../shared/markets/market-stream';
 import { TimeZonePipe } from '../shared/time-zone.pipe';
 import { PriceChart } from '../shared/markets/price-chart';
 import { SiteNav } from '../site-nav/site-nav';
+import { afterFees, oneContractFee, pointAfterFees, SCHEDULE_PRICES, TakerRates } from './fees';
 
 /** A game on show, from the `games` event; `symbol` is its contract's snapshot. */
 export interface GameInfo {
@@ -14,6 +15,7 @@ export interface GameInfo {
   symbol: string;
   teams: { code: string; name: string }[];
   links: Record<string, string>;
+  fees?: TakerRates;
 }
 
 type FeedView = FeedState | 'unknown';
@@ -57,10 +59,37 @@ export class PredictionsPage implements OnInit {
     return (this.games() ?? []).map((game) => ({ game, snapshot: bySymbol.get(game.symbol) }));
   });
 
-  /** The snapshots of the games on show (ended games' are left out). */
-  protected readonly snapshots = computed(() =>
-    this.rows().flatMap((r) => (r.snapshot ? [r.snapshot] : [])),
-  );
+  /** Whether the charts (every game's) include the platforms' estimated fees. */
+  protected readonly withFees = signal(false);
+
+  /** symbol -> its chart's points, and whether they include fees (only if both rates are known). */
+  protected readonly charts = computed(() => {
+    const history = this.market.history();
+    const charts: Record<string, { points: HistoryPoint[]; feesKnown: boolean; withFees: boolean }> = {};
+    for (const { symbol, fees } of this.games() ?? []) {
+      const points = history[symbol] ?? [];
+      const feesKnown = fees?.['Kalshi'] != null && fees['Polymarket'] != null;
+      const withFees = feesKnown && this.withFees();
+      charts[symbol] = { points: withFees ? points.map((p) => pointAfterFees(p, fees)) : points, feesKnown, withFees };
+    }
+    return charts;
+  });
+
+  /** Each game's id -> its fee schedule: both platforms' fees for one contract at each price. */
+  protected readonly feeSchedules = computed(() => {
+    const schedules: Record<string, { prices: string; fees: string[] }[]> = {};
+    for (const { id, fees } of this.games() ?? []) {
+      schedules[id] = SCHEDULE_PRICES.map((price) => ({
+        prices: price === 50 ? '50¢' : `${price}¢ or ${100 - price}¢`,
+        fees: this.platforms.map((platform) => {
+          const rate = fees?.[platform];
+          return rate == null ? '–' : oneContractFee(platform, price / 100, rate);
+        }),
+      }));
+    }
+    return schedules;
+  });
+  protected readonly platforms = ['Kalshi', 'Polymarket'];
 
   /** The badge by the page's name: whether prices are streaming. */
   protected readonly statusLabel = computed(() => STATUS_LABELS[this.market.status()]);
@@ -98,6 +127,22 @@ export class PredictionsPage implements OnInit {
       return '';
     }
     return this.cents(String(Number(snapshot.best_bid.price) - Number(snapshot.best_ask.price)));
+  }
+
+  /** What's left of a crossing after both platforms' estimated taker fees, e.g. "+0.9¢ after fees". */
+  protected net(game: GameInfo, bid: string, bidExchange: string, ask: string, askExchange: string): string {
+    const left = afterFees(Number(bid), game.fees?.[bidExchange], Number(ask), game.fees?.[askExchange]);
+    if (left === null) {
+      return 'fees unavailable';
+    }
+    const text = this.cents(String(left));
+    return `${parseFloat(text) > 0 ? '+' : ''}${text} after fees`;
+  }
+
+  /** The same for the best bid and ask, while they're crossed (otherwise empty). */
+  protected crossNet(game: GameInfo, s: MarketSnapshot | undefined): string {
+    const { best_bid: bid, best_ask: ask } = s ?? {};
+    return s?.crossed && bid && ask ? this.net(game, bid.price, bid.exchange, ask.price, ask.exchange) : '';
   }
 
   /** A chart axis or tooltip price in cents. */

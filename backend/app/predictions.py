@@ -36,6 +36,8 @@ RECONNECT_SECONDS = (1, 30)  # a dropped websocket is retried after 1 s, doublin
 GAMES = 3  # shown at once, most traded first
 SIZE_STEP = 1000  # a bid or ask size change bigger than this (contracts) is sent, as well as price changes
 SEARCH_RETRY_SECONDS = 15 * 60  # with fewer than GAMES games, look for more this often
+FEES_SECONDS = 6 * 60 * 60  # how often to ask for Kalshi's fees (they rarely change)
+FEES_RETRY_SECONDS = 15 * 60  # ...and to try again after an error
 PLATFORMS = ("Kalshi", "Polymarket")
 
 
@@ -61,6 +63,7 @@ class GameBroadcaster(QuoteBroadcaster):
         # (reset() doesn't clear them), so the next viewer gets the same games, not new picks.
         self.matchups: list[compare.Matchup] = []
         self.finished: set[str] = set()
+        self.kalshi_rates: dict[str, float | None] = {}  # series -> taker fee rate, once known
 
     def record_history(self, snapshot: dict) -> None:
         """Only with both platforms' prices: without one (e.g. it's reconnecting), the best bid
@@ -69,7 +72,7 @@ class GameBroadcaster(QuoteBroadcaster):
             super().record_history(snapshot)
 
     def games(self) -> list[dict]:
-        return [compare.game_info(m) for m in self.matchups]
+        return [compare.game_info(m, self.kalshi_rates) for m in self.matchups]
 
     def finish_games(self, status: dict[str, dict[str, dict]]) -> bool:
         """Drop the games Kalshi has stopped trading (status: its prices()). True if any were."""
@@ -228,6 +231,24 @@ async def sample_quiet_games(source: GameBroadcaster, every: float = SAMPLE_SECO
                 source.record_history(snapshot)
 
 
+async def follow_fees(source: GameBroadcaster, client: httpx.AsyncClient, every: float = FEES_SECONDS,
+                      retry: float = FEES_RETRY_SECONDS) -> None:
+    """Keep Kalshi's fee rate for each league up to date (Polymarket's come with its games). The
+    page uses them to estimate what's left of a crossing after fees. After an error, the rates
+    already known are kept. Separate from the prices, so it can't hold them up. Until cancelled."""
+    while True:
+        before, wait = dict(source.kalshi_rates), every
+        for series in compare.LEAGUES:
+            try:
+                source.kalshi_rates[series] = await kalshi.series_taker_rate(client, series)
+            except Exception as error:  # whatever it was, keep trying
+                log.warning("Couldn't get Kalshi's %s fees (%s); trying again in %ds", series, describe(error), retry)
+                wait = retry
+        if source.kalshi_rates != before:
+            source.publish_games()
+        await asyncio.sleep(wait)
+
+
 async def run_prices(source: GameBroadcaster = broadcaster, check: float = CHECK_SECONDS,
                      sample: float = SAMPLE_SECONDS) -> None:
     """Stream both platforms' quotes for the games until cancelled. Every `check` seconds, Kalshi
@@ -240,6 +261,7 @@ async def run_prices(source: GameBroadcaster = broadcaster, check: float = CHECK
     feeds_for: tuple[str, ...] = ()
     async with httpx.AsyncClient(timeout=10, headers={"User-Agent": "davidcornes.com prediction markets"}) as client:
         source.publish_games()  # the games from before (if any), for this viewer
+        fees = asyncio.create_task(follow_fees(source, client))
         try:
             while True:
                 if len(source.matchups) < GAMES and time.monotonic() - searched_at >= SEARCH_RETRY_SECONDS:
@@ -264,7 +286,7 @@ async def run_prices(source: GameBroadcaster = broadcaster, check: float = CHECK
                     source.publish_games()
                     searched_at = -SEARCH_RETRY_SECONDS  # fill the places straight away
         finally:
-            running = [task for task in (feeds, sampler) if task]
+            running = [task for task in (feeds, sampler, fees) if task]
             for task in running:
                 task.cancel()
             await asyncio.gather(*running, return_exceptions=True)
@@ -313,7 +335,8 @@ def latest() -> dict:
 
 @router.get("/stream")
 async def stream() -> StreamingResponse:
-    """Server-Sent Events, like /api/quotes/stream: a `games` event listing the games, a full
+    """Server-Sent Events, like /api/quotes/stream: a `games` event listing the games (with each
+    platform's fee rate), a full
     snapshot of each game's contract, then `update` events with what changed, and `status`
     events with each platform's health."""
     return StreamingResponse(

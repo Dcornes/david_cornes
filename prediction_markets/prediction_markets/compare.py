@@ -65,8 +65,12 @@ def symbol(matchup: Matchup) -> str:
     return f"{matchup.polymarket.names[matchup.kalshi.away]} win"
 
 
-def game_info(matchup: Matchup) -> dict:
+def game_info(matchup: Matchup, series_rates: dict[str, float | None]) -> dict:
+    """A game for the page. `fees` is each platform's taker rate (a fee per contract is
+    rate x price x (1 - price)), or None if it isn't known. Kalshi's is the game's own or its
+    series', from `series_rates`."""
     k, p = matchup.kalshi, matchup.polymarket
+    kalshi_rate = kalshi.taker_rate(*k.own_fee) if k.own_fee else series_rates.get(k.series)
     return {
         "id": k.event_ticker,
         "title": p.title,
@@ -74,6 +78,7 @@ def game_info(matchup: Matchup) -> dict:
         "symbol": symbol(matchup),
         "teams": [{"code": c, "name": p.names[c]} for c in (k.away, k.home)],
         "links": {"Kalshi": k.url, "Polymarket": p.url},
+        "fees": {"Kalshi": kalshi_rate, "Polymarket": p.taker_rate},
     }
 
 

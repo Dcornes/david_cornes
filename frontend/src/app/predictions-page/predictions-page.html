@@ -39,7 +39,8 @@
   <section aria-labelledby="crossed-heading">
     <h2 id="crossed-heading">Crossed markets</h2>
     <ul class="crossed">
-      @for (s of snapshots(); track s.symbol) {
+      @for (row of rows(); track row.game.id) {
+        @if (row.snapshot; as s) {
         <li [class.is-crossed]="s.crossed">
           <strong>{{ s.symbol }}</strong>
           @if (s.crossed) {
@@ -47,6 +48,7 @@
               <span class="side">bid {{ cents(s.best_bid?.price) }} on {{ s.best_bid?.exchange }}</span>
               <span class="joiner"> is above </span>
               <span class="side">ask {{ cents(s.best_ask?.price) }} on {{ s.best_ask?.exchange }}</span>
+              <span class="net muted"> · {{ crossNet(row.game, s) }}</span>
             </span>
             <span class="gap">+{{ gap(s) }}</span>
           } @else {
@@ -54,13 +56,15 @@
           }
           <span class="peak muted">
             @if (s.max_cross; as m) {
-              Largest in the past hour: <strong>+{{ cents(m.gap) }}</strong>, bid {{ cents(m.bid) }} on {{ m.bid_exchange }}
+              Largest in the past hour: <strong>+{{ cents(m.gap) }}</strong>
+              ({{ net(row.game, m.bid, m.bid_exchange, m.ask, m.ask_exchange) }}), bid {{ cents(m.bid) }} on {{ m.bid_exchange }}
               above ask {{ cents(m.ask) }} on {{ m.ask_exchange }} at {{ m.at | date: 'HH:mm' }} {{ m.at | timeZone }}
             } @else {
               No crossing in the past hour
             }
           </span>
         </li>
+        }
       }
     </ul>
   </section>
@@ -105,6 +109,7 @@
           <div>
             <dt>Spread</dt>
             <dd>{{ cents(s?.spread) }}</dd>
+            <dd class="muted">{{ crossNet(g, s) }}</dd>
           </div>
         </dl>
       </div>
@@ -152,8 +157,47 @@
       } @else {
         <div class="skeleton table" aria-hidden="true"></div>
       }
-      <app-price-chart class="chart" title="Past hour" [points]="market.history()[g.symbol] ?? []" [format]="formatCents" [minSpan]="0.05" />
-      <app-price-chart class="chart" title="Spread, past hour" mode="spread" [points]="market.history()[g.symbol] ?? []" [format]="formatCents" [minSpan]="0.03" />
+      @let c = charts()[g.symbol];
+      <div class="chart-fees" role="group" [attr.aria-label]="'Charts for ' + g.title">
+        <button type="button" [attr.aria-pressed]="!c.withFees" (click)="withFees.set(false)">Without fees</button>
+        <button type="button" [attr.aria-pressed]="c.withFees" [disabled]="!c.feesKnown" (click)="withFees.set(true)">
+          {{ c.feesKnown ? 'With fees' : 'Fees unavailable' }}
+        </button>
+      </div>
+      <app-price-chart class="chart" [title]="c.withFees ? 'Past hour, after fees' : 'Past hour'" [points]="c.points" [format]="formatCents" [minSpan]="0.05" />
+      <app-price-chart class="chart" [title]="c.withFees ? 'Spread after fees, past hour' : 'Spread, past hour'" mode="spread" [points]="c.points" [format]="formatCents" [minSpan]="0.03" />
+
+      <details class="fees">
+        <summary>Estimated fees for 1 contract</summary>
+        <table class="fee-schedule" [attr.aria-label]="'Estimated fees for 1 contract, ' + g.title">
+          <thead>
+            <tr>
+              <th scope="col">Price</th>
+              @for (platform of platforms; track platform) {
+                <th scope="col" class="num">{{ platform }}</th>
+              }
+            </tr>
+          </thead>
+          <tbody>
+            @for (row of feeSchedules()[g.id]; track row.prices) {
+              <tr>
+                <th scope="row">{{ row.prices }}</th>
+                @for (fee of row.fees; track $index) {
+                  <td class="num">{{ fee }}</td>
+                }
+              </tr>
+            }
+          </tbody>
+        </table>
+        <p class="fee-note muted">
+          @if (c.feesKnown) {
+            Per trade, buying or selling at the listed price. A crossed market takes two trades, one on each
+            platform, so it has both platforms' fees, each at its own price.
+          } @else {
+            A dash means that platform's fee isn't available.
+          }
+        </p>
+      </details>
     </section>
   }
 
@@ -197,6 +241,13 @@
     across the two platforms are highlighted; prices turn green or red with their last move, and a
     platform's row updates when a price changes or a bid or ask size moves by more than 1,000.
     A crossed market means one platform bids more than the other asks. Prices stream live from both
-    platforms' order books and don't include either platform's fees, so a small crossing may not be profitable.
+    platforms' order books and don't include fees. "After fees" takes off each platform's estimated fee for
+    trading at the listed price: its rate × price × (1 − price) per contract. It doesn't include rounding,
+    rebates or other costs, and the prices can change before both trades go through. The largest crossing
+    of the hour is picked by its size before fees. Charts with fees take the best bid's platform's fee off
+    the bid and add the best ask's platform's fee to the ask, using today's rates for the whole hour: the
+    spread is below zero only when a crossing more than covers both fees. The one-contract fees are to a
+    hundredth of a cent: rounded up for Kalshi, as it does for accounts held directly with it (others can be
+    rounded up to a whole cent), and to the nearest for Polymarket.
   </footer>
 </div>
