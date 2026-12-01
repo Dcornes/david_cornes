@@ -37,34 +37,13 @@ describe('ResumePage', () => {
     });
   });
 
-  it('shows each project as a card linking to it', () => {
-    const fixture = TestBed.createComponent(ResumePage);
-    fixture.detectChanges();
-    const cards = [...(fixture.nativeElement as HTMLElement).querySelectorAll<HTMLAnchorElement>('.projects a.project')];
-    expect(cards.map((c) => c.getAttribute('href'))).toEqual(['/markets', '/ski']);
-    expect(cards[0].textContent).toContain('Live markets');
-    expect(cards[0].querySelector('.live')?.textContent).toContain('Live');
-    expect(cards[1].querySelector('.live')).toBeNull(); // Ski Stats isn't a live stream
-    expect(cards.every((c) => c.querySelector('img')?.getAttribute('src')?.startsWith('/projects/'))).toBe(true);
-  });
-
-  it('links to the project pages from the Projects menu', () => {
-    const fixture = TestBed.createComponent(ResumePage);
-    fixture.detectChanges();
-    const page = (fixture.nativeElement as HTMLElement).querySelector('app-site-nav') as HTMLElement;
-    const button = page.querySelector<HTMLButtonElement>('.menu-button')!;
-    expect(button.textContent).toContain('Projects');
-    expect(page.querySelector('a[href="/markets"]')).toBeNull(); // closed by default
-
-    button.click();
-    fixture.detectChanges();
-    expect(button.getAttribute('aria-expanded')).toBe('true');
-    expect(page.querySelector('a[href="/markets"]')?.textContent).toContain('Live markets');
-    expect(page.querySelector('a[href="/ski"]')?.textContent).toContain('Ski Stats');
-
-    document.body.click(); // a click elsewhere closes it
-    fixture.detectChanges();
-    expect(page.querySelector('a[href="/markets"]')).toBeNull();
+  it('has no project cards, Projects menu or links to the project pages', () => {
+    const page = render();
+    expect(page.querySelector('.projects')).toBeNull();
+    expect(page.querySelector('.menu-button')).toBeNull();
+    expect(page.querySelectorAll('img').length).toBe(0);
+    const links = [...page.querySelectorAll('a')].map((link) => link.getAttribute('href') ?? '');
+    expect(links.filter((href) => /markets|predictions|ski/.test(href))).toEqual([]);
   });
 
   it('renders skills and education', () => {

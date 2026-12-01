@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from app.db import engine as default_engine
 from app.models import PriceSample
-from app.streaming import PriceHistory
+from app.streaming import HISTORY_SECONDS, PriceHistory
 
 log = logging.getLogger(__name__)
 
@@ -115,3 +115,22 @@ async def keep_history_saved(history: PriceHistory, page: str, store: PriceSampl
             await save_history(history, page, store)
     finally:
         await save_history(history, page, store)  # shutting down
+
+
+async def clear_old_prices(store: PriceSamples | None = None, every: float = SAVE_SECONDS, times: int = 4) -> None:
+    """Delete saved prices over an hour old, now and a few more times. Nothing saves prices any more
+    (the pages are off), but an older version may have just saved its last hour as it stopped, so
+    this goes on until that's old enough to delete too. Then it stops, so the database can sleep.
+    Only deletes prices. Does nothing without a database (DATABASE_URL)."""
+    if store is None:
+        engine = default_engine()
+        if engine is None:
+            return
+        store = PriceSamples(engine)
+    for turn in range(times):
+        if turn:
+            await asyncio.sleep(every)
+        try:
+            await asyncio.to_thread(store.delete_older_than, HISTORY_SECONDS)
+        except Exception:
+            log.exception("Couldn't delete old prices")

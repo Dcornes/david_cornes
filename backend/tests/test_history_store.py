@@ -104,3 +104,20 @@ def test_samples_that_fail_to_save_are_kept_for_next_time() -> None:
     history.record({"symbol": "BTC-USDT", "exchanges": []})
     asyncio.run(save_history(history, "markets", Broken(sqlite_store().engine)))
     assert len(history.unsaved) == 1
+
+
+def test_old_prices_are_deleted_a_few_times_even_after_an_error() -> None:
+    import asyncio
+
+    from app.history_store import clear_old_prices
+
+    calls = []
+
+    class Store:
+        def delete_older_than(self, seconds: float) -> None:
+            calls.append(seconds)
+            if len(calls) == 1:
+                raise OSError("the database is asleep")
+
+    asyncio.run(clear_old_prices(Store(), every=0.01))
+    assert calls == [3600] * 4  # then it stops

@@ -3,23 +3,20 @@ import { RouterLink } from '@angular/router';
 import { SiteNav } from '../site-nav/site-nav';
 import { RESUME } from '../resume';
 
-/** The projects shown as cards on the home page (screenshots in public/projects). */
-const PROJECTS = [
-  {
-    path: '/markets',
-    title: 'Live markets',
-    description: 'Crypto prices streaming from several exchanges, compared live, with crossed markets flagged.',
-    image: '/projects/markets.jpg',
-    live: true,
-  },
-  {
-    path: '/ski',
-    title: 'Ski Stats',
-    description: 'Snow reports, webcams and 3D maps of where I have skied on powder days, from my Strava laps.',
-    image: '/projects/ski.jpg',
-    live: false,
-  },
-];
+/** A project shown as a card, with a screenshot from public/projects. */
+interface Project {
+  path: string;
+  title: string;
+  description: string;
+  image: string;
+  live: boolean;
+}
+
+/**
+ * None for now: the project pages are off the live site until each data provider's terms are
+ * known to allow them (and their screenshots).
+ */
+const PROJECTS: Project[] = [];
 
 @Component({
   imports: [RouterLink, SiteNav],

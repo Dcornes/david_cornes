@@ -9,6 +9,7 @@
     </app-site-nav>
   </header>
 
+  @if (projects.length) {
   <section class="projects" aria-labelledby="projects-heading">
     <h2 id="projects-heading">Projects</h2>
     <ul class="project-list">
@@ -30,6 +31,7 @@
       }
     </ul>
   </section>
+  }
 
   <div class="layout">
     <aside class="intro">

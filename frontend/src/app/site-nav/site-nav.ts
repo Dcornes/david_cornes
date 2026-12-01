@@ -6,7 +6,7 @@ import { LOCAL_LINKS } from '../local-pages';
 import { Theme } from '../theme';
 
 /**
- * The site's navigation, on every page: Home, and a Projects menu with the project pages. Extra
+ * The site's navigation, on every page: Home, and a Projects menu if there are project pages. Extra
  * links can be projected after them. On larger screens it's folder tabs down the right edge, with
  * the current page's filled in (Projects, on a project page); on small ones it's at the top right,
  * with the current page underlined.
@@ -221,6 +221,7 @@ import { Theme } from '../theme';
       <a routerLink="/" routerLinkActive="current" ariaCurrentWhenActive="page" [routerLinkActiveOptions]="{ exact: true }"
         >Home</a
       >
+      @if (projects.length) {
       <div class="projects" [class.open]="open()">
         <button
           type="button"
@@ -245,6 +246,7 @@ import { Theme } from '../theme';
           </ul>
         }
       </div>
+      }
       <ng-content />
       <button type="button" class="theme-button" (click)="theme.toggle()" [attr.aria-label]="themeLabel()" [title]="themeLabel()">
         @switch (theme.shown()) {
@@ -260,11 +262,7 @@ import { Theme } from '../theme';
   `,
 })
 export class SiteNav {
-  protected readonly projects = [
-    { path: '/markets', label: 'Live markets' },
-    { path: '/ski', label: 'Ski Stats' },
-    ...LOCAL_LINKS,
-  ];
+  protected readonly projects = LOCAL_LINKS; // none on the live site
   protected readonly open = signal(false);
   protected readonly theme = inject(Theme);
   /** What the theme button does (its icon is the current theme: a sun or a moon). */

@@ -39,7 +39,7 @@
       }
     },
     {
-      "name": "backend-local-predictions",
+      "name": "backend-local-pages",
       "runtimeExecutable": "backend/.venv/Scripts/fastapi.exe",
       "runtimeArgs": [
         "dev",
@@ -49,7 +49,7 @@
       ],
       "port": 8000,
       "env": {
-        "PREDICTIONS_LOCAL": "1",
+        "LOCAL_PAGES": "1",
         "STATIC_DIR": "frontend/dist/local/browser"
       }
     }

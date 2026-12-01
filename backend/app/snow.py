@@ -75,6 +75,7 @@ FORECAST_POINTS = {
 }
 OPEN_METEO = "https://api.open-meteo.com/v1/forecast"
 _forecasts: dict[str, StoredValue] = {}
+forecasts_enabled = False  # turned on by app/local_pages.py
 
 
 def parse_forecast(slug: str, body: dict) -> dict:
@@ -111,7 +112,7 @@ def forecast_for(slug: str) -> StoredValue:
                 return parse_forecast(slug, response.json())
 
         _forecasts[slug] = StoredValue(f"snow_forecast:{slug}", FORECAST_MAX_AGE, fetch)
-        _forecasts[slug].enabled = report.enabled
+        _forecasts[slug].enabled = forecasts_enabled
     return _forecasts[slug]
 
 
