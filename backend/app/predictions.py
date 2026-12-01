@@ -1,18 +1,19 @@
 """The same game's prices on Kalshi and Polymarket, streamed to browsers like the live markets page.
 
 The games are the three most traded open NFL and NBA games on Kalshi (when they're picked) that
-aren't all but decided and that Polymarket also lists, at most one per first-listed team. Each is watched to the end: kept until Kalshi stops trading it (the
-game is over), then the next most traded one takes its place straight away. While someone has
-the page open, both platforms' live order books stream in over websockets (Kalshi's with the
-site's API key; without one, its prices are polled instead) and each game's first-listed team's
-"wins" contract is published like a crypto pair on the markets page: each platform's bid and
-ask, the best of each across them, the spread and whether it's crossed. Kalshi's REST API is
-asked every half minute whether a game is over. While nobody is watching, prices are only
-sampled for the charts, if that's on (see run_background).
+aren't all but decided and that Polymarket also lists, at most one per first-listed team. Each is
+watched to the end: kept until Kalshi stops trading it (the game is over), then the next most
+traded one takes its place. Kalshi's REST API is asked every two minutes whether a game is over.
+
+Both platforms' live order books stream in over websockets (Kalshi's with the site's API key;
+without one, its prices are polled instead): all the time on Render, so the charts are always
+full, and elsewhere only while someone has the page open (see run_predictions). Nothing is sent
+to browsers unless the page is open. Each game's first-listed team's "wins" contract is
+published like a crypto pair on the markets page: each platform's bid and ask, the best of each
+across them, the spread and whether it's crossed.
 """
 
 import asyncio
-import contextlib
 import logging
 import os
 import time
@@ -21,7 +22,6 @@ from datetime import datetime, timezone
 import httpx
 from fastapi import APIRouter
 from fastapi.responses import StreamingResponse
-import websockets
 from prediction_markets import compare, kalshi, kalshi_ws, polymarket, polymarket_ws
 
 from app.streaming import QuoteBroadcaster, event_stream, price_changed, run_while_watched, sse
@@ -29,8 +29,9 @@ from app.streaming import QuoteBroadcaster, event_stream, price_changed, run_whi
 log = logging.getLogger(__name__)
 
 POLL_SECONDS = 2  # Kalshi's prices when there's no API key for its websocket
-BACKGROUND_SECONDS = 30  # between price requests while nobody is watching (charts join points up to 90 s apart)
-CHECK_SECONDS = 30  # how often to ask Kalshi whether a game is over (and look for games, when short)
+SAMPLE_SECONDS = 30  # quiet games get a chart point this often (charts join points up to 90 s apart)
+RESTART_SECONDS = 60  # if streaming fails altogether, start again this much later
+CHECK_SECONDS = 120  # how often to ask Kalshi whether a game is over (and look for games, when short)
 RECONNECT_SECONDS = (1, 30)  # a dropped websocket is retried after 1 s, doubling up to 30 s
 GAMES = 3  # shown at once, most traded first
 SIZE_STEP = 1000  # a bid or ask size change bigger than this (contracts) is sent, as well as price changes
@@ -60,6 +61,12 @@ class GameBroadcaster(QuoteBroadcaster):
         # (reset() doesn't clear them), so the next viewer gets the same games, not new picks.
         self.matchups: list[compare.Matchup] = []
         self.finished: set[str] = set()
+
+    def record_history(self, snapshot: dict) -> None:
+        """Only with both platforms' prices: without one (e.g. it's reconnecting), the best bid
+        and ask would jump."""
+        if len(snapshot["exchanges"]) == len(PLATFORMS):
+            super().record_history(snapshot)
 
     def games(self) -> list[dict]:
         return [compare.game_info(m) for m in self.matchups]
@@ -143,9 +150,20 @@ class GameFeeds:
         if matchup not in self.source.matchups:
             return  # it's over; these feeds are about to be replaced
         self.health.set(platform, "live")
-        game_id = matchup.kalshi.event_ticker
-        self.quotes[platform][game_id] = quote
-        away = matchup.kalshi.away
+        self.quotes[platform][matchup.kalshi.event_ticker] = quote
+        self.publish(matchup)
+
+    def lost(self, platform: str, message: str) -> None:
+        """A platform stopped answering: forget its prices, so old ones aren't compared with the
+        other's new ones (which could look crossed), until it's back."""
+        self.health.set(platform, "reconnecting", message)
+        had, self.quotes[platform] = self.quotes[platform], {}
+        for matchup in self.matchups:
+            if matchup.kalshi.event_ticker in had and matchup in self.source.matchups:
+                self.publish(matchup)
+
+    def publish(self, matchup: compare.Matchup) -> None:
+        game_id, away = matchup.kalshi.event_ticker, matchup.kalshi.away
         prices = {name: {away: q[game_id]} for name, q in self.quotes.items() if game_id in q}
         self.source.publish(compare.snapshot(matchup, prices, datetime.now(timezone.utc).isoformat()))
 
@@ -155,7 +173,7 @@ class GameFeeds:
                 try:
                     prices = await kalshi.prices(self.client, [m.kalshi for m in self.matchups])
                 except (httpx.HTTPError, KeyError, ValueError) as error:
-                    self.health.set("Kalshi", "reconnecting", f"{error.__class__.__name__}; retrying")
+                    self.lost("Kalshi", f"{error.__class__.__name__}; retrying")
                 else:
                     for m in self.matchups:
                         quote = prices.get(m.kalshi.event_ticker, {}).get(m.kalshi.away)
@@ -177,10 +195,10 @@ class GameFeeds:
             try:
                 await connect()
                 message = "connection closed"
-            except (OSError, RuntimeError, ValueError, KeyError, websockets.WebSocketException) as error:
+            except Exception as error:  # whatever it was, the way to keep prices coming is to reconnect
                 message = f"{error.__class__.__name__}: {error}"[:120]
             log.warning("%s websocket ended (%s); reconnecting in %ds", platform, message, wait)
-            self.health.set(platform, "reconnecting", message)
+            self.lost(platform, message)
             if time.monotonic() - started > 60:
                 wait = RECONNECT_SECONDS[0]  # it had been running fine: start the waits over
             await asyncio.sleep(wait)
@@ -190,15 +208,33 @@ class GameFeeds:
         await asyncio.gather(self.kalshi(), self.polymarket())
 
 
-async def run_prices(source: GameBroadcaster = broadcaster, check: float = CHECK_SECONDS) -> None:
+def kalshi_key() -> kalshi_ws.KalshiKey | None:
+    """The Kalshi API key, or None if there isn't one or it can't be read."""
+    try:
+        return kalshi_ws.KalshiKey.from_env()
+    except ValueError:
+        log.exception("Kalshi's private key couldn't be read; polling Kalshi's prices instead")
+        return None
+
+
+async def sample_quiet_games(source: GameBroadcaster, every: float = SAMPLE_SECONDS) -> None:
+    """Prices only arrive when they change, so also add the current ones to the charts every
+    `every` seconds, or a quiet game's line would break. Only while both platforms are live:
+    otherwise they might not be current. Until cancelled."""
+    while True:
+        await asyncio.sleep(every)
+        if source.feeds and all(feed["state"] == "live" for feed in source.feeds):
+            for snapshot in source.latest.values():
+                source.record_history(snapshot)
+
+
+async def run_prices(source: GameBroadcaster = broadcaster, check: float = CHECK_SECONDS,
+                     sample: float = SAMPLE_SECONDS) -> None:
     """Stream both platforms' quotes for the games until cancelled. Every `check` seconds, Kalshi
     is asked whether any game is over; its place goes to the next most traded game."""
     health = FeedHealth(source)
-    try:
-        key = kalshi_ws.KalshiKey.from_env()
-    except ValueError:
-        log.exception("Kalshi's private key couldn't be read; polling Kalshi's prices instead")
-        key = None
+    key = kalshi_key()
+    sampler = asyncio.create_task(sample_quiet_games(source, sample))
     searched_at = -SEARCH_RETRY_SECONDS
     feeds: asyncio.Task | None = None
     feeds_for: tuple[str, ...] = ()
@@ -221,16 +257,17 @@ async def run_prices(source: GameBroadcaster = broadcaster, check: float = CHECK
                 # Is any game over? (Kalshi stops trading a game's markets once it has a winner.)
                 try:
                     status = await kalshi.prices(client, [m.kalshi for m in source.matchups]) if source.matchups else {}
-                except (httpx.HTTPError, KeyError, ValueError):
+                except (httpx.HTTPError, KeyError, ValueError) as error:
+                    log.warning("Couldn't check whether games are over (%s)", describe(error))
                     status = {}
                 if source.finish_games(status):
                     source.publish_games()
                     searched_at = -SEARCH_RETRY_SECONDS  # fill the places straight away
         finally:
-            if feeds:
-                feeds.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await feeds
+            running = [task for task in (feeds, sampler) if task]
+            for task in running:
+                task.cancel()
+            await asyncio.gather(*running, return_exceptions=True)
 
 
 def describe(error: Exception) -> str:
@@ -242,64 +279,27 @@ def describe(error: Exception) -> str:
     return f"HTTP {error.response.status_code}" + (f", retry after {wait}" if wait else "")
 
 
-async def sample_prices(source: GameBroadcaster, client: httpx.AsyncClient) -> None:
-    """Add one point per game to the chart history, with one request to each platform, and drop
-    the games that are over. Only the history changes: nothing is kept as a current price, so the
-    next viewer isn't shown an old one. Without both platforms' prices there's nothing to compare,
-    so that point is skipped."""
-    matchups = list(source.matchups)
-    on_kalshi, on_polymarket = await asyncio.gather(
-        kalshi.prices(client, [m.kalshi for m in matchups]),
-        polymarket.prices(client, [m.polymarket for m in matchups]),
-        return_exceptions=True,
-    )
-    for name, result in (("Kalshi", on_kalshi), ("Polymarket", on_polymarket)):
-        if isinstance(result, Exception):
-            log.warning("No background prices from %s (%s)", name, describe(result))
-    if isinstance(on_kalshi, BaseException):
-        return  # can't tell which games are over, either
-    source.finish_games(on_kalshi)
-    if isinstance(on_polymarket, BaseException):
-        return
-    timestamp = datetime.now(timezone.utc).isoformat()
-    for m in source.matchups:
-        prices = {"Kalshi": on_kalshi.get(m.kalshi.event_ticker, {}), "Polymarket": on_polymarket.get(m.polymarket.slug, {})}
-        if all(m.kalshi.away in by_team for by_team in prices.values()):
-            source.history.record(compare.snapshot(m, prices, timestamp))
-
-
-async def run_background(source: GameBroadcaster = broadcaster, every: float = BACKGROUND_SECONDS) -> None:
-    """Keep the charts filled while nobody is watching, until cancelled. Uses little CPU: a
-    request to each platform every `every` seconds, instead of websockets, which send every
-    order book change."""
-    searched_at = -SEARCH_RETRY_SECONDS
-    async with httpx.AsyncClient(timeout=10, headers={"User-Agent": "davidcornes.com prediction markets"}) as client:
-        while True:
-            try:
-                if len(source.matchups) < GAMES and time.monotonic() - searched_at >= SEARCH_RETRY_SECONDS:
-                    searched_at = time.monotonic()
-                    await source.find_games(client)
-                if source.matchups:
-                    finished = len(source.finished)
-                    await sample_prices(source, client)
-                    if len(source.finished) > finished:
-                        searched_at = -SEARCH_RETRY_SECONDS  # fill the places next time round
-            except Exception:  # e.g. an unexpected reply: keep going, nobody is there to restart it
-                log.exception("Background prices failed; trying again in %ds", every)
-            await asyncio.sleep(every)
-
-
 def background_enabled() -> bool:
-    """On by default only on Render (which sets RENDER), so a local server doesn't also collect
-    prices into the live site's database. PREDICTIONS_BACKGROUND=1 or 0 turns it on or off."""
+    """Whether to stream all the time, not just while someone is watching. On by default only on
+    Render (which sets RENDER), so a local server doesn't stream and save prices that nobody is
+    looking at. PREDICTIONS_BACKGROUND=1 or 0 turns it on or off."""
     return os.environ.get("PREDICTIONS_BACKGROUND", "1" if os.environ.get("RENDER") else "0") != "0"
 
 
-async def run_prices_on_demand(source: GameBroadcaster = broadcaster) -> None:
-    """Stream prices while someone is watching the page; otherwise just sample them for the
-    charts (if background_enabled). Until cancelled."""
-    await run_while_watched(source, lambda: run_prices(source), "prediction market prices",
-                            idle_job=(lambda: run_background(source)) if background_enabled() else None)
+async def run_predictions(source: GameBroadcaster = broadcaster, restart: float = RESTART_SECONDS) -> None:
+    """Stream prices all the time, so the charts are always full, if background_enabled; otherwise
+    only while someone is watching (as without a Kalshi key, whose prices are polled every
+    couple of seconds instead). Until cancelled."""
+    if not background_enabled() or kalshi_key() is None:
+        await run_while_watched(source, lambda: run_prices(source), "prediction market prices")
+        return
+    while True:
+        try:
+            await run_prices(source)
+        except Exception:  # e.g. an unexpected reply: nobody may be there to notice
+            log.exception("Prediction market prices failed; starting again in %ds", restart)
+            source.reset()  # the prices are getting old
+        await asyncio.sleep(restart)
 
 
 router = APIRouter(prefix="/api/predictions", tags=["predictions"])
@@ -307,7 +307,7 @@ router = APIRouter(prefix="/api/predictions", tags=["predictions"])
 
 @router.get("")
 def latest() -> dict:
-    """The games on show and each one's latest snapshot (empty while nobody is watching)."""
+    """The games on show and each one's latest snapshot (none while prices aren't streaming)."""
     return {"games": broadcaster.games(), "snapshots": list(broadcaster.latest.values()), "status": broadcaster.feeds}
 
 

@@ -15,7 +15,7 @@ from app.quotes import configured_symbols, router as quotes_router, run_market_d
 from app.lifts import router as lifts_router, run_my_laps, run_routes
 from app.db import migrate
 from app.history_store import keep_history_saved
-from app.predictions import broadcaster as predictions_broadcaster, router as predictions_router, run_prices_on_demand
+from app.predictions import broadcaster as predictions_broadcaster, router as predictions_router, run_predictions
 from app.quotes import broadcaster as quotes_broadcaster
 from app.snow import report as snow_report, router as snow_router
 
@@ -30,9 +30,9 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Little runs in the background, to keep CPU and requests to other sites down:
     # - exchange quotes stream only while someone has the markets page open (MARKET_DATA_ENABLED=0: never);
-    # - Kalshi and Polymarket prices stream only while someone has that page open; otherwise, on Render,
-    #   they're requested every 30 seconds for the charts (PREDICTIONS_BACKGROUND=0: not then;
-    #   PREDICTIONS_ENABLED=0: never);
+    # - Kalshi and Polymarket prices stream all the time on Render, so the charts are always full, and
+    #   elsewhere only while someone has that page open (PREDICTIONS_BACKGROUND=1 or 0: all the time
+    #   or not; PREDICTIONS_ENABLED=0: never);
     # - chart history is saved every 30 minutes and on shutdown, so the database can sleep in between;
     # - snow totals and Lift Blog data are fetched when asked for and stale, and kept in the database
     #   (SNOW_ENABLED=0 stops snow fetching);
@@ -46,7 +46,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     if os.environ.get("MARKET_DATA_ENABLED", "1") != "0":
         tasks.append(asyncio.create_task(run_market_data_on_demand(configured_symbols())))
     if os.environ.get("PREDICTIONS_ENABLED", "1") != "0":
-        tasks.append(asyncio.create_task(run_prices_on_demand()))
+        tasks.append(asyncio.create_task(run_predictions()))
     # Both pages' chart history (the past hour), kept in the database across restarts.
     tasks.append(asyncio.create_task(keep_history_saved(quotes_broadcaster.history, "markets")))
     tasks.append(asyncio.create_task(keep_history_saved(predictions_broadcaster.history, "predictions")))

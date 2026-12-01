@@ -214,8 +214,7 @@ class QuoteBroadcaster:
     def publish(self, snapshot: dict) -> None:
         symbol = snapshot["symbol"]
         snapshot = {**snapshot, "max_cross": self.crosses.record(snapshot)}
-        if self.history:
-            self.history.record(snapshot)
+        self.record_history(snapshot)
         self.latest[symbol] = snapshot
         if symbol in self._scheduled:
             return  # a send is already booked; it will use this newer snapshot
@@ -224,6 +223,11 @@ class QuoteBroadcaster:
             self._send(symbol)
         else:
             self._scheduled[symbol] = asyncio.get_running_loop().call_later(wait, self._send, symbol)
+
+    def record_history(self, snapshot: dict) -> None:
+        """Add a point to the charts (at most one per symbol every 10 seconds)."""
+        if self.history:
+            self.history.record(snapshot)
 
     def _send(self, symbol: str) -> None:
         self._scheduled.pop(symbol, None)
@@ -318,19 +322,11 @@ async def event_stream(
 async def run_while_watched(
     source: QuoteBroadcaster, job: Callable[[], Awaitable[None]], name: str,
     idle_stop: float = IDLE_STOP_SECONDS, check: float = 5,
-    idle_job: Callable[[], Awaitable[None]] | None = None,
 ) -> None:
     """Run job() only while someone is subscribed to source: start it when the first viewer
-    connects, stop it idle_stop seconds after the last one leaves. The rest of the time, run
-    idle_job() (if given) instead; the two never run together. Until cancelled."""
+    connects, stop it idle_stop seconds after the last one leaves. Until cancelled."""
     while True:
-        idle = asyncio.create_task(idle_job()) if idle_job else None
-        try:
-            await source.watched.wait()
-        finally:
-            if idle:
-                idle.cancel()
-                await asyncio.gather(idle, return_exceptions=True)
+        await source.watched.wait()
         task = asyncio.create_task(job())
         idle_since: float | None = None
         try:

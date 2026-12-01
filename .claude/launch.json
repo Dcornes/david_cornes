@@ -37,6 +37,20 @@
         "MARKET_DATA_ENABLED": "0",
         "SNOW_ENABLED": "0"
       }
+    },
+    {
+      "name": "backend-always-on",
+      "runtimeExecutable": "backend/.venv/Scripts/fastapi.exe",
+      "runtimeArgs": [
+        "dev",
+        "backend/app/main.py",
+        "--port",
+        "8000"
+      ],
+      "port": 8000,
+      "env": {
+        "PREDICTIONS_BACKGROUND": "1"
+      }
     }
   ]
 }

@@ -180,6 +180,8 @@ def test_remove_forgets_a_symbol() -> None:
                     "spread": None, "crossed": False})
     source.crosses.record({"symbol": "Seahawks win", "crossed": True, "best_bid": {"price": "0.6", "exchange": "Kalshi"},
                            "best_ask": {"price": "0.5", "exchange": "Polymarket"}})
+    source.history.record({"symbol": "Seahawks win", "exchanges": []})
+    assert source.history.points and source.history.unsaved
     source.remove("Seahawks win")
     assert "Seahawks win" not in source.sent and "Seahawks win" not in source.latest
     # Nothing is left for the team's next game, which has the same symbol.
@@ -223,60 +225,7 @@ def test_a_dropped_websocket_is_reconnected(monkeypatch) -> None:
     assert {f["exchange"]: f["state"] for f in source.feeds}["Polymarket"] == "live"
 
 
-def background(monkeypatch, over: set[str] = frozenset(), polymarket_down: bool = False,
-               done=lambda s: len(s.history.points) == 3) -> predictions.GameBroadcaster:
-    """Run the background sampling (nobody watching) until done; using a websocket would fail."""
-    stand_ins(monkeypatch, over=over, kalshi_key=True)
-
-    async def no_websocket(*args, **kwargs):
-        raise AssertionError("websockets aren't used in the background")
-
-    async def poly_prices(client, games):
-        if polymarket_down:
-            raise httpx.ConnectError("down")
-        return {g.slug: {code: quote(0.53, 0.54) for code in g.tokens} for g in games}
-
-    monkeypatch.setattr(kalshi_ws, "stream", no_websocket)
-    monkeypatch.setattr(polymarket_ws, "stream", no_websocket)
-    monkeypatch.setattr(polymarket, "prices", poly_prices)
-    source = predictions.GameBroadcaster()
-
-    async def main() -> None:
-        task = asyncio.create_task(predictions.run_background(source, every=0.02))
-        for _ in range(500):
-            await asyncio.sleep(0.01)
-            if done(source) or task.done():
-                break
-        assert not task.done()
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-
-    asyncio.run(main())
-    return source
-
-
-def test_the_background_fills_the_charts_but_keeps_no_current_prices(monkeypatch) -> None:
-    source = background(monkeypatch)
-    assert set(source.history.points) == {"Seahawks win", "Giants win", "Ravens win"}
-    assert source.history.points["Seahawks win"][0][1] == {"Kalshi": [0.52, 0.53], "Polymarket": [0.53, 0.54]}
-    assert len(source.history.unsaved) == 3  # to be saved
-    assert source.latest == {} and source.sent == {}  # nothing old to show the next viewer
-
-
-def test_the_background_replaces_games_that_end(monkeypatch) -> None:
-    source = background(monkeypatch, over={SEA_SF.kalshi.event_ticker}, done=lambda s: "Patriots win" in s.history.points)
-    assert [g["symbol"] for g in source.games()] == ["Giants win", "Ravens win", "Patriots win"]
-    assert "Seahawks win" not in source.history.points
-
-
-def test_the_background_needs_both_platforms_for_a_point(monkeypatch) -> None:
-    source = background(monkeypatch, polymarket_down=True, over={SEA_SF.kalshi.event_ticker},
-                        done=lambda s: NE_LAC in s.matchups)
-    assert source.history.points == {}
-    assert source.finished == {SEA_SF.kalshi.event_ticker}  # still noticed
-
-
-def test_background_errors_are_logged_with_their_http_code() -> None:
+def test_errors_are_logged_with_their_http_code() -> None:
     def reply(status: int, headers: dict | None = None) -> httpx.HTTPStatusError:
         request = httpx.Request("GET", "https://example.com")
         return httpx.HTTPStatusError("", request=request, response=httpx.Response(status, headers=headers, request=request))
@@ -294,3 +243,127 @@ def test_the_background_is_on_by_default_only_on_render(monkeypatch) -> None:
     assert predictions.background_enabled()
     monkeypatch.setenv("PREDICTIONS_BACKGROUND", "0")
     assert not predictions.background_enabled()
+
+
+def live_feeds(matchups: list[compare.Matchup]) -> tuple[predictions.GameBroadcaster, predictions.GameFeeds]:
+    source = predictions.GameBroadcaster()
+    source.min_interval = 0
+    source.matchups = list(matchups)
+    return source, predictions.GameFeeds(source, predictions.FeedHealth(source), matchups, None, None)
+
+
+def test_a_dropped_platforms_old_prices_arent_compared_with_new_ones() -> None:
+    source, feeds = live_feeds([SEA_SF])
+    feeds.update("Kalshi", SEA_SF, quote(0.60, 0.61))
+    feeds.update("Polymarket", SEA_SF, quote(0.60, 0.61))
+    feeds.lost("Kalshi", "connection closed")
+    assert [q["exchange"] for q in source.latest["Seahawks win"]["exchanges"]] == ["Polymarket"]
+    feeds.update("Polymarket", SEA_SF, quote(0.50, 0.51))  # would cross Kalshi's old 60 cent bid
+    snapshot = source.latest["Seahawks win"]
+    assert snapshot["crossed"] is False and snapshot["max_cross"] is None
+    assert {f["exchange"]: f["state"] for f in source.feeds} == {"Kalshi": "reconnecting", "Polymarket": "live"}
+    feeds.update("Kalshi", SEA_SF, quote(0.50, 0.51))  # back, with its current price
+    assert len(source.latest["Seahawks win"]["exchanges"]) == 2
+
+
+def test_chart_points_need_both_platforms() -> None:
+    source, feeds = live_feeds([SEA_SF])
+    feeds.update("Polymarket", SEA_SF, quote(0.53, 0.54))
+    assert source.history.points == {}
+    feeds.update("Kalshi", SEA_SF, quote(0.52, 0.53))
+    assert source.history.points["Seahawks win"][0][1] == {"Kalshi": [0.52, 0.53], "Polymarket": [0.53, 0.54]}
+
+
+def test_quiet_games_still_get_chart_points_but_only_with_both_platforms_live() -> None:
+    source, feeds = live_feeds([SEA_SF])
+    now = [1_700_000_000.0]
+    source.history.clock = lambda: now[0]
+    feeds.update("Kalshi", SEA_SF, quote(0.52, 0.53))
+    feeds.update("Polymarket", SEA_SF, quote(0.53, 0.54))
+
+    async def sample() -> int:
+        """Half a minute later, with no new prices: how many points there are."""
+        now[0] += 30
+        task = asyncio.create_task(predictions.sample_quiet_games(source, every=0.01))
+        await asyncio.sleep(0.1)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        return len(source.history.points["Seahawks win"])
+
+    assert asyncio.run(sample()) == 2
+    feeds.health.set("Kalshi", "reconnecting")
+    assert asyncio.run(sample()) == 2  # its price might be old now
+    feeds.health.set("Kalshi", "live")
+    assert asyncio.run(sample()) == 3
+
+
+def test_any_error_in_a_stream_reconnects_it(monkeypatch) -> None:
+    stand_ins(monkeypatch, kalshi_key=True)
+    monkeypatch.setattr(predictions, "RECONNECT_SECONDS", (0.01, 0.02))
+    attempts = {"count": 0}
+
+    async def odd_reply_first(key, tickers, on_quote, url=None):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise TypeError("an unexpected message")
+        for ticker in tickers:
+            on_quote(ticker, quote(0.51, 0.52))
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(kalshi_ws, "stream", odd_reply_first)
+    source = run_until(predictions.GameBroadcaster(), lambda s: len(s.history.points) == 3)
+    assert attempts["count"] == 2 and len(source.history.points) == 3
+
+
+def run_predictions_unwatched(monkeypatch, run_prices, seconds: float = 0.2) -> predictions.GameBroadcaster:
+    """Run run_predictions for a moment with nobody watching."""
+    monkeypatch.setattr(predictions, "run_prices", run_prices)
+    source = predictions.GameBroadcaster()
+
+    async def main() -> None:
+        task = asyncio.create_task(predictions.run_predictions(source, restart=0.01))
+        await asyncio.sleep(seconds)
+        assert not task.done()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(main())
+    return source
+
+
+def test_prices_stream_with_nobody_watching_only_in_background_mode_with_a_key(monkeypatch) -> None:
+    for enabled, has_key, streams in (("1", True, True), ("0", True, False), ("1", False, False)):
+        started = []
+
+        async def run_prices(source):
+            started.append(True)
+            await asyncio.Event().wait()
+
+        monkeypatch.setenv("PREDICTIONS_BACKGROUND", enabled)
+        stand_ins(monkeypatch, kalshi_key=has_key)
+        run_predictions_unwatched(monkeypatch, run_prices)
+        assert bool(started) is streams, (enabled, has_key)
+
+
+def test_background_streaming_starts_again_if_it_fails(monkeypatch) -> None:
+    starts = []
+
+    async def run_prices(source):
+        starts.append(dict(source.latest))
+        source.latest["Seahawks win"] = {}  # a price from before the failure
+        if len(starts) < 3:
+            raise KeyError("an unexpected reply")
+        await asyncio.Event().wait()
+
+    monkeypatch.setenv("PREDICTIONS_BACKGROUND", "1")
+    stand_ins(monkeypatch, kalshi_key=True)
+    run_predictions_unwatched(monkeypatch, run_prices)
+    assert starts == [{}, {}, {}]  # started three times, each without the old price
+
+
+def test_the_key_isnt_used_if_it_cant_be_read(monkeypatch) -> None:
+    def broken(cls):
+        raise ValueError("not a key")
+
+    monkeypatch.setattr(kalshi_ws.KalshiKey, "from_env", classmethod(broken))
+    assert predictions.kalshi_key() is None
