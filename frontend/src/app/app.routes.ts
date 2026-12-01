@@ -1,4 +1,5 @@
 import { Routes } from '@angular/router';
+import { LOCAL_ROUTES } from './local-pages';
 import { ResumePage } from './resume-page/resume-page';
 
 export const routes: Routes = [
@@ -8,11 +9,6 @@ export const routes: Routes = [
     // Loaded only when visited, so the résumé page stays small.
     loadComponent: () => import('./markets-page/markets-page').then((m) => m.MarketsPage),
     title: 'Live markets · David Cornes',
-  },
-  {
-    path: 'predictions',
-    loadComponent: () => import('./predictions-page/predictions-page').then((m) => m.PredictionsPage),
-    title: 'Prediction markets · David Cornes',
   },
   {
     path: 'ski',
@@ -29,6 +25,7 @@ export const routes: Routes = [
     loadComponent: () => import('./ski-page/ski-page').then((m) => m.SkiPage),
     title: 'Ski Stats · David Cornes',
   },
+  ...LOCAL_ROUTES,
   // The skiing pages were merged into /ski; old links still work.
   { path: 'snow', redirectTo: 'ski' },
   { path: 'lifts', redirectTo: 'ski' },

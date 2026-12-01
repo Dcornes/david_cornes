@@ -15,9 +15,9 @@ from app.quotes import configured_symbols, router as quotes_router, run_market_d
 from app.lifts import router as lifts_router, run_my_laps, run_routes
 from app.db import migrate
 from app.history_store import keep_history_saved
-from app.predictions import broadcaster as predictions_broadcaster, router as predictions_router, run_predictions
 from app.quotes import broadcaster as quotes_broadcaster
 from app.snow import report as snow_report, router as snow_router
+from app.streaming import run_while_watched
 
 # Local secrets (e.g. Strava) from backend/.env; on Render they come from the environment.
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
@@ -26,13 +26,18 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(messag
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
+def local_predictions() -> bool:
+    """Whether to run the prediction markets page: only with PREDICTIONS_LOCAL=1, and never on Render
+    (which sets RENDER). Kalshi's and Polymarket's terms limit keeping and showing their data, so
+    it's only for your own use. Otherwise app/predictions.py isn't even imported."""
+    return os.environ.get("PREDICTIONS_LOCAL") == "1" and not os.environ.get("RENDER")
+
+
 @contextlib.asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Little runs in the background, to keep CPU and requests to other sites down:
     # - exchange quotes stream only while someone has the markets page open (MARKET_DATA_ENABLED=0: never);
-    # - Kalshi and Polymarket prices stream all the time on Render, so the charts are always full, and
-    #   elsewhere only while someone has that page open (PREDICTIONS_BACKGROUND=1 or 0: all the time
-    #   or not; PREDICTIONS_ENABLED=0: never);
+    # - the prediction markets page is off, except on your own computer (see local_predictions);
     # - chart history is saved every 30 minutes and on shutdown, so the database can sleep in between;
     # - snow totals and Lift Blog data are fetched when asked for and stale, and kept in the database
     #   (SNOW_ENABLED=0 stops snow fetching);
@@ -45,11 +50,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     tasks = []
     if os.environ.get("MARKET_DATA_ENABLED", "1") != "0":
         tasks.append(asyncio.create_task(run_market_data_on_demand(configured_symbols())))
-    if os.environ.get("PREDICTIONS_ENABLED", "1") != "0":
-        tasks.append(asyncio.create_task(run_predictions()))
-    # Both pages' chart history (the past hour), kept in the database across restarts.
+    if local_predictions():
+        from app.predictions import broadcaster, run_prices
+
+        # Only while the page is open, and its prices are never saved.
+        tasks.append(asyncio.create_task(run_while_watched(broadcaster, run_prices, "prediction market prices")))
+    # The live markets page's chart history (the past hour), kept in the database across restarts.
+    # Its cleanup also deletes any old rows left from the prediction markets page.
     tasks.append(asyncio.create_task(keep_history_saved(quotes_broadcaster.history, "markets")))
-    tasks.append(asyncio.create_task(keep_history_saved(predictions_broadcaster.history, "predictions")))
     snow_report.enabled = os.environ.get("SNOW_ENABLED", "1") != "0"
     if os.environ.get("LIFTS_ENABLED", "1") != "0":
         tasks.append(asyncio.create_task(run_my_laps()))  # Strava does nothing without STRAVA_ variables
@@ -80,7 +88,10 @@ def health() -> dict[str, str]:
 app.include_router(quotes_router)
 app.include_router(snow_router)
 app.include_router(lifts_router)
-app.include_router(predictions_router)
+if local_predictions():
+    from app.predictions import router as predictions_router
+
+    app.include_router(predictions_router)
 
 
 class SPAStaticFiles(StaticFiles):

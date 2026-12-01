@@ -41,10 +41,10 @@ describe('ResumePage', () => {
     const fixture = TestBed.createComponent(ResumePage);
     fixture.detectChanges();
     const cards = [...(fixture.nativeElement as HTMLElement).querySelectorAll<HTMLAnchorElement>('.projects a.project')];
-    expect(cards.map((c) => c.getAttribute('href'))).toEqual(['/markets', '/predictions', '/ski']);
+    expect(cards.map((c) => c.getAttribute('href'))).toEqual(['/markets', '/ski']);
     expect(cards[0].textContent).toContain('Live markets');
     expect(cards[0].querySelector('.live')?.textContent).toContain('Live');
-    expect(cards[2].querySelector('.live')).toBeNull(); // Ski Stats isn't a live stream
+    expect(cards[1].querySelector('.live')).toBeNull(); // Ski Stats isn't a live stream
     expect(cards.every((c) => c.querySelector('img')?.getAttribute('src')?.startsWith('/projects/'))).toBe(true);
   });
 

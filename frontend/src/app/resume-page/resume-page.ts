@@ -13,13 +13,6 @@ const PROJECTS = [
     live: true,
   },
   {
-    path: '/predictions',
-    title: 'Prediction markets',
-    description: 'Heavily traded sports games on Kalshi and Polymarket, side by side over websockets.',
-    image: '/projects/predictions.jpg',
-    live: true,
-  },
-  {
     path: '/ski',
     title: 'Ski Stats',
     description: 'Snow reports, webcams and 3D maps of where I have skied on powder days, from my Strava laps.',

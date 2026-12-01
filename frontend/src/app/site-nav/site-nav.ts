@@ -2,6 +2,7 @@ import { Component, computed, ElementRef, inject, signal } from '@angular/core';
 import { NavigationEnd, Router, RouterLink, RouterLinkActive } from '@angular/router';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { filter } from 'rxjs';
+import { LOCAL_LINKS } from '../local-pages';
 import { Theme } from '../theme';
 
 /**
@@ -261,8 +262,8 @@ import { Theme } from '../theme';
 export class SiteNav {
   protected readonly projects = [
     { path: '/markets', label: 'Live markets' },
-    { path: '/predictions', label: 'Prediction markets' },
     { path: '/ski', label: 'Ski Stats' },
+    ...LOCAL_LINKS,
   ];
   protected readonly open = signal(false);
   protected readonly theme = inject(Theme);

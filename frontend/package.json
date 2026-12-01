@@ -5,11 +5,13 @@
     "ng": "ng",
     "start": "ng serve",
     "build": "ng build",
+    "build:local": "ng build --configuration production,local",
     "watch": "ng build --watch --configuration development",
     "test": "ng test",
     "env": "node scripts/write-env.mjs",
     "prestart": "npm run env",
     "prebuild": "npm run env",
+    "prebuild:local": "npm run env",
     "prewatch": "npm run env",
     "pretest": "npm run env"
   },

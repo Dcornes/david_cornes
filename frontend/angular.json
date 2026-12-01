@@ -52,6 +52,12 @@
               ],
               "outputHashing": "all"
             },
+            "local": {
+              "outputPath": "dist/local",
+              "fileReplacements": [
+                { "replace": "src/app/local-pages.ts", "with": "src/app/local-pages.local.ts" }
+              ]
+            },
             "development": {
               "optimization": false,
               "extractLicenses": false,
