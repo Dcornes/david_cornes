@@ -1,4 +1,6 @@
-"""The project pages, only for running on your own computer (see main.local_pages_on).
+"""The project pages, only for running on your own computer. Each has its own setting, all off by
+default (see main.local_pages_on): LOCAL_MARKETS=1, LOCAL_PREDICTIONS=1 and LOCAL_SKI=1. Each page's
+code is only imported if it's on, so the others can't connect to anything.
 
 They're off on the live site until each data provider's terms are known to allow it. Even locally:
 - crypto, Kalshi and Polymarket prices stream only while their page is open, and aren't saved;
@@ -13,20 +15,45 @@ import os
 
 from fastapi import FastAPI
 
-from app import lifts, predictions, quotes, snow
 from app.streaming import run_while_watched
 
 
-def add_routes(app: FastAPI) -> None:
-    for page in (quotes, snow, lifts, predictions):
-        app.include_router(page.router)
+def add_routes(app: FastAPI, pages: list[str]) -> None:
+    @app.get("/api/local-pages")
+    def local_pages() -> list[str]:
+        """The pages that are on, so the website only shows those (local-pages.local.ts)."""
+        return pages
+
+    if "markets" in pages:
+        from app import quotes
+
+        app.include_router(quotes.router)
+    if "predictions" in pages:
+        from app import predictions
+
+        app.include_router(predictions.router)
+    if "ski" in pages:
+        from app import lifts, snow
+
+        app.include_router(snow.router)
+        app.include_router(lifts.router)
 
 
-def start() -> list[asyncio.Task]:
-    """Turn off what isn't used, and start the streams (which wait for someone to open their page)."""
-    snow.report.enabled = lifts.lift_data.enabled = False
-    snow.forecasts_enabled = os.environ.get("SNOW_ENABLED", "1") != "0"
-    jobs = [run_while_watched(predictions.broadcaster, predictions.run_prices, "prediction market prices")]
-    if os.environ.get("MARKET_DATA_ENABLED", "1") != "0":
+def start(pages: list[str]) -> list[asyncio.Task]:
+    """Start the pages' streams (which wait for someone to open their page), and turn off the parts
+    of the ski page that aren't used."""
+    jobs = []
+    if "markets" in pages and os.environ.get("MARKET_DATA_ENABLED", "1") != "0":
+        from app import quotes
+
         jobs.append(quotes.run_market_data_on_demand(quotes.configured_symbols()))
+    if "predictions" in pages:
+        from app import predictions
+
+        jobs.append(run_while_watched(predictions.broadcaster, predictions.run_prices, "prediction market prices"))
+    if "ski" in pages:
+        from app import lifts, snow
+
+        snow.report.enabled = lifts.lift_data.enabled = False
+        snow.forecasts_enabled = os.environ.get("SNOW_ENABLED", "1") != "0"
     return [asyncio.create_task(job) for job in jobs]

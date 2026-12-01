@@ -1,7 +1,8 @@
-"""The pages' tests need their routes, which are only there with LOCAL_PAGES=1 (see app/main.py).
+"""The pages' tests need their routes, which are only there when their settings are on (see app/main.py).
 test_health.py checks the live site's app, without them."""
 
 import os
 
-os.environ["LOCAL_PAGES"] = "1"
+for setting in ("LOCAL_MARKETS", "LOCAL_PREDICTIONS", "LOCAL_SKI"):
+    os.environ[setting] = "1"
 os.environ.pop("RENDER", None)

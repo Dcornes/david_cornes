@@ -21,11 +21,17 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(messag
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
-def local_pages_on() -> bool:
-    """Whether to run the project pages (app/local_pages.py): only with LOCAL_PAGES=1, and never on
+# Each project page's own setting: "1" turns it on, and anything else (or nothing) leaves it off.
+LOCAL_PAGE_SETTINGS = {"markets": "LOCAL_MARKETS", "predictions": "LOCAL_PREDICTIONS", "ski": "LOCAL_SKI"}
+
+
+def local_pages_on() -> list[str]:
+    """The project pages to run (app/local_pages.py): only those turned on above, and never any on
     Render (which sets RENDER). They're off the live site until each data provider's terms are
-    known to allow them. Otherwise their code isn't even imported, so it can't connect to anything."""
-    return os.environ.get("LOCAL_PAGES") == "1" and not os.environ.get("RENDER")
+    known to allow them. A page that's off isn't even imported, so it can't connect to anything."""
+    if os.environ.get("RENDER"):
+        return []
+    return [page for page, setting in LOCAL_PAGE_SETTINGS.items() if os.environ.get(setting) == "1"]
 
 
 @contextlib.asynccontextmanager
@@ -36,10 +42,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     except Exception:
         logging.getLogger(__name__).exception("Database migrations failed")
     tasks = [asyncio.create_task(clear_old_prices())]
-    if local_pages_on():
+    if pages := local_pages_on():
         from app import local_pages
 
-        tasks += local_pages.start()
+        tasks += local_pages.start(pages)
     yield
     for task in tasks:
         task.cancel()
@@ -62,10 +68,10 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-if local_pages_on():
+if pages_on := local_pages_on():
     from app import local_pages
 
-    local_pages.add_routes(app)
+    local_pages.add_routes(app, pages_on)
 
 
 class SPAStaticFiles(StaticFiles):

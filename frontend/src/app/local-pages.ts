@@ -1,3 +1,4 @@
+import { Signal, signal } from '@angular/core';
 import { Routes } from '@angular/router';
 
 /**
@@ -7,4 +8,4 @@ import { Routes } from '@angular/router';
 export const LOCAL_ROUTES: Routes = [];
 
 /** Their links in the Projects menu. */
-export const LOCAL_LINKS: { path: string; label: string }[] = [];
+export const LOCAL_LINKS: Signal<{ path: string; label: string }[]> = signal([]);

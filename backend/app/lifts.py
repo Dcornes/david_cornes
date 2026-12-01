@@ -12,8 +12,6 @@ Responses also tell browsers how long they can reuse them.
 
 import asyncio
 import functools
-import os
-from pathlib import Path
 
 import httpx
 from fastapi import APIRouter, HTTPException, Query, Response
@@ -40,8 +38,9 @@ async def fetch_lift_data(previous: dict | None) -> dict:
 
 
 lift_data = StoredValue("liftblog", LIFT_DATA_MAX_AGE, fetch_lift_data)
-# Saved analysed days, so restarts don't redo them (LAP_CACHE_FILE overrides the path).
-my_laps = MyLapsCache(Path(os.environ.get("LAP_CACHE_FILE", DEFAULT_CACHE)))
+# Empty on purpose: giving it the saved file (DEFAULT_CACHE) would load my analysed Strava days as
+# soon as this is imported. Strava isn't used for now (see local_pages.py).
+my_laps = MyLapsCache()
 
 routes = RouteCache(DEFAULT_CACHE.parent / "lift_routes.json")  # saved lift and run maps (public OSM data)
 route_refresh = asyncio.Event()  # set when new Strava ski days arrive, to refresh the maps early

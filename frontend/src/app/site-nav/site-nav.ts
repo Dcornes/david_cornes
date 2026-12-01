@@ -221,7 +221,7 @@ import { Theme } from '../theme';
       <a routerLink="/" routerLinkActive="current" ariaCurrentWhenActive="page" [routerLinkActiveOptions]="{ exact: true }"
         >Home</a
       >
-      @if (projects.length) {
+      @if (projects().length) {
       <div class="projects" [class.open]="open()">
         <button
           type="button"
@@ -236,7 +236,7 @@ import { Theme } from '../theme';
         </button>
         @if (open()) {
           <ul id="projects-menu" class="menu">
-            @for (project of projects; track project.path) {
+            @for (project of projects(); track project.path) {
               <li>
                 <a [routerLink]="project.path" routerLinkActive="current" ariaCurrentWhenActive="page" (click)="close()">{{
                   project.label
@@ -267,7 +267,10 @@ export class SiteNav {
   protected readonly theme = inject(Theme);
   /** What the theme button does (its icon is the current theme: a sun or a moon). */
   protected readonly themeLabel = computed(() => `Switch to ${this.theme.shown() === 'dark' ? 'light' : 'dark'} mode`);
-  protected readonly onProject = signal(false);
+  private readonly path = signal('');
+  protected readonly onProject = computed(() =>
+    this.projects().some((p) => this.path() === p.path || this.path().startsWith(p.path + '/')),
+  );
   private readonly router = inject(Router);
   private readonly element = inject(ElementRef<HTMLElement>);
 
@@ -301,7 +304,6 @@ export class SiteNav {
   }
 
   private updateCurrent(): void {
-    const path = this.router.url.split(/[?#]/)[0];
-    this.onProject.set(this.projects.some((p) => path === p.path || path.startsWith(p.path + '/')));
+    this.path.set(this.router.url.split(/[?#]/)[0]);
   }
 }
