@@ -1,4 +1,4 @@
-import { HistoryPoint } from '../shared/markets/market-stream';
+import { BestPrice, HistoryPoint } from '../shared/markets/market-stream';
 
 /** Each platform's taker fee rate, or null if it isn't known. */
 export type TakerRates = Record<string, number | null>;
@@ -72,4 +72,24 @@ export function oneContractFee(platform: string, price: number, rate: number): s
   // (The tiny amount taken off stops float noise, like 63.00000000000001, being rounded up.)
   const rounded = platform === 'Kalshi' ? Math.ceil(hundredths - 1e-6) : Math.round(hundredths);
   return `${(rounded / 100).toFixed(2)}¢`;
+}
+
+/** What a crossing's whole tradeable amount would make (or lose, if negative), in dollars. */
+export interface CrossProfit {
+  /** Contracts that can be both sold at the best bid and bought at the best ask: the smaller size. */
+  amount: number;
+  withoutFees: number;
+  /** After both estimated taker fees, or null if either platform's rate isn't known. */
+  withFees: number | null;
+}
+
+/** A crossing's profit or loss, or null if either size isn't known. */
+export function crossProfit(bid: BestPrice, ask: BestPrice, rates: TakerRates = {}): CrossProfit | null {
+  if (bid.quantity == null || ask.quantity == null) {
+    return null;
+  }
+  const amount = Math.min(Number(bid.quantity), Number(ask.quantity));
+  const [sell, buy] = [Number(bid.price), Number(ask.price)];
+  const left = afterFees(sell, rates[bid.exchange], buy, rates[ask.exchange]);
+  return { amount, withoutFees: amount * (sell - buy), withFees: left === null ? null : amount * left };
 }

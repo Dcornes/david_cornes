@@ -1,11 +1,11 @@
 import { DatePipe, DecimalPipe } from '@angular/common';
 import { Component, computed, inject, OnInit, signal } from '@angular/core';
 import { RouterLink } from '@angular/router';
-import { Direction, FeedState, HistoryPoint, MarketSnapshot, MarketStream, StreamStatus } from '../shared/markets/market-stream';
+import { Direction, ExchangeQuote, FeedState, HistoryPoint, MarketSnapshot, MarketStream, StreamStatus } from '../shared/markets/market-stream';
 import { TimeZonePipe } from '../shared/time-zone.pipe';
 import { PriceChart } from '../shared/markets/price-chart';
 import { SiteNav } from '../site-nav/site-nav';
-import { afterFees, oneContractFee, pointAfterFees, SCHEDULE_PRICES, TakerRates } from './fees';
+import { afterFees, crossProfit, CrossProfit, oneContractFee, pointAfterFees, SCHEDULE_PRICES, TakerRates } from './fees';
 
 /** A game on show, from the `games` event; `symbol` is its contract's snapshot. */
 export interface GameInfo {
@@ -143,6 +143,37 @@ export class PredictionsPage implements OnInit {
   protected crossNet(game: GameInfo, s: MarketSnapshot | undefined): string {
     const { best_bid: bid, best_ask: ask } = s ?? {};
     return s?.crossed && bid && ask ? this.net(game, bid.price, bid.exchange, ask.price, ask.exchange) : '';
+  }
+
+  /** The tradeable amount and its profit or loss while crossed, otherwise null. */
+  protected profit(game: GameInfo, s: MarketSnapshot | undefined): CrossProfit | null {
+    return s?.crossed && s.best_bid && s.best_ask ? crossProfit(s.best_bid, s.best_ask, game.fees) : null;
+  }
+
+  /** A profit or loss in dollars, e.g. "+$4.94" or "-$2.00". */
+  protected dollars(value: number): string {
+    const cents = Math.round(value * 100);
+    const amount = Math.abs(cents / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    return `${cents > 0 ? '+' : cents < 0 ? '-' : ''}$${amount}`;
+  }
+
+  /** Green for a profit, red for a loss. */
+  protected profitClass(value: number | null | undefined): string {
+    const cents = Math.round((value ?? 0) * 100);
+    return cents > 0 ? 'profit' : cents < 0 ? 'loss' : '';
+  }
+
+  /**
+   * A platform's bid or ask size. Table rows are only sent when a size moves by more than 1,000 (or
+   * a price changes), but the best bid and ask always have their current sizes, so while crossed
+   * those are shown: they're what the tradeable amount comes from.
+   */
+  protected size(s: MarketSnapshot, q: ExchangeQuote, side: 'bid' | 'ask'): string | null {
+    const best = side === 'bid' ? s.best_bid : s.best_ask;
+    if (s.crossed && best?.exchange === q.exchange) {
+      return best.quantity;
+    }
+    return side === 'bid' ? q.bid_quantity : q.ask_quantity;
   }
 
   /** A chart axis or tooltip price in cents. */

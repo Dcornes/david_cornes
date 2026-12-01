@@ -1,7 +1,7 @@
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
 import { MarketSnapshot } from '../shared/markets/market-stream';
-import { afterFees, oneContractFee, pointAfterFees, TakerRates, takerFee } from './fees';
+import { afterFees, crossProfit, oneContractFee, pointAfterFees, TakerRates, takerFee } from './fees';
 import { PredictionsPage } from './predictions-page';
 
 describe('estimated fees', () => {
@@ -32,6 +32,34 @@ describe('estimated fees', () => {
   it('need both rates', () => {
     expect(afterFees(0.78, null, 0.75, 0.05)).toBeNull();
     expect(afterFees(0.78, 0.07, 0.75, undefined)).toBeNull();
+  });
+});
+
+describe('a crossing’s profit or loss', () => {
+  const RATES = { Kalshi: 0.07, Polymarket: 0.05 };
+  const side = (exchange: string, price: string, quantity: string) => ({ exchange, price, quantity });
+
+  it('is for the smaller of the two sizes', () => {
+    const profit = crossProfit(side('Kalshi', '0.78', '100'), side('Polymarket', '0.75', '200'), RATES)!;
+    expect(profit.amount).toBe(100);
+    expect(profit.withoutFees).toBeCloseTo(3, 10); // 100 x 3¢
+    expect(profit.withFees).toBeCloseTo(0.8613, 4); // 100 x (3¢ - 1.2012¢ - 0.9375¢)
+    expect(crossProfit(side('Kalshi', '0.78', '50959'), side('Polymarket', '0.75', '574'), RATES)!.amount).toBe(574);
+  });
+
+  it('can be a profit without fees and a loss with them', () => {
+    const profit = crossProfit(side('Polymarket', '0.51', '300'), side('Kalshi', '0.50', '200'), RATES)!;
+    expect(profit.withoutFees).toBeCloseTo(2, 10);
+    expect(profit.withFees).toBeCloseTo(-3.999, 3); // each side at its own platform's rate
+  });
+
+  it('needs both sizes, and both rates for fees', () => {
+    const [bid, ask] = [side('Kalshi', '0.78', '100'), side('Polymarket', '0.75', '200')];
+    expect(crossProfit({ ...bid, quantity: null as unknown as string }, ask, RATES)).toBeNull();
+    const noRate = crossProfit(bid, ask, { Kalshi: null, Polymarket: 0.05 })!;
+    expect(noRate.withoutFees).toBeCloseTo(3, 10);
+    expect(noRate.withFees).toBeNull();
+    expect(crossProfit(bid, ask)!.withFees).toBeNull();
   });
 });
 
@@ -113,12 +141,16 @@ describe('PredictionsPage fees', () => {
   });
 
   /** The page with one game: Kalshi's bid and Polymarket's ask are the best. */
-  function show(bid: string, ask: string, fees?: TakerRates) {
+  function show(bid: string, ask: string, fees?: TakerRates, bidSize = '1', askSize = '1') {
     const snapshot: MarketSnapshot = {
       symbol: 'Panthers win',
-      exchanges: [],
-      best_bid: { price: bid, quantity: '1', exchange: 'Kalshi' },
-      best_ask: { price: ask, quantity: '1', exchange: 'Polymarket' },
+      exchanges: [
+        // The table's own sizes, which can be out of date.
+        { exchange: 'Kalshi', bid, bid_quantity: '900', ask: '0.99', ask_quantity: '901', timestamp: '2026-12-01T02:37:58Z' },
+        { exchange: 'Polymarket', bid: '0.01', bid_quantity: '902', ask, ask_quantity: '903', timestamp: '2026-12-01T02:37:58Z' },
+      ],
+      best_bid: { price: bid, quantity: bidSize, exchange: 'Kalshi' },
+      best_ask: { price: ask, quantity: askSize, exchange: 'Polymarket' },
       spread: String(Number(ask) - Number(bid)),
       crossed: Number(bid) > Number(ask),
       max_cross: {
@@ -136,7 +168,7 @@ describe('PredictionsPage fees', () => {
     fixture.detectChanges();
     const text = (selector: string) =>
       (fixture.nativeElement as HTMLElement).querySelector(selector)?.textContent?.replace(/\s+/g, ' ').trim();
-    return { row: text('.crossed .net'), card: text('.overview > div:last-child .muted'), peak: text('.crossed .peak') };
+    return { row: text('.crossed .net'), card: text('.overview > div:nth-child(3) .muted'), peak: text('.crossed .peak') };
   }
 
   it('shows what a crossing leaves after fees', () => {
@@ -154,6 +186,42 @@ describe('PredictionsPage fees', () => {
     const { row, card } = show('0.50', '0.51', RATES);
     expect(row).toBeUndefined();
     expect(card).toBe('');
+  });
+
+  /** The crossed list's tradeable amount, and its profit or loss without and with fees (text and class). */
+  function totals(): string[][] {
+    return ['.tradeable', '.pl-without', '.pl-with'].map((item) => {
+      const value = (fixture.nativeElement as HTMLElement).querySelector(`.crossed .totals ${item} dd`)!;
+      return [value.textContent!.trim(), value.className];
+    });
+  }
+
+  /** The sizes in the prices table: Kalshi's bid and ask, then Polymarket's. */
+  function tableSizes(): (string | undefined)[] {
+    const cells = (fixture.nativeElement as HTMLElement).querySelectorAll('.table-wrap tbody .size');
+    return [...cells].map((cell) => cell.textContent?.trim());
+  }
+
+  it('works out profit and loss on the tradeable amount while crossed', () => {
+    show('0.78', '0.75', RATES, '50959', '574');
+    expect((fixture.nativeElement as HTMLElement).querySelector('section.market .tradeable')).toBeNull(); // not on the card
+    expect(totals()).toEqual([['574', ''], ['+$17.22', 'profit'], ['+$4.94', 'profit']]);
+    show('0.51', '0.50', RATES, '100000', '200000');
+    expect(totals()).toEqual([['100,000', ''], ['+$1,000.00', 'profit'], ['-$1,999.30', 'loss']]);
+    show('0.50', '0.51', RATES, '100', '200');
+    expect(totals()).toEqual([['–', ''], ['–', ''], ['–', '']]);
+  });
+
+  it('still shows profit and loss without fees when a rate isn’t known', () => {
+    show('0.78', '0.75', { Kalshi: null, Polymarket: 0.05 }, '100', '200');
+    expect(totals()).toEqual([['100', ''], ['+$3.00', 'profit'], ['Unavailable', '']]);
+  });
+
+  it('shows the sizes it used in the table while crossed', () => {
+    show('0.78', '0.75', RATES, '100', '200');
+    expect(tableSizes()).toEqual(['100', '901', '902', '200']);
+    show('0.50', '0.51', RATES, '100', '200');
+    expect(tableSizes()).toEqual(['900', '901', '902', '903']);
   });
 
   function buttons(): HTMLButtonElement[] {

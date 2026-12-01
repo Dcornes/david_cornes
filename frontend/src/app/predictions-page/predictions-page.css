@@ -119,9 +119,65 @@
   grid-template-columns: 8rem 8rem 6.5rem;
 }
 
+/* Tradeable | P/L without fees | P/L with fees: a line per game in the crossed list, in fixed
+   columns so they don't shift as the numbers change. */
+.crossed li {
+  row-gap: 0.5rem;
+}
+
+.totals {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: 13rem 15rem 1fr;
+  gap: 0.25rem 1rem;
+  margin: 0;
+}
+
+.totals div {
+  display: flex;
+  gap: 0.4rem;
+  white-space: nowrap;
+}
+
+.totals dt {
+  color: var(--muted);
+}
+
+.totals dd {
+  margin: 0;
+  font-weight: 600;
+}
+
+.totals .profit {
+  color: var(--up);
+}
+
+.totals .loss {
+  color: var(--down);
+}
+
 @media (max-width: 860px) {
   .overview {
     grid-template-columns: 1fr 1fr 6.5rem;
+  }
+
+  /* Room for the bid and ask lines even when not crossed, so rows keep one height. */
+  .crossed .detail {
+    min-height: 2.25rem;
+  }
+
+  /* Each label above its number. */
+  .totals {
+    grid-template-columns: repeat(3, 1fr);
+    gap: 0.75rem;
+  }
+
+  .totals div {
+    display: block;
+  }
+
+  .totals dt {
+    font-size: 0.75rem;
   }
 
   /* Under the spread below instead, so rows keep one height. */

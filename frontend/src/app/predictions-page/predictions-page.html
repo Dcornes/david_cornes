@@ -54,6 +54,22 @@
           } @else {
             <span class="detail muted">Not crossed</span>
           }
+          <!-- While crossed; dashes otherwise, so rows keep one height. -->
+          @let p = profit(row.game, s);
+          <dl class="totals">
+            <div class="tradeable">
+              <dt>Tradeable</dt>
+              <dd>{{ p ? (p.amount | number: '1.0-2') : '–' }}</dd>
+            </div>
+            <div class="pl-without">
+              <dt>P/L without fees</dt>
+              <dd [class]="profitClass(p?.withoutFees)">{{ p ? dollars(p.withoutFees) : '–' }}</dd>
+            </div>
+            <div class="pl-with">
+              <dt>P/L with fees</dt>
+              <dd [class]="profitClass(p?.withFees)">{{ p ? (p.withFees === null ? 'Unavailable' : dollars(p.withFees)) : '–' }}</dd>
+            </div>
+          </dl>
           <span class="peak muted">
             @if (s.max_cross; as m) {
               Largest in the past hour: <strong>+{{ cents(m.gap) }}</strong>
@@ -138,16 +154,18 @@
             <tbody>
               @for (q of s.exchanges; track q.exchange) {
                 @let moves = market.moves()[s.symbol]?.[q.exchange];
+                @let bidSize = size(s, q, 'bid');
+                @let askSize = size(s, q, 'ask');
                 <tr>
                   <th scope="row">{{ q.exchange }}</th>
-                  <td class="num muted">{{ q.bid_quantity == null ? '–' : (q.bid_quantity | number: '1.0-0') }}</td>
+                  <td class="num muted">{{ bidSize == null ? '–' : (bidSize | number: '1.0-0') }}</td>
                   <td class="num price" [class]="moveClass(moves?.bid)" [class.best]="q.exchange === s.best_bid?.exchange">
-                    <span class="value">{{ cents(q.bid) }}</span><span class="size">{{ q.bid_quantity == null ? '' : (q.bid_quantity | number: '1.0-0') }}</span>
+                    <span class="value">{{ cents(q.bid) }}</span><span class="size">{{ bidSize == null ? '' : (bidSize | number: '1.0-0') }}</span>
                   </td>
                   <td class="num price" [class]="moveClass(moves?.ask)" [class.best]="q.exchange === s.best_ask?.exchange">
-                    <span class="value">{{ cents(q.ask) }}</span><span class="size">{{ q.ask_quantity == null ? '' : (q.ask_quantity | number: '1.0-0') }}</span>
+                    <span class="value">{{ cents(q.ask) }}</span><span class="size">{{ askSize == null ? '' : (askSize | number: '1.0-0') }}</span>
                   </td>
-                  <td class="num muted">{{ q.ask_quantity == null ? '–' : (q.ask_quantity | number: '1.0-0') }}</td>
+                  <td class="num muted">{{ askSize == null ? '–' : (askSize | number: '1.0-0') }}</td>
                   <td class="num muted">{{ q.timestamp | date: 'HH:mm:ss' }} {{ q.timestamp | timeZone }}</td>
                 </tr>
               }
@@ -244,7 +262,9 @@
     platforms' order books and don't include fees. "After fees" takes off each platform's estimated fee for
     trading at the listed price: its rate × price × (1 − price) per contract. It doesn't include rounding,
     rebates or other costs, and the prices can change before both trades go through. The largest crossing
-    of the hour is picked by its size before fees. Charts with fees take the best bid's platform's fee off
+    of the hour is picked by its price difference before fees. While crossed, "tradeable" is the smaller of
+    the best bid's and best ask's sizes, and P/L (profit or loss) is for that whole amount, at those two prices
+    only: contracts offered at other prices aren't counted. Charts with fees take the best bid's platform's fee off
     the bid and add the best ask's platform's fee to the ask, using today's rates for the whole hour: the
     spread is below zero only when a crossing more than covers both fees. The one-contract fees are to a
     hundredth of a cent: rounded up for Kalshi, as it does for accounts held directly with it (others can be
