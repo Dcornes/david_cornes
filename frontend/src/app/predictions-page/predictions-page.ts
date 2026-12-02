@@ -1,13 +1,14 @@
 import { DatePipe, DecimalPipe } from '@angular/common';
-import { Component, computed, inject, OnInit, signal } from '@angular/core';
+import { Component, computed, effect, inject, OnInit, signal, untracked } from '@angular/core';
 import { RouterLink } from '@angular/router';
 import { Direction, ExchangeQuote, FeedState, HistoryPoint, MarketSnapshot, MarketStream, StreamStatus } from '../shared/markets/market-stream';
 import { TimeZonePipe } from '../shared/time-zone.pipe';
 import { PriceChart } from '../shared/markets/price-chart';
 import { SiteNav } from '../site-nav/site-nav';
 import { pageMode } from '../pages';
-import { SIMULATED_PLATFORMS, simulatedGames } from './simulated-games';
-import { afterFees, crossProfit, CrossProfit, oneContractFee, pointAfterFees, SCHEDULE_PRICES, TakerRates } from './fees';
+import { SIMULATED_PLATFORMS, SIMULATED_RATES, simulatedGames } from './simulated-games';
+import { Crossing, CrossingTracker, LOG_SIZE } from './crossings';
+import { afterFees, crossProfit, CrossProfit, oneContractFee, pointAfterFees, SCHEDULE_PRICES, TakerRates, takerFee } from './fees';
 
 /** A game on show, from the `games` event; `symbol` is its contract's snapshot. */
 export interface GameInfo {
@@ -56,7 +57,14 @@ export class PredictionsPage implements OnInit {
   /** Made-up games, platforms and prices, worked out in the browser (see pages.ts). */
   protected readonly simulated = pageMode('predictions') === 'simulated';
   protected readonly platforms = this.simulated ? SIMULATED_PLATFORMS : ['Kalshi', 'Polymarket'];
-  protected readonly games = signal<GameInfo[] | undefined>(undefined); // undefined: not heard yet
+  private readonly listed = signal<GameInfo[] | undefined>(undefined); // undefined: not heard yet
+  /** Simulated mode's made-up fee rates, which the visitor can change. */
+  protected readonly feeRates = signal<Record<string, number>>({ ...SIMULATED_RATES });
+  /** The games on show; in simulated mode, with the fee rates the visitor chose. */
+  protected readonly games = computed(() => {
+    const games = this.listed();
+    return this.simulated && games ? games.map((game) => ({ ...game, fees: this.feeRates() })) : games;
+  });
 
   /** Each game on show with its contract's latest snapshot (once it has arrived), in the games' order. */
   protected readonly rows = computed(() => {
@@ -108,12 +116,99 @@ export class PredictionsPage implements OnInit {
     });
   });
 
+  /** Simulated mode's crossings since the page was opened, for the summary and the log. */
+  protected readonly crossings = new CrossingTracker();
+  protected readonly logSize = LOG_SIZE;
+  protected readonly crossingTotals = this.crossings.totals((symbol) => this.feesFor(symbol));
+
+  constructor() {
+    if (this.simulated) {
+      // Only in simulated mode: real platforms' terms may not allow keeping their prices.
+      effect(() => {
+        const snapshots = this.market.snapshots();
+        untracked(() => snapshots.forEach((snapshot) => this.crossings.observe(snapshot, Date.now())));
+      });
+    }
+  }
+
+  private feesFor(symbol: string): TakerRates | undefined {
+    return this.games()?.find((game) => game.symbol === symbol)?.fees;
+  }
+
+  /** A crossing's profit or loss if traded as soon as it appeared, with today's rates. */
+  protected crossingProfit(crossing: Crossing): CrossProfit | null {
+    return crossProfit(crossing.bid, crossing.ask, this.feesFor(crossing.symbol));
+  }
+
+  /** How long a crossing lasted (or has lasted so far), e.g. "4 s" or "1 min 5 s". */
+  protected lasted(crossing: Crossing): string {
+    const seconds = Math.max(0, Math.round(((crossing.end ?? this.crossings.now()) - crossing.start) / 1000));
+    return seconds < 60 ? `${seconds} s` : `${Math.floor(seconds / 60)} min ${seconds % 60} s`;
+  }
+
+  /** 0.075 -> "7.5%"; null -> "–". */
+  protected percent(share: number | null | undefined): string {
+    if (share == null) {
+      return '–';
+    }
+    return `${Number((share * 100).toFixed(1))}%`;
+  }
+
+  /** Set a platform's made-up fee rate, in percent (0 to 10). */
+  protected setRate(platform: string, percent: number): void {
+    if (Number.isFinite(percent)) {
+      this.feeRates.update((rates) => ({ ...rates, [platform]: Math.min(Math.max(percent, 0), 10) / 100 }));
+    }
+  }
+
+  protected resetRates(): void {
+    this.feeRates.set({ ...SIMULATED_RATES });
+  }
+
+  protected readonly ratesAreDefault = computed(() =>
+    Object.entries(SIMULATED_RATES).every(([platform, rate]) => this.feeRates()[platform] === rate),
+  );
+
+  /**
+   * How big a crossing has to be to make money after both fees, near 50¢ and near 20¢ or 80¢: the
+   * two trades are at about the same price, so it's both rates × price × (1 − price).
+   */
+  protected readonly breakEven = computed(() => {
+    const both = Object.values(this.feeRates()).reduce((sum, rate) => sum + rate, 0);
+    const cents = (price: number) => `${(both * price * (1 - price) * 100).toFixed(2)}¢`;
+    return { middle: cents(0.5), edge: cents(0.2) };
+  });
+
+  /**
+   * The worked example in "How crossings work": buy at 47¢ on the first platform and sell at 50¢ on
+   * the second, with their fee rates (null if either isn't known).
+   */
+  protected readonly example = computed(() => {
+    const rates = this.simulated ? this.feeRates() : this.games()?.[0]?.fees;
+    const [buyOn, sellOn] = this.platforms;
+    const [buyRate, sellRate] = [rates?.[buyOn], rates?.[sellOn]];
+    if (buyRate == null || sellRate == null) {
+      return null;
+    }
+    const [buyFee, sellFee] = [takerFee(0.47, buyRate), takerFee(0.5, sellRate)];
+    const cents = (dollars: number) => `${(dollars * 100).toFixed(2)}¢`;
+    const left = 0.03 - buyFee - sellFee;
+    return {
+      buyOn,
+      sellOn,
+      buyFee: cents(buyFee),
+      sellFee: cents(sellFee),
+      left: `${left < 0 ? '-' : ''}${cents(Math.abs(left))}`,
+      profitable: left > 0,
+    };
+  });
+
   protected links(game: GameInfo): [string, string][] {
     return Object.entries(game.links);
   }
 
   ngOnInit(): void {
-    this.market.listen('games', (data) => this.games.set(data as GameInfo[]));
+    this.market.listen('games', (data) => this.listed.set(data as GameInfo[]));
     if (this.simulated) {
       this.market.simulate(simulatedGames());
     } else {

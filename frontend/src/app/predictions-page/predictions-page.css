@@ -161,6 +161,17 @@
     grid-template-columns: 1fr 1fr 6.5rem;
   }
 
+  /* Room for a contract's name (e.g. "Lanterns win") on one line; a longer one is cut short. */
+  .crossed li {
+    grid-template-columns: 6.75rem minmax(0, 1fr) 3.5rem;
+  }
+
+  .crossed li > strong {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
   /* Room for the bid and ask lines even when not crossed, so rows keep one height. */
   .crossed .detail {
     min-height: 2.25rem;
@@ -183,5 +194,185 @@
   /* Under the spread below instead, so rows keep one height. */
   .crossed .net {
     display: none;
+  }
+}
+
+/* --- How crossings work: closed until it's clicked --- */
+.explainer {
+  max-width: 48rem;
+  margin-top: 1rem;
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+
+.explainer summary {
+  width: fit-content;
+  padding: 0.25rem 0;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.explainer summary:hover {
+  color: var(--accent);
+}
+
+.explainer summary:focus-visible,
+.fee-controls input:focus-visible,
+.fee-controls .reset:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.explainer p {
+  margin: 0.5rem 0 0;
+}
+
+/* --- Simulated mode's fee rates: a slider per platform --- */
+.fee-controls {
+  margin-top: 1.5rem;
+}
+
+.fee-controls h2,
+.visit h2 {
+  font-size: 0.8125rem;
+}
+
+.rates {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem 1.5rem;
+  margin-top: 0.5rem;
+}
+
+.rate {
+  display: grid;
+  grid-template-columns: 6rem 10rem 3rem;
+  align-items: center;
+  gap: 0.75rem;
+  font-size: 0.8125rem;
+}
+
+.rate .platform {
+  font-weight: 600;
+}
+
+.rate input {
+  width: 100%;
+  accent-color: var(--accent);
+}
+
+.rate output {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.reset {
+  padding: 0.25rem 0.8rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.8125rem;
+  cursor: pointer;
+}
+
+.reset:hover:enabled {
+  border-color: var(--accent);
+}
+
+.reset:disabled {
+  color: var(--muted);
+  cursor: default;
+}
+
+.break-even {
+  max-width: 48rem;
+  margin: 0.6rem 0 0;
+  font-size: 0.8125rem;
+  line-height: 1.5;
+}
+
+/* --- Simulated mode's summary and crossings log --- */
+.visit {
+  margin-top: 2rem;
+}
+
+.visit table {
+  min-width: 40rem; /* narrower screens scroll it sideways */
+  table-layout: auto;
+}
+
+.visit .crossing-log {
+  min-width: 0; /* its .log-rows box has the width */
+}
+
+/* The log shows 5 rows at a time (each a fixed height) under its header; the rest scroll. */
+.log-rows {
+  --log-row: 2.25rem;
+  width: max-content; /* as wide as the table, so only the box around it scrolls sideways */
+  min-width: max(100%, 52rem);
+  max-height: calc(6 * var(--log-row) + 2px);
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+.crossing-log tr {
+  height: var(--log-row);
+}
+
+.crossing-log th,
+.crossing-log td {
+  padding-top: 0;
+  padding-bottom: 0;
+}
+
+.crossing-log thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg);
+}
+
+/* Every column, on phones too (the platform tables hide some there). */
+.visit tr > :nth-child(n) {
+  display: table-cell;
+  white-space: nowrap;
+}
+
+.visit tfoot th,
+.visit tfoot td {
+  border-top: 1px solid var(--line);
+  font-weight: 600;
+}
+
+.visit .profit {
+  color: var(--up);
+}
+
+.visit .loss {
+  color: var(--down);
+}
+
+.visit .ongoing {
+  background: var(--picked-hover);
+}
+
+.log-heading {
+  margin: 1.5rem 0 0;
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+
+.visit-note {
+  margin: 0.5rem 0 0;
+  font-size: 0.75rem;
+}
+
+@media (max-width: 600px) {
+  .rate {
+    grid-template-columns: 5.5rem minmax(0, 1fr) 3rem;
+    width: 100%;
   }
 }

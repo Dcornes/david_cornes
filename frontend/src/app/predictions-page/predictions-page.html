@@ -29,6 +29,59 @@
     ends; then the next one comes up.
   </p>
   }
+
+  <details class="explainer">
+    <summary>How crossings work</summary>
+    <p>
+      Each contract pays $1 if its team wins. A market is <strong>crossed</strong> when one platform's best bid
+      (what someone will pay) is above the other platform's best ask (what someone will sell for). Buying at
+      the ask and selling at the bid at the same moment locks in the difference, whoever wins, but each
+      platform charges a fee on its trade.
+    </p>
+    @if (example(); as e) {
+      <p>
+        For example, buy at 47¢ on {{ e.buyOn }} and sell at 50¢ on {{ e.sellOn }}: that's 3¢ a contract
+        before fees. {{ e.buyOn }}'s fee at 47¢ is {{ e.buyFee }} and {{ e.sellOn }}'s at 50¢ is {{ e.sellFee }},
+        so <strong>{{ e.left }}</strong> a contract is left{{ e.profitable ? '' : ': a loss' }}.
+        @if (simulated) {
+          (With the made-up rates set below.)
+        }
+      </p>
+    }
+    <p>
+      Only as many contracts as both sides offer can be traded: the smaller of the two sizes, shown as
+      "tradeable". Prices can change before both trades go through.
+    </p>
+  </details>
+
+  @if (simulated) {
+    <section class="fee-controls" aria-labelledby="fee-controls-heading">
+      <h2 id="fee-controls-heading">Fee rates <span class="simulated-tag">Made up</span></h2>
+      <div class="rates">
+        @for (platform of platforms; track platform) {
+          <label class="rate">
+            <span class="platform">{{ platform }}</span>
+            <input
+              type="range"
+              min="0"
+              max="10"
+              step="0.5"
+              [value]="feeRates()[platform] * 100"
+              [attr.aria-valuetext]="percent(feeRates()[platform])"
+              (input)="setRate(platform, $any($event.target).valueAsNumber)"
+            />
+            <output>{{ percent(feeRates()[platform]) }}</output>
+          </label>
+        }
+        <button type="button" class="reset" [disabled]="ratesAreDefault()" (click)="resetRates()">Reset</button>
+      </div>
+      <p class="break-even muted">
+        Near 50¢, a crossing has to be more than <strong>{{ breakEven().middle }}</strong> to make money after both
+        fees; near 20¢ or 80¢, more than <strong>{{ breakEven().edge }}</strong>. Changing a rate updates every
+        P/L, chart and fee table on the page.
+      </p>
+    </section>
+  }
   @if (games()?.length === 0) {
     <p class="muted empty">There's no open sports game listed on both Kalshi and Polymarket right now.</p>
   } @else if (games() === undefined) {
@@ -91,6 +144,97 @@
       }
     </ul>
   </section>
+
+  @if (simulated) {
+    <section class="visit" aria-labelledby="visit-heading">
+      <h2 id="visit-heading">Since you opened the page <span class="simulated-tag">Simulated</span></h2>
+      <div class="table-wrap">
+        <table class="visit-summary">
+          <thead>
+            <tr>
+              <th scope="col">Contract</th>
+              <th scope="col" class="num">Crossings</th>
+              <th scope="col" class="num">Profitable after fees</th>
+              <th scope="col" class="num">P/L without fees</th>
+              <th scope="col" class="num">P/L with fees</th>
+            </tr>
+          </thead>
+          <tbody>
+            @for (row of rows(); track row.game.id) {
+              @let t = crossingTotals()[row.game.symbol];
+              <tr>
+                <th scope="row">{{ row.game.symbol }}</th>
+                <td class="num">{{ t?.crossings ?? 0 }}</td>
+                <td class="num">{{ t?.profitable ?? 0 }}</td>
+                <td class="num" [class]="profitClass(t?.withoutFees)">{{ dollars(t?.withoutFees ?? 0) }}</td>
+                <td class="num" [class]="profitClass(t?.withFees)">{{ t?.withFees === null ? 'Unavailable' : dollars(t?.withFees ?? 0) }}</td>
+              </tr>
+            }
+          </tbody>
+          @let all = crossingTotals()[''];
+          <tfoot>
+            <tr>
+              <th scope="row">All</th>
+              <td class="num">{{ all.crossings }}</td>
+              <td class="num">{{ all.profitable }}</td>
+              <td class="num" [class]="profitClass(all.withoutFees)">{{ dollars(all.withoutFees) }}</td>
+              <td class="num" [class]="profitClass(all.withFees)">{{ all.withFees === null ? 'Unavailable' : dollars(all.withFees) }}</td>
+            </tr>
+          </tfoot>
+        </table>
+      </div>
+      <p class="visit-note muted">
+        P/L is if each crossing had been traded once, as soon as it appeared, for its whole tradeable amount at
+        those two prices. Kept in this browser only, until you leave the page.
+      </p>
+
+      <h3 class="log-heading">Crossings log</h3>
+      @if (crossings.log().length) {
+        <!-- 5 rows at a time; the rest scroll up and down (inside) under a header that stays put, and
+             narrow screens scroll sideways (outside), so that scrollbar doesn't cover a row. -->
+        <div class="table-wrap">
+          <div class="log-rows">
+          <table class="crossing-log">
+            <thead>
+              <tr>
+                <th scope="col">Started</th>
+                <th scope="col">Contract</th>
+                <th scope="col" class="num">Lasted</th>
+                <th scope="col">Bid</th>
+                <th scope="col">Ask</th>
+                <th scope="col" class="num">Largest</th>
+                <th scope="col" class="num">Tradeable</th>
+                <th scope="col" class="num">P/L without fees</th>
+                <th scope="col" class="num">P/L with fees</th>
+              </tr>
+            </thead>
+            <tbody>
+              @for (c of crossings.log(); track c.symbol + c.start) {
+                @let p = crossingProfit(c);
+                <tr [class.ongoing]="c.end === null">
+                  <td>{{ c.start | date: 'HH:mm:ss' }}</td>
+                  <th scope="row">{{ c.symbol }}</th>
+                  <td class="num">{{ c.end === null ? lasted(c) + ', still crossed' : lasted(c) }}</td>
+                  <td>{{ cents(c.bid.price) }} on {{ c.bid.exchange }}</td>
+                  <td>{{ cents(c.ask.price) }} on {{ c.ask.exchange }}</td>
+                  <td class="num">+{{ cents(c.largest.toFixed(4)) }}</td>
+                  <td class="num">{{ p ? (p.amount | number: '1.0-0') : '–' }}</td>
+                  <td class="num" [class]="profitClass(p?.withoutFees)">{{ p ? dollars(p.withoutFees) : '–' }}</td>
+                  <td class="num" [class]="profitClass(p?.withFees)">{{ p ? (p.withFees === null ? 'Unavailable' : dollars(p.withFees)) : '–' }}</td>
+                </tr>
+              }
+            </tbody>
+          </table>
+          </div>
+        </div>
+        <p class="visit-note muted">
+          Newest first{{ crossings.log().length > 5 ? ': scroll for more' : '' }}.{{ crossings.log().length === logSize ? ' Only the newest ' + logSize + ' are kept; older ones still count above.' : '' }}
+        </p>
+      } @else {
+        <p class="muted empty">No crossings yet. They'll be listed here as they happen.</p>
+      }
+    </section>
+  }
 
   @if (rows().length > 1) {
     <nav class="jump" aria-label="Jump to a game">
