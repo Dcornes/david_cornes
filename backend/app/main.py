@@ -21,17 +21,31 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(messag
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
-# Each project page's own setting: "1" turns it on, and anything else (or nothing) leaves it off.
-LOCAL_PAGE_SETTINGS = {"markets": "LOCAL_MARKETS", "predictions": "LOCAL_PREDICTIONS", "ski": "LOCAL_SKI"}
+# Each project page's own setting: "off" (or anything else, or nothing), "simulated" or "live".
+PAGE_SETTINGS = {"markets": "MARKETS_PAGE", "predictions": "PREDICTIONS_PAGE", "ski": "SKI_PAGE"}
+SIMULATED_PAGES = {"markets", "predictions"}  # the pages that have a simulated mode
 
 
-def local_pages_on() -> list[str]:
-    """The project pages to run (app/local_pages.py): only those turned on above, and never any on
-    Render (which sets RENDER). They're off the live site until each data provider's terms are
-    known to allow them. A page that's off isn't even imported, so it can't connect to anything."""
-    if os.environ.get("RENDER"):
-        return []
-    return [page for page, setting in LOCAL_PAGE_SETTINGS.items() if os.environ.get(setting) == "1"]
+def page_modes() -> dict[str, str]:
+    """How each project page is on; pages that are off aren't listed.
+
+    - simulated: the website makes up prices from made-up exchanges in the browser. The backend
+      does nothing for it (none of the page's code is imported), so it can be on the live site.
+    - live: real data, from app/local_pages.py. Never on Render (which sets RENDER), since the
+      pages' data providers' terms aren't known to allow it there: a live page is off instead.
+    """
+    on_render = bool(os.environ.get("RENDER"))
+    modes = {}
+    for page, setting in PAGE_SETTINGS.items():
+        mode = os.environ.get(setting, "").strip().lower()
+        if (mode == "simulated" and page in SIMULATED_PAGES) or (mode == "live" and not on_render):
+            modes[page] = mode
+    return modes
+
+
+def live_pages() -> list[str]:
+    """The pages running with real data (app/local_pages.py). Their code is only imported if so."""
+    return [page for page, mode in page_modes().items() if mode == "live"]
 
 
 @contextlib.asynccontextmanager
@@ -42,7 +56,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     except Exception:
         logging.getLogger(__name__).exception("Database migrations failed")
     tasks = [asyncio.create_task(clear_old_prices())]
-    if pages := local_pages_on():
+    if pages := live_pages():
         from app import local_pages
 
         tasks += local_pages.start(pages)
@@ -68,10 +82,20 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-if pages_on := local_pages_on():
+MODES = page_modes()  # read once, like the routes below
+
+
+@app.get("/api/pages")
+def pages() -> dict[str, str]:
+    """How each project page is on (see page_modes), so the website only shows those, and knows
+    which to simulate. Pages that are off aren't listed: {} when they're all off."""
+    return MODES
+
+
+if pages_live := live_pages():
     from app import local_pages
 
-    local_pages.add_routes(app, pages_on)
+    local_pages.add_routes(app, pages_live)
 
 
 class SPAStaticFiles(StaticFiles):

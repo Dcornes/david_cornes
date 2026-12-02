@@ -6,6 +6,8 @@ import { Direction, FeedState, MarketSnapshot, MarketStream, StreamStatus } from
 import { TimeZonePipe } from '../shared/time-zone.pipe';
 import { PriceChart } from '../shared/markets/price-chart';
 import { withoutConverted } from './without-converted';
+import { pageMode } from '../pages';
+import { simulatedMarkets } from './simulated-markets';
 
 /** Where the viewer's "show converted prices" choice is remembered (this browser only). */
 const SHOW_CONVERTED_KEY = 'markets.showConverted';
@@ -42,6 +44,8 @@ const STATUS_LABELS: Record<StreamStatus, string> = {
 })
 export class MarketsPage implements OnInit {
   protected readonly market = inject(MarketStream);
+  /** Made-up prices from made-up exchanges, worked out in the browser (see pages.ts). */
+  protected readonly simulated = pageMode('markets') === 'simulated';
 
   /** Whether to include exchanges whose prices were converted from THB/KRW with an exchange rate. */
   protected readonly showConverted = signal(loadShowConverted());
@@ -53,19 +57,24 @@ export class MarketsPage implements OnInit {
 
   /** One row per exchange for the status section. */
   /** The badge by the page's name: whether prices are streaming. */
-  protected readonly statusLabel = computed(() => STATUS_LABELS[this.market.status()]);
+  protected readonly statusLabel = computed(() => (this.simulated ? 'Simulated' : STATUS_LABELS[this.market.status()]));
 
   protected readonly feedRows = computed(() => {
     const connected = this.market.status() === 'live';
     return this.market.feeds().map((feed) => {
       const lastUpdate = this.market.lastUpdates()[feed.exchange];
       const view: FeedView = connected ? feed.state : 'unknown';
-      return { ...feed, view, label: FEED_LABELS[view], lastUpdate };
+      const label = this.simulated && view === 'live' ? 'Simulated' : FEED_LABELS[view];
+      return { ...feed, view, label, lastUpdate };
     });
   });
 
   ngOnInit(): void {
-    this.market.connect();
+    if (this.simulated) {
+      this.market.simulate(simulatedMarkets());
+    } else {
+      this.market.connect();
+    }
   }
 
   /** How far one exchange's bid is above another's ask. */

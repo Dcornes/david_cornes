@@ -1,9 +1,9 @@
-<div class="page">
+<div class="page" [class.simulated]="simulated">
   <header class="topbar">
     <h1>
       <a routerLink="/">David Cornes</a>
       <span class="muted">Prediction markets
-        <span class="live-badge" [class]="market.status()" role="status">
+        <span class="live-badge" [class]="market.status()" [class.simulated]="simulated" role="status">
           <span class="dot" aria-hidden="true"></span>{{ statusLabel() }}
         </span>
       </span>
@@ -18,10 +18,17 @@
     </p>
   }
 
+  @if (simulated) {
+    <p class="simulated-notice" role="note">
+      <strong>Simulated data.</strong> These prices are made up at random in your browser. They aren't from
+      any real prediction market, and the games, teams, platforms and fee rates are made up too.
+    </p>
+  } @else {
   <p class="intro muted">
     Three of the most traded sports games on Kalshi that Polymarket also lists, each followed until it
     ends; then the next one comes up.
   </p>
+  }
   @if (games()?.length === 0) {
     <p class="muted empty">There's no open sports game listed on both Kalshi and Polymarket right now.</p>
   } @else if (games() === undefined) {
@@ -37,7 +44,7 @@
   }
 
   <section aria-labelledby="crossed-heading">
-    <h2 id="crossed-heading">Crossed markets</h2>
+    <h2 id="crossed-heading">Crossed markets @if (simulated) {<span class="simulated-tag">Simulated</span>}</h2>
     <ul class="crossed">
       @for (row of rows(); track row.game.id) {
         @if (row.snapshot; as s) {
@@ -182,11 +189,11 @@
           {{ c.feesKnown ? 'With fees' : 'Fees unavailable' }}
         </button>
       </div>
-      <app-price-chart class="chart" [title]="c.withFees ? 'Past hour, after fees' : 'Past hour'" [points]="c.points" [format]="formatCents" [minSpan]="0.05" />
-      <app-price-chart class="chart" [title]="c.withFees ? 'Spread after fees, past hour' : 'Spread, past hour'" mode="spread" [points]="c.points" [format]="formatCents" [minSpan]="0.03" />
+      <app-price-chart class="chart" [title]="(c.withFees ? 'Past hour, after fees' : 'Past hour') + (simulated ? ', simulated' : '')" [points]="c.points" [format]="formatCents" [minSpan]="0.05" />
+      <app-price-chart class="chart" [title]="(c.withFees ? 'Spread after fees, past hour' : 'Spread, past hour') + (simulated ? ', simulated' : '')" mode="spread" [points]="c.points" [format]="formatCents" [minSpan]="0.03" />
 
       <details class="fees">
-        <summary>Estimated fees for 1 contract</summary>
+        <summary>Estimated fees for 1 contract{{ simulated ? ', with made-up rates' : '' }}</summary>
         <table class="fee-schedule" [attr.aria-label]="'Estimated fees for 1 contract, ' + g.title">
           <thead>
             <tr>
@@ -224,7 +231,7 @@
     <p class="status" [class]="market.status()" role="status">
       <span class="dot" aria-hidden="true"></span>
       @switch (market.status()) {
-        @case ('live') { Connected to the server }
+        @case ('live') { @if (simulated) { Simulated in your browser: nothing comes from the server } @else { Connected to the server } }
         @case ('reconnecting') { Reconnecting to the server… }
         @case ('paused') {
           Paused after 2 hours to save bandwidth.
@@ -254,6 +261,14 @@
   </section>
 
   <footer class="footer muted">
+    @if (simulated) {
+      Simulated: the games, teams, platforms, prices and fee rates are all made up, and prices change every
+      second. They aren't based on any real market. Each contract would pay $1 if that team won, so its price
+      is also the chance of a win (53¢ ≈ 53%). A crossed market means one platform bids more than the other
+      asks. "After fees" takes off each platform's made-up fee rate × price × (1 − price) per contract. While
+      crossed, "tradeable" is the smaller of the best bid's and best ask's sizes, and P/L (profit or loss) is
+      for that whole amount, at those two prices.
+    } @else {
     Each contract pays $1 if that team wins, so its price is also the market's chance of a win (53¢ ≈ 53%).
     Each game shows its first-listed team; the other team's contract is its mirror image. Best bid and ask
     across the two platforms are highlighted; prices turn green or red with their last move, and a
@@ -269,5 +284,6 @@
     spread is below zero only when a crossing more than covers both fees. The one-contract fees are to a
     hundredth of a cent: rounded up for Kalshi, as it does for accounts held directly with it (others can be
     rounded up to a whole cent), and to the nearest for Polymarket.
+    }
   </footer>
 </div>

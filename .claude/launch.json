@@ -49,10 +49,26 @@
       ],
       "port": 8000,
       "env": {
-        "LOCAL_MARKETS": "0",
-        "LOCAL_PREDICTIONS": "0",
-        "LOCAL_SKI": "0",
+        "MARKETS_PAGE": "off",
+        "PREDICTIONS_PAGE": "off",
+        "SKI_PAGE": "off",
         "STATIC_DIR": "frontend/dist/local/browser"
+      }
+    },
+    {
+      "name": "backend-simulated",
+      "runtimeExecutable": "backend/.venv/Scripts/fastapi.exe",
+      "runtimeArgs": [
+        "dev",
+        "backend/app/main.py",
+        "--port",
+        "8000"
+      ],
+      "port": 8000,
+      "env": {
+        "MARKETS_PAGE": "simulated",
+        "PREDICTIONS_PAGE": "simulated",
+        "SKI_PAGE": "off"
       }
     }
   ]

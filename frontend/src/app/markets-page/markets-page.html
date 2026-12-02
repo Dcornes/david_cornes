@@ -1,9 +1,9 @@
-<div class="page">
+<div class="page" [class.simulated]="simulated">
   <header class="topbar">
     <h1>
       <a routerLink="/">David Cornes</a>
-      <span class="muted">Live markets
-        <span class="live-badge" [class]="market.status()" role="status">
+      <span class="muted">{{ simulated ? 'Markets' : 'Live markets' }}
+        <span class="live-badge" [class]="market.status()" [class.simulated]="simulated" role="status">
           <span class="dot" aria-hidden="true"></span>{{ statusLabel() }}
         </span>
       </span>
@@ -18,6 +18,12 @@
     </p>
   }
 
+  @if (simulated) {
+    <p class="simulated-notice" role="note">
+      <strong>Simulated data.</strong> These prices are made up at random in your browser. They aren't from
+      any real exchange or market, and the exchange and asset names are made up too.
+    </p>
+  } @else {
   <label class="option">
     <input type="checkbox" [checked]="showConverted()" (change)="setShowConverted($any($event.target).checked)" />
     Show prices converted from local currencies
@@ -25,9 +31,10 @@
       <svg viewBox="0 0 16 16"><path d="M2 5h10M9 2l3 3-3 3M14 11H4M7 8l-3 3 3 3" /></svg>
     </span>
   </label>
+  }
 
   <section aria-labelledby="crossed-heading">
-    <h2 id="crossed-heading">Crossed markets</h2>
+    <h2 id="crossed-heading">Crossed markets @if (simulated) {<span class="simulated-tag">Simulated</span>}</h2>
     <!-- One line per pair, crossed or not, so this list never changes height. -->
     <ul class="crossed">
       @for (s of snapshots(); track s.symbol) {
@@ -145,8 +152,8 @@
       } @else {
         <div class="skeleton table" aria-hidden="true"></div>
       }
-      <app-price-chart class="chart" title="Past hour" [points]="market.history()[s.symbol] ?? []" [format]="formatPrice" />
-      <app-price-chart class="chart" title="Spread, past hour" mode="spread" [points]="market.history()[s.symbol] ?? []" [format]="formatPrice" />
+      <app-price-chart class="chart" [title]="simulated ? 'Past hour, simulated' : 'Past hour'" [points]="market.history()[s.symbol] ?? []" [format]="formatPrice" />
+      <app-price-chart class="chart" [title]="simulated ? 'Spread, past hour, simulated' : 'Spread, past hour'" mode="spread" [points]="market.history()[s.symbol] ?? []" [format]="formatPrice" />
     </section>
   } @empty {
     @if (market.status() !== 'paused') {
@@ -167,7 +174,7 @@
     <p class="status" [class]="market.status()" role="status">
       <span class="dot" aria-hidden="true"></span>
       @switch (market.status()) {
-        @case ('live') { Connected to the server }
+        @case ('live') { @if (simulated) { Simulated in your browser: nothing comes from the server } @else { Connected to the server } }
         @case ('reconnecting') { Reconnecting to the server… }
         @case ('paused') {
           Paused after 2 hours to save bandwidth.
@@ -198,6 +205,10 @@
   </section>
 
   <footer class="footer muted">
+    @if (simulated) {
+      Simulated: the exchanges, assets and prices are all made up, and change every second. They aren't
+      based on any real market. Best bid and ask are highlighted. Prices turn green or red with their last move.
+    } @else {
     Best bid and ask are highlighted. Prices turn green or red with their last move.
     <span class="legend">
       <span class="converted" aria-hidden="true">
@@ -205,5 +216,6 @@
       </span>
       Converted from a local currency (THB, KRW, ZAR, AUD or IDR) with an hourly exchange rate.
     </span>
+    }
   </footer>
 </div>

@@ -5,6 +5,8 @@ import { Direction, ExchangeQuote, FeedState, HistoryPoint, MarketSnapshot, Mark
 import { TimeZonePipe } from '../shared/time-zone.pipe';
 import { PriceChart } from '../shared/markets/price-chart';
 import { SiteNav } from '../site-nav/site-nav';
+import { pageMode } from '../pages';
+import { SIMULATED_PLATFORMS, simulatedGames } from './simulated-games';
 import { afterFees, crossProfit, CrossProfit, oneContractFee, pointAfterFees, SCHEDULE_PRICES, TakerRates } from './fees';
 
 /** A game on show, from the `games` event; `symbol` is its contract's snapshot. */
@@ -51,6 +53,9 @@ const STATUS_LABELS: Record<StreamStatus, string> = {
 })
 export class PredictionsPage implements OnInit {
   protected readonly market = inject(MarketStream);
+  /** Made-up games, platforms and prices, worked out in the browser (see pages.ts). */
+  protected readonly simulated = pageMode('predictions') === 'simulated';
+  protected readonly platforms = this.simulated ? SIMULATED_PLATFORMS : ['Kalshi', 'Polymarket'];
   protected readonly games = signal<GameInfo[] | undefined>(undefined); // undefined: not heard yet
 
   /** Each game on show with its contract's latest snapshot (once it has arrived), in the games' order. */
@@ -68,9 +73,9 @@ export class PredictionsPage implements OnInit {
     const charts: Record<string, { points: HistoryPoint[]; feesKnown: boolean; withFees: boolean }> = {};
     for (const { symbol, fees } of this.games() ?? []) {
       const points = history[symbol] ?? [];
-      const feesKnown = fees?.['Kalshi'] != null && fees['Polymarket'] != null;
+      const feesKnown = this.platforms.every((platform) => fees?.[platform] != null);
       const withFees = feesKnown && this.withFees();
-      charts[symbol] = { points: withFees ? points.map((p) => pointAfterFees(p, fees)) : points, feesKnown, withFees };
+      charts[symbol] = { points: withFees ? points.map((p) => pointAfterFees(p, fees ?? {})) : points, feesKnown, withFees };
     }
     return charts;
   });
@@ -89,17 +94,17 @@ export class PredictionsPage implements OnInit {
     }
     return schedules;
   });
-  protected readonly platforms = ['Kalshi', 'Polymarket'];
 
   /** The badge by the page's name: whether prices are streaming. */
-  protected readonly statusLabel = computed(() => STATUS_LABELS[this.market.status()]);
+  protected readonly statusLabel = computed(() => (this.simulated ? 'Simulated' : STATUS_LABELS[this.market.status()]));
 
   protected readonly feedRows = computed(() => {
     const connected = this.market.status() === 'live';
     return this.market.feeds().map((feed) => {
       const lastUpdate = this.market.lastUpdates()[feed.exchange];
       const view: FeedView = connected ? feed.state : 'unknown';
-      return { ...feed, view, label: FEED_LABELS[view], lastUpdate };
+      const label = this.simulated && view === 'live' ? 'Simulated' : FEED_LABELS[view];
+      return { ...feed, view, label, lastUpdate };
     });
   });
 
@@ -109,7 +114,11 @@ export class PredictionsPage implements OnInit {
 
   ngOnInit(): void {
     this.market.listen('games', (data) => this.games.set(data as GameInfo[]));
-    this.market.connect('/api/predictions/stream');
+    if (this.simulated) {
+      this.market.simulate(simulatedGames());
+    } else {
+      this.market.connect('/api/predictions/stream');
+    }
   }
 
   /** "0.53" -> "53¢" (tenths of a cent when the price has them). */

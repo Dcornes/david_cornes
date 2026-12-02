@@ -2,7 +2,8 @@ import { Component, computed, ElementRef, inject, signal } from '@angular/core';
 import { NavigationEnd, Router, RouterLink, RouterLinkActive } from '@angular/router';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { filter } from 'rxjs';
-import { LOCAL_LINKS } from '../local-pages';
+import { LOCAL_PAGES } from '../local-pages';
+import { loadPages, projectLinks } from '../pages';
 import { Theme } from '../theme';
 
 /**
@@ -262,7 +263,8 @@ import { Theme } from '../theme';
   `,
 })
 export class SiteNav {
-  protected readonly projects = LOCAL_LINKS; // none on the live site
+  /** The project pages that are on (none, unless their settings turn them on: see pages.ts). */
+  protected readonly projects = projectLinks(['markets', 'predictions', ...LOCAL_PAGES]);
   protected readonly open = signal(false);
   protected readonly theme = inject(Theme);
   /** What the theme button does (its icon is the current theme: a sun or a moon). */
@@ -275,6 +277,7 @@ export class SiteNav {
   private readonly element = inject(ElementRef<HTMLElement>);
 
   constructor() {
+    void loadPages();
     this.updateCurrent();
     this.router.events
       .pipe(

@@ -2,7 +2,7 @@
 
 FastAPI backend + Angular frontend, plus separate packages the backend uses for market data, snow reports and lift stats.
 
-The live site only has the résumé (`/`). The project pages only run on your own computer, and they're all off unless you turn them on (see [Project pages](#project-pages-local-only)): `/markets` live crypto quotes, `/predictions` Kalshi and Polymarket prices, and `/ski` (or `/ski/<resort>`, e.g. `/ski/big-sky`): per resort, today's snow and webcam, a 3D map with my powder-day heatmap and the best lift to lap, and the lift vertical table (`/snow`, `/lifts` and `/heatmap` redirect there).
+The live site has the résumé (`/`). The project pages are all off unless you turn them on (see [Project pages](#project-pages)); with real data they only run on your own computer: `/markets` live crypto quotes, `/predictions` Kalshi and Polymarket prices, and `/ski` (or `/ski/<resort>`, e.g. `/ski/big-sky`): per resort, today's snow and webcam, a 3D map with my powder-day heatmap and the best lift to lap, and the lift vertical table (`/snow`, `/lifts` and `/heatmap` redirect there).
 
 ```
 backend/     website API (FastAPI, Python 3.12)
@@ -26,22 +26,25 @@ fastapi dev app/main.py
 
 API runs at http://localhost:8000 — interactive docs at http://localhost:8000/docs.
 
-### Project pages (local only)
+### Project pages
 
-Each page has its own setting, which turns it on only if it's `1`. A page that's off isn't loaded at all, so it can't connect to anything. None of them can be turned on on Render.
+Each page has its own setting. Anything other than these values (or no setting) leaves a page off: its link is hidden and its address goes home.
 
-| Setting | Page |
-|---|---|
-| `LOCAL_MARKETS=1` | `/markets` |
-| `LOCAL_PREDICTIONS=1` | `/predictions` |
-| `LOCAL_SKI=1` | `/ski` |
+| Setting | Page | Values |
+|---|---|---|
+| `MARKETS_PAGE` | `/markets` | `off`, `simulated` or `live` |
+| `PREDICTIONS_PAGE` | `/predictions` | `off`, `simulated` or `live` |
+| `SKI_PAGE` | `/ski` | `off` or `live` |
 
-1. Build the website with the pages in it: `npm run build:local` in `frontend` (only again after changing the website's code, not the settings). It goes in `frontend/dist/local`; don't deploy it.
-2. Change the settings you want from `"0"` to `"1"` in `backend-local-pages` in `.claude/launch.json`, then start it (or restart it). The website only shows the pages that are on.
+- **`simulated`**: the website makes up prices at random in the browser (`frontend/src/app/shared/markets/simulation.ts`), for made-up exchanges, assets, games, platforms and fee rates. Nothing comes from or is based on a real market, and the backend imports none of the page's code. The page says it's simulated in its title, badge, a notice at the top, the crossed markets, the charts, the fee table and the footer. This is the only way a project page can be on the live site: set it in Render's Environment settings.
+- **`live`**: real data, from the backend (`backend/app/local_pages.py`). Never on Render, which sets `RENDER`: a live page is off there. Being able to run a page doesn't mean its data providers' terms allow it, so check those first. What each page still uses is at the top of `local_pages.py`; the notes below also cover parts that are turned off, such as Strava and the resorts' sites.
 
-Being able to run a page doesn't mean its data providers' terms allow it, so check those first. What each page still uses is at the top of `backend/app/local_pages.py`; the notes below also cover parts that are turned off, such as Strava and the resorts' sites.
+The normal build (`npm run build`, which Render uses) has the markets and prediction pages; Ski Stats is only in `npm run build:local` (output in `frontend/dist/local`; don't deploy it). Neither needs rebuilding to change a setting, just restarting the backend. Locally:
 
-With `LOCAL_MARKETS=1`, while the page is open, the backend streams prices from the active exchanges, out of OKX, Kraken, Binance.US, Crypto.com, Bitstamp, Coinbase, Gemini, Bitfinex, Bitkub, Upbit, Bithumb, KuCoin, Gate, MEXC, Korbit, Coinone, VALR, BTC Markets and Indodax quotes and serves them to the `/markets` page:
+- `backend-simulated` in `.claude/launch.json` runs the normal build with both pages simulated, like the live site would be.
+- `backend-local-pages` runs the local build with all three set to `"off"`: change the ones you want, then start it (or restart it).
+
+With `MARKETS_PAGE=live`, while the page is open, the backend streams prices from the active exchanges, out of OKX, Kraken, Binance.US, Crypto.com, Bitstamp, Coinbase, Gemini, Bitfinex, Bitkub, Upbit, Bithumb, KuCoin, Gate, MEXC, Korbit, Coinone, VALR, BTC Markets and Indodax quotes and serves them to the `/markets` page:
 
 - `GET /api/quotes` returns the latest snapshot for every pair.
 - `GET /api/quotes/stream` is a Server-Sent Events stream: a full snapshot of each pair, then `update` events with only what changed, at most 1 per second per pair (faster changes are combined, ending on the newest price). `status` events carry each exchange feed's health.

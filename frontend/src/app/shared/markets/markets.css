@@ -523,6 +523,29 @@ tbody th {
   }
 }
 
+/* --- Simulated mode: a notice at the top, and tags on what it covers --- */
+.simulated-notice {
+  margin: 1rem 0 0;
+  padding: 0.6rem 0.9rem;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--picked-text);
+  background: var(--picked);
+  font-size: 0.875rem;
+}
+
+.simulated-tag {
+  display: inline-block;
+  margin-left: 0.5rem;
+  padding: 0.05rem 0.5rem;
+  border: 1px solid var(--picked-text);
+  border-radius: 999px;
+  color: var(--picked-text);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  letter-spacing: 0;
+  vertical-align: middle;
+}
+
 /* --- The live badge by the page's name --- */
 .live-badge {
   display: inline-flex;
@@ -541,6 +564,17 @@ tbody th {
 
 .live-badge.live {
   color: var(--text);
+}
+
+.live-badge.simulated {
+  border-color: var(--picked-text);
+  color: var(--picked-text);
+}
+
+/* Simulated: purple dots that don't pulse, so they don't look like a live connection. */
+.page.simulated .live > .dot {
+  background: var(--picked-text);
+  animation: none;
 }
 
 .resume:hover {

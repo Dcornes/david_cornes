@@ -1,4 +1,5 @@
 import { computed, Injectable, OnDestroy, signal } from '@angular/core';
+import type { Simulation } from './simulation';
 
 /** One exchange's latest quote. Numbers are strings so they're never rounded. */
 export interface ExchangeQuote {
@@ -118,6 +119,22 @@ export class MarketStream implements OnDestroy {
   /** symbol -> the past hour of each exchange's bid and ask, for the charts. */
   readonly history = signal<Record<string, HistoryPoint[]>>({});
   readonly lastUpdates = this.lastQuoteAt.asReadonly();
+  /** Whether the prices are made up in the browser (simulate) rather than streamed from the server. */
+  readonly simulated = signal(false);
+  private stopSimulation?: () => void;
+
+  /** Show made-up prices from a simulation instead of connecting to the server. */
+  simulate(simulation: Simulation): void {
+    this.simulated.set(true);
+    this.status.set('live');
+    this.stopSimulation?.();
+    this.stopSimulation = simulation.start({
+      receive: (snapshot) => this.receive(snapshot),
+      feeds: this.feeds,
+      history: this.history,
+      emit: (event, data) => this.listeners[event]?.(data),
+    });
+  }
 
   connect(url = '/api/quotes/stream'): void {
     this.url = url;
@@ -232,6 +249,7 @@ export class MarketStream implements OnDestroy {
   ngOnDestroy(): void {
     document.removeEventListener('visibilitychange', this.onVisibilityChange);
     this.source?.close();
+    this.stopSimulation?.();
   }
 }
 

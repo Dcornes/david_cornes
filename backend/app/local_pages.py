@@ -1,6 +1,7 @@
-"""The project pages, only for running on your own computer. Each has its own setting, all off by
-default (see main.local_pages_on): LOCAL_MARKETS=1, LOCAL_PREDICTIONS=1 and LOCAL_SKI=1. Each page's
-code is only imported if it's on, so the others can't connect to anything.
+"""The project pages with real data ("live"), only for running on your own computer. Each has its
+own setting, all off by default (see main.page_modes): MARKETS_PAGE=live, PREDICTIONS_PAGE=live and
+SKI_PAGE=live. Each page's code is only imported if it's live, so the others can't connect to
+anything. (A simulated page needs nothing from here: the website makes up its prices.)
 
 They're off on the live site until each data provider's terms are known to allow it. Even locally:
 - crypto, Kalshi and Polymarket prices stream only while their page is open, and aren't saved;
@@ -19,11 +20,6 @@ from app.streaming import run_while_watched
 
 
 def add_routes(app: FastAPI, pages: list[str]) -> None:
-    @app.get("/api/local-pages")
-    def local_pages() -> list[str]:
-        """The pages that are on, so the website only shows those (local-pages.local.ts)."""
-        return pages
-
     if "markets" in pages:
         from app import quotes
 

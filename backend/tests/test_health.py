@@ -18,55 +18,72 @@ def test_health() -> None:
     assert response.json() == {"status": "ok"}
 
 
-MARKETS, PREDICTIONS, SKI = {"LOCAL_MARKETS": "1"}, {"LOCAL_PREDICTIONS": "1"}, {"LOCAL_SKI": "1"}
+def pages(markets: str | None = None, predictions: str | None = None, ski: str | None = None) -> dict[str, str]:
+    settings = {"MARKETS_PAGE": markets, "PREDICTIONS_PAGE": predictions, "SKI_PAGE": ski}
+    return {name: value for name, value in settings.items() if value is not None}
 
 
-@pytest.mark.parametrize(("settings", "on"), [
-    ({}, []),
-    (MARKETS, ["markets"]),
-    (PREDICTIONS, ["predictions"]),
-    (SKI, ["ski"]),
-    (MARKETS | SKI, ["markets", "ski"]),
-    (MARKETS | PREDICTIONS | SKI, ["markets", "predictions", "ski"]),
-    (MARKETS | PREDICTIONS | SKI | {"RENDER": "true"}, []),  # never on Render
-    ({"LOCAL_MARKETS": "0", "LOCAL_PREDICTIONS": "", "LOCAL_SKI": "true"}, []),  # only "1" turns one on
+RENDER = {"RENDER": "true"}
+
+
+@pytest.mark.parametrize(("settings", "modes"), [
+    ({}, {}),
+    (pages(markets="live"), {"markets": "live"}),
+    (pages(predictions="live"), {"predictions": "live"}),
+    (pages(ski="live"), {"ski": "live"}),
+    (pages(markets="live", ski="live"), {"markets": "live", "ski": "live"}),
+    (pages("live", "live", "live"), {"markets": "live", "predictions": "live", "ski": "live"}),
+    (pages(markets="simulated", predictions="live"), {"markets": "simulated", "predictions": "live"}),
+    (pages("simulated", "simulated"), {"markets": "simulated", "predictions": "simulated"}),
+    (pages(" Simulated ", "LIVE"), {"markets": "simulated", "predictions": "live"}),  # case and spaces don't matter
+    # Live is never on Render: a live page is off there, not simulated. Simulated is allowed.
+    (pages("live", "live", "live") | RENDER, {}),
+    (pages("simulated", "live", "live") | RENDER, {"markets": "simulated"}),
+    (pages("simulated", "simulated") | RENDER, {"markets": "simulated", "predictions": "simulated"}),
+    # Ski Stats has no simulated mode; and anything else leaves a page off.
+    (pages(ski="simulated"), {}),
+    (pages("off", "1", "true"), {}),
     # The old settings don't turn anything on.
-    ({"LOCAL_PAGES": "1", "PREDICTIONS_LOCAL": "1", "PREDICTIONS_ENABLED": "1", "PREDICTIONS_BACKGROUND": "1",
-      "MARKET_DATA_ENABLED": "1", "SNOW_ENABLED": "1", "LIFTS_ENABLED": "1"}, []),
+    ({"LOCAL_MARKETS": "1", "LOCAL_PREDICTIONS": "1", "LOCAL_SKI": "1", "LOCAL_PAGES": "1", "PREDICTIONS_LOCAL": "1",
+      "PREDICTIONS_ENABLED": "1", "PREDICTIONS_BACKGROUND": "1", "MARKET_DATA_ENABLED": "1", "SNOW_ENABLED": "1",
+      "LIFTS_ENABLED": "1"}, {}),
 ])
-def test_each_project_page_only_runs_locally_when_its_setting_is_on(settings: dict[str, str], on: list[str]) -> None:
-    """The code of a page that's off isn't even imported, so it can't connect to any data provider."""
+def test_each_project_page_only_runs_as_its_setting_says(settings: dict[str, str], modes: dict[str, str]) -> None:
+    """Only live pages' code is imported, so no other page can connect to any data provider."""
     code = """
 import asyncio, json, sys, app.main
-asked = app.main.local_pages_on()
-if asked:
+from fastapi.testclient import TestClient
+live = app.main.live_pages()
+if live:
     # Start them too (nothing connects: the streams wait for someone to open their page).
     async def start():
-        for task in sys.modules["app.local_pages"].start(asked):
+        for task in sys.modules["app.local_pages"].start(live):
             task.cancel()
     asyncio.run(start())
 names = ("app.quotes", "app.predictions", "app.snow", "app.lifts", "app.local_pages",
          "market_data", "prediction_markets", "snow_report", "lift_vertical")
-print(json.dumps([[m for m in names if m in sys.modules], sorted(app.main.app.openapi()["paths"])]))
+print(json.dumps([[m for m in names if m in sys.modules], sorted(app.main.app.openapi()["paths"]),
+                  TestClient(app.main.app).get("/api/pages").json()]))
 """
-    ours = ("LOCAL_", "PREDICTIONS_", "MARKET_DATA_", "SNOW_", "LIFTS_", "RENDER")
+    ours = ("LOCAL_", "PREDICTIONS_", "MARKET_DATA_", "SNOW_", "LIFTS_", "RENDER", "MARKETS_PAGE", "SKI_PAGE")
     env = {k: v for k, v in os.environ.items() if not k.startswith(ours)} | settings
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, env=env)
-    modules, paths = json.loads(result.stdout)
+    modules, paths, shown = json.loads(result.stdout)
 
+    assert shown == modes
+    live = [page for page, mode in modes.items() if mode == "live"]
     expected = {
         "markets": {"app.quotes", "market_data"},
         "predictions": {"app.predictions", "prediction_markets"},
         "ski": {"app.snow", "app.lifts", "snow_report", "lift_vertical"},
     }
-    assert set(modules) == set().union(*(expected[page] for page in on), {"app.local_pages"} if on else set())
+    assert set(modules) == set().union(*(expected[page] for page in live), {"app.local_pages"} if live else set())
     prefixes = {"markets": {"quotes"}, "predictions": {"predictions"}, "ski": {"snow", "lifts"}}
-    assert {path.split("/")[2] for path in paths} == set().union(
-        {"health"}, *(prefixes[page] for page in on), {"local-pages"} if on else set())
+    assert {path.split("/")[2] for path in paths} == set().union({"health", "pages"}, *(prefixes[page] for page in live))
 
 
-def test_the_website_can_ask_which_pages_are_on() -> None:
-    assert client.get("/api/local-pages").json() == ["markets", "predictions", "ski"]
+def test_the_website_can_ask_how_each_page_is_on() -> None:
+    assert client.get("/api/pages").json() == {"markets": "live", "predictions": "live", "ski": "live"}
 
 
 def test_local_pages_never_start_strava_or_check_the_resorts_or_lift_blog(monkeypatch) -> None:
@@ -118,6 +135,6 @@ print(json.dumps([lifts.my_laps.days, lifts.my_laps.latest, lifts.my_laps.file, 
 """
     saved = tmp_path / "saved_days.json"
     saved.write_text("{}", encoding="utf-8")
-    env = {**os.environ, "LOCAL_SKI": "1", "LAP_CACHE_FILE": str(saved)}
+    env = {**os.environ, "SKI_PAGE": "live", "LAP_CACHE_FILE": str(saved)}
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, env=env)
     assert json.loads(result.stdout) == [{}, None, None, []]
