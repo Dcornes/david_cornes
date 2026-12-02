@@ -9,7 +9,7 @@
     </app-site-nav>
   </header>
 
-  @if (projects().length) {
+  @if (projects().length || upcoming().length) {
   <section class="projects" aria-labelledby="projects-heading">
     <h2 id="projects-heading">Projects</h2>
     <ul class="project-list">
@@ -34,6 +34,26 @@
               </span>
             </span>
           </a>
+        </li>
+      }
+      <!-- Under construction: not a link, so nothing to click through to yet. -->
+      @for (project of upcoming(); track project.id) {
+        <li>
+          <div class="project upcoming">
+            <img [src]="project.image" alt="" width="800" height="450" loading="lazy" />
+            <span class="project-text">
+              <span class="project-title">
+                {{ project.title }}
+                <span class="live construction">Under construction</span>
+              </span>
+              <span class="project-description">{{ project.description }}</span>
+              <span class="project-tags" [attr.aria-label]="'Built with ' + project.tags.join(', ')">
+                @for (tag of project.tags; track tag) {
+                  <span class="tag" aria-hidden="true">{{ tag }}</span>
+                }
+              </span>
+            </span>
+          </div>
         </li>
       }
     </ul>

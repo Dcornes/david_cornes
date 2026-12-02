@@ -142,6 +142,18 @@ a:hover {
   white-space: nowrap;
 }
 
+/* Under construction: not a link, so it doesn't lift or press like the others. */
+.project.upcoming:hover,
+.project.upcoming:active {
+  box-shadow: 4px 4px 0 var(--accent);
+  transform: none;
+}
+
+.live.construction {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
 /* Simulated pages: purple, like their own badges, so they don't look live. */
 .live.simulated {
   border-color: var(--picked-text);

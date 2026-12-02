@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 450" width="800" height="450">
+  <!-- A generic mountain scene for a project that's under construction: drawn, not from any data. -->
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1b2d35"/>
+      <stop offset="1" stop-color="#0f1a1f"/>
+    </linearGradient>
+    <pattern id="stripes" width="28" height="28" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect width="14" height="28" fill="#e0a54a"/>
+      <rect x="14" width="14" height="28" fill="#0f1a1f"/>
+    </pattern>
+  </defs>
+  <rect width="800" height="450" fill="url(#sky)"/>
+  <circle cx="640" cy="105" r="38" fill="#e3ebee" opacity="0.9"/>
+  <path d="M0 330 L120 210 L210 280 L330 150 L450 270 L540 200 L680 300 L800 220 L800 420 L0 420 Z" fill="#263840"/>
+  <path d="M330 150 L365 185 L350 180 L338 190 L324 179 L310 188 L298 185 Z" fill="#e3ebee" opacity="0.85"/>
+  <path d="M540 200 L573 224 L560 220 L548 229 L536 219 L522 226 L512 224 Z" fill="#e3ebee" opacity="0.85"/>
+  <path d="M0 420 L0 360 L150 250 L260 330 L400 170 L560 330 L660 270 L800 360 L800 420 Z" fill="#3a5260"/>
+  <path d="M400 170 L454 224 L436 216 L420 230 L402 214 L384 228 L366 216 L353 224 Z" fill="#e3ebee"/>
+  <path d="M150 250 L191 280 L176 274 L162 284 L148 272 L132 283 L120 276 L109 280 Z" fill="#e3ebee"/>
+  <path d="M403 240 C 440 270, 360 300, 410 330 S 380 390, 430 412" fill="none" stroke="#2dd4bf" stroke-width="4" stroke-dasharray="10 8" stroke-linecap="round"/>
+  <rect y="420" width="800" height="30" fill="url(#stripes)"/>
+</svg>
