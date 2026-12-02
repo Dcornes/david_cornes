@@ -5,11 +5,12 @@ import { SiteNav } from '../site-nav/site-nav';
 import { RESUME } from '../resume';
 import { Theme } from '../theme';
 
-/** A project page's card: its title, description and what it's built with, in each mode. */
+/** A project page's card: its title, description and what it's built with (in each mode, for those that differ). */
 interface Project {
   page: string;
   title: Record<PageMode, string>;
-  description: Record<PageMode, string>;
+  /** What the project does, in both modes (the badge says when it's simulated). No exchange or platform names. */
+  description: string;
   /** What that mode uses (simulated pages make up prices in the browser, but FastAPI still serves them). */
   tags: Record<PageMode, string[]>;
 }
@@ -22,10 +23,7 @@ const PROJECTS: Project[] = [
   {
     page: 'markets',
     title: { simulated: 'Markets', live: 'Live markets' },
-    description: {
-      simulated: 'Made-up crypto prices from three made-up exchanges, compared live, with crossed markets flagged.',
-      live: 'Crypto prices streaming from several exchanges, compared live, with crossed markets flagged.',
-    },
+    description: 'Crypto prices streaming from multiple exchanges, compared side by side in real time, with crossed markets flagged.',
     tags: {
       simulated: ['Angular', 'TypeScript', 'Python', 'FastAPI'],
       live: ['Angular', 'TypeScript', 'Python', 'FastAPI', 'WebSockets', 'Server-Sent Events'],
@@ -34,10 +32,7 @@ const PROJECTS: Project[] = [
   {
     page: 'predictions',
     title: { simulated: 'Prediction markets', live: 'Prediction markets' },
-    description: {
-      simulated: 'Made-up sports games on two made-up platforms: crossings, profit or loss after fees, a log and adjustable fees.',
-      live: 'The same sports games on two real prediction markets, compared live, with crossings and profit or loss after fees.',
-    },
+    description: 'The same sports games on two prediction markets, compared live, with crossings and profit or loss after fees.',
     tags: {
       simulated: ['Angular', 'TypeScript', 'Python', 'FastAPI'],
       live: ['Angular', 'TypeScript', 'Python', 'FastAPI', 'WebSockets', 'Server-Sent Events'],
@@ -83,7 +78,7 @@ export class ResumePage {
     return PROJECTS.flatMap(({ page, title, description, tags }) => {
       const mode = pageMode(page);
       return mode
-        ? [{ path: `/${page}`, mode, title: title[mode], description: description[mode], tags: tags[mode], image: projectImage(page, mode, dark) }]
+        ? [{ path: `/${page}`, mode, title: title[mode], description, tags: tags[mode], image: projectImage(page, mode, dark) }]
         : [];
     });
   });

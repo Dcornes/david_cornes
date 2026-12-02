@@ -90,8 +90,9 @@ a:hover {
 
 .project-title {
   display: flex;
+  flex-wrap: wrap; /* the badge goes under the title when they don't fit side by side */
   align-items: center;
-  gap: 0.6rem;
+  gap: 0.3rem 0.6rem;
   font-size: 1rem;
   font-weight: 600;
 }

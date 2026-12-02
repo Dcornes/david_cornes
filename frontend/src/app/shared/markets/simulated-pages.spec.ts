@@ -58,6 +58,10 @@ describe('The pages in simulated mode', () => {
         expect(text(html.querySelector('.live-badge'))).toBe('Simulated');
         expect(html.querySelector('.live-badge')?.classList).toContain('simulated');
         expect(text(html.querySelector('.simulated-notice'))).toContain("aren't from any real");
+        // ...and why real data is off here (without naming anyone).
+        expect(text(html.querySelector('.simulated-notice'))).toContain(
+          "turned off on this site, since showing their data publicly may conflict with their terms",
+        );
         expect(text(html.querySelector('#crossed-heading'))).toContain('Simulated');
         expect(text(html.querySelector('.status'))).toContain('Simulated in your browser');
         expect(text(html.querySelector('.footer'))).toMatch(/^Simulated: /);

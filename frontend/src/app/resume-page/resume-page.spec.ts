@@ -60,6 +60,20 @@ describe('ResumePage', () => {
     }));
   }
 
+  it('describes each project the same way in both modes, without naming exchanges or platforms', async () => {
+    const descriptions = async (modes: Record<string, string>) => {
+      await pagesAre(modes);
+      const page = render();
+      TestBed.resetTestingModule();
+      await TestBed.configureTestingModule({ imports: [ResumePage], providers: [provideRouter([])] }).compileComponents();
+      return [...page.querySelectorAll('a.project .project-description')].map((d) => d.textContent?.trim());
+    };
+    const simulated = await descriptions({ markets: 'simulated', predictions: 'simulated' });
+    expect(simulated).toEqual(await descriptions({ markets: 'live', predictions: 'live' }));
+    expect(simulated[0]).toContain('multiple exchanges');
+    expect(simulated.join(' ')).not.toMatch(/kalshi|polymarket|binance|kraken|crypto\.com|coinbase|okx/i);
+  });
+
   it('lists what each project is built with, for how it is on', async () => {
     await pagesAre({ markets: 'simulated', predictions: 'live' });
     const tags = [...render().querySelectorAll('a.project .project-tags')];
@@ -84,8 +98,8 @@ describe('ResumePage', () => {
   it('shows simulated pages with their simulated screenshots, marked as simulated', async () => {
     await pagesAre({ markets: 'simulated', predictions: 'simulated' });
     expect(cards(render())).toEqual([
-      { href: '/markets', image: '/projects/simulated/markets.jpg', badge: 'Simulated', title: 'Markets Simulated' },
-      { href: '/predictions', image: '/projects/simulated/predictions.jpg', badge: 'Simulated', title: 'Prediction markets Simulated' },
+      { href: '/markets', image: '/projects/simulated/markets.jpg', badge: 'Simulated data', title: 'Markets Simulated data' },
+      { href: '/predictions', image: '/projects/simulated/predictions.jpg', badge: 'Simulated data', title: 'Prediction markets Simulated data' },
     ]);
   });
 
@@ -93,7 +107,7 @@ describe('ResumePage', () => {
     await pagesAre({ markets: 'live', predictions: 'simulated', ski: 'live' });
     expect(cards(render())).toEqual([
       { href: '/markets', image: '/projects/live/markets.jpg', badge: 'Live', title: 'Live markets Live' },
-      { href: '/predictions', image: '/projects/simulated/predictions.jpg', badge: 'Simulated', title: 'Prediction markets Simulated' },
+      { href: '/predictions', image: '/projects/simulated/predictions.jpg', badge: 'Simulated data', title: 'Prediction markets Simulated data' },
     ]); // and no card for Ski Stats
   });
 
