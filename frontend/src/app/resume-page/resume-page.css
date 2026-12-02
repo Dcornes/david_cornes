@@ -41,7 +41,7 @@ a:hover {
 
 .project-list {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr)); /* the same card size as when there were three */
+  grid-template-columns: repeat(4, minmax(0, 1fr)); /* small cards: a quarter of the row each */
   gap: 1.25rem;
   margin: 0;
   padding: 0;
@@ -162,6 +162,13 @@ a:hover {
 
 .simulated .live-dot {
   background: var(--picked-text);
+}
+
+/* Medium screens: a third each, or the cards would get too narrow for their text. */
+@media (max-width: 1200px) {
+  .project-list {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
 }
 
 @media (max-width: 860px) {
