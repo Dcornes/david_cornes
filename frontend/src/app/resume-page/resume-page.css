@@ -124,6 +124,24 @@ a:hover {
   background: #2f6f45;
 }
 
+/* What each project is built with: small tags under its description. */
+.project-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-top: 0.35rem;
+}
+
+.project-tags .tag {
+  padding: 0.1rem 0.45rem;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.6875rem;
+  white-space: nowrap;
+}
+
 /* Simulated pages: purple, like their own badges, so they don't look live. */
 .live.simulated {
   border-color: var(--picked-text);

@@ -27,6 +27,11 @@
                 }
               </span>
               <span class="project-description">{{ project.description }}</span>
+              <span class="project-tags" [attr.aria-label]="'Built with ' + project.tags.join(', ')">
+                @for (tag of project.tags; track tag) {
+                  <span class="tag" aria-hidden="true">{{ tag }}</span>
+                }
+              </span>
             </span>
           </a>
         </li>

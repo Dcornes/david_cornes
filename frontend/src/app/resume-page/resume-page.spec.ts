@@ -60,6 +60,27 @@ describe('ResumePage', () => {
     }));
   }
 
+  it('lists what each project is built with, for how it is on', async () => {
+    await pagesAre({ markets: 'simulated', predictions: 'live' });
+    const tags = [...render().querySelectorAll('.project-tags')];
+    expect(tags.map((t) => [...t.querySelectorAll('.tag')].map((tag) => tag.textContent?.trim()))).toEqual([
+      ['Angular', 'TypeScript', 'Python', 'FastAPI'],
+      ['Angular', 'TypeScript', 'Python', 'FastAPI', 'WebSockets', 'Server-Sent Events'],
+    ]);
+    expect(tags[0].getAttribute('aria-label')).toBe('Built with Angular, TypeScript, Python, FastAPI');
+  });
+
+  it('shows dark screenshots of simulated pages in dark mode (live pages only have light ones)', async () => {
+    localStorage.setItem('theme', 'dark');
+    try {
+      await pagesAre({ markets: 'simulated', predictions: 'live' });
+      expect(cards(render()).map((c) => c.image)).toEqual(['/projects/simulated/markets-dark.jpg', '/projects/live/predictions.jpg']);
+    } finally {
+      localStorage.removeItem('theme');
+      delete document.documentElement.dataset['theme'];
+    }
+  });
+
   it('shows simulated pages with their simulated screenshots, marked as simulated', async () => {
     await pagesAre({ markets: 'simulated', predictions: 'simulated' });
     expect(cards(render())).toEqual([
