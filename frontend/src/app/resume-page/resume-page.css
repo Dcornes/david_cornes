@@ -124,6 +124,16 @@ a:hover {
   background: #2f6f45;
 }
 
+/* Simulated pages: purple, like their own badges, so they don't look live. */
+.live.simulated {
+  border-color: var(--picked-text);
+  color: var(--picked-text);
+}
+
+.simulated .live-dot {
+  background: var(--picked-text);
+}
+
 @media (max-width: 860px) {
   .project-list {
     grid-template-columns: 1fr;

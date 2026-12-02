@@ -9,18 +9,20 @@
     </app-site-nav>
   </header>
 
-  @if (projects.length) {
+  @if (projects().length) {
   <section class="projects" aria-labelledby="projects-heading">
     <h2 id="projects-heading">Projects</h2>
     <ul class="project-list">
-      @for (project of projects; track project.path) {
+      @for (project of projects(); track project.path) {
         <li>
           <a class="project" [routerLink]="project.path">
-            <img [src]="project.image" alt="" width="800" height="450" loading="lazy" />
+            <img [src]="project.image" alt="" width="800" height="450" loading="lazy" (error)="hideImage($event)" />
             <span class="project-text">
               <span class="project-title">
                 {{ project.title }}
-                @if (project.live) {
+                @if (project.mode === 'simulated') {
+                  <span class="live simulated"><span class="live-dot" aria-hidden="true"></span>Simulated</span>
+                } @else {
                   <span class="live"><span class="live-dot" aria-hidden="true"></span>Live</span>
                 }
               </span>

@@ -56,6 +56,11 @@
               "outputPath": "dist/local",
               "fileReplacements": [
                 { "replace": "src/app/local-pages.ts", "with": "src/app/local-pages.local.ts" }
+              ],
+              "assets": [
+                { "glob": "**/*", "input": "public" },
+                { "glob": "mapbox-gl-csp-worker.js", "input": "node_modules/mapbox-gl/dist", "output": "/" },
+                { "glob": "**/*", "input": "local-assets", "output": "/" }
               ]
             },
             "development": {

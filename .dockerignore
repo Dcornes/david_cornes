@@ -8,3 +8,5 @@
 **/.pytest_cache
 # Never bake secrets into an image
 **/.env
+# Real data screenshots, only for the local build
+**/local-assets

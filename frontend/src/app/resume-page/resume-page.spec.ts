@@ -1,5 +1,6 @@
 import { TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
+import { forgetPages, loadPages } from '../pages';
 import { ResumePage } from './resume-page';
 import { RESUME } from '../resume';
 
@@ -37,7 +38,46 @@ describe('ResumePage', () => {
     });
   });
 
-  it('has no project cards, Projects menu or links to the project pages', () => {
+  /** Pretend the backend says this about the project pages. */
+  async function pagesAre(modes: Record<string, string>): Promise<void> {
+    vi.stubGlobal('fetch', async () => ({ ok: true, json: async () => modes }));
+    forgetPages();
+    await loadPages();
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    forgetPages();
+  });
+
+  /** Each card: its link, image, badge and title. */
+  function cards(page: HTMLElement) {
+    return [...page.querySelectorAll('.project')].map((card) => ({
+      href: card.getAttribute('href'),
+      image: card.querySelector('img')?.getAttribute('src'),
+      badge: card.querySelector('.live')?.textContent?.trim(),
+      title: card.querySelector('.project-title')?.textContent?.replace(/\s+/g, ' ').trim(),
+    }));
+  }
+
+  it('shows simulated pages with their simulated screenshots, marked as simulated', async () => {
+    await pagesAre({ markets: 'simulated', predictions: 'simulated' });
+    expect(cards(render())).toEqual([
+      { href: '/markets', image: '/projects/simulated/markets.jpg', badge: 'Simulated', title: 'Markets Simulated' },
+      { href: '/predictions', image: '/projects/simulated/predictions.jpg', badge: 'Simulated', title: 'Prediction markets Simulated' },
+    ]);
+  });
+
+  it('shows live pages (only ever on your own computer) with their real screenshots', async () => {
+    await pagesAre({ markets: 'live', predictions: 'simulated', ski: 'live' });
+    expect(cards(render())).toEqual([
+      { href: '/markets', image: '/projects/live/markets.jpg', badge: 'Live', title: 'Live markets Live' },
+      { href: '/predictions', image: '/projects/simulated/predictions.jpg', badge: 'Simulated', title: 'Prediction markets Simulated' },
+    ]); // and no card for Ski Stats
+  });
+
+  it('has no project cards, Projects menu or links to the project pages while they are off', async () => {
+    await pagesAre({});
     const page = render();
     expect(page.querySelector('.projects')).toBeNull();
     expect(page.querySelector('.menu-button')).toBeNull();
