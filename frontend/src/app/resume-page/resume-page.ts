@@ -29,7 +29,7 @@ const PROJECTS: Project[] = [
     title: { simulated: 'Prediction markets', live: 'Prediction markets' },
     description: {
       simulated: 'Made-up sports games on two made-up platforms: crossings, profit or loss after fees, a log and adjustable fees.',
-      live: 'The same sports games on Kalshi and Polymarket, compared live, with crossings and profit or loss after fees.',
+      live: 'The same sports games on two real prediction markets, compared live, with crossings and profit or loss after fees.',
     },
   },
 ];
