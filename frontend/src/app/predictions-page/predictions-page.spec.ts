@@ -274,7 +274,7 @@ describe('PredictionsPage fees', () => {
     show('0.50', '0.51', RATES);
     const details = (fixture.nativeElement as HTMLElement).querySelector<HTMLDetailsElement>('details.fees')!;
     expect(details.open).toBe(false);
-    expect(details.querySelector('summary')?.textContent).toBe('Estimated fees for 1 contract');
+    expect(details.querySelector('summary')?.textContent).toBe('Fee schedule');
     details.open = true;
     show('0.78', '0.75', RATES);
     expect((fixture.nativeElement as HTMLElement).querySelector('details.fees')).toBe(details);

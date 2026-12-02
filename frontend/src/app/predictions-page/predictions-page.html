@@ -339,7 +339,7 @@
       <app-price-chart class="chart" [title]="(c.withFees ? 'Spread after fees, past hour' : 'Spread, past hour') + (simulated ? ', simulated' : '')" mode="spread" [points]="c.points" [format]="formatCents" [minSpan]="0.03" />
 
       <details class="fees">
-        <summary>Estimated fees for 1 contract{{ simulated ? ', with made-up rates' : '' }}</summary>
+        <summary>Fee schedule</summary>
         <table class="fee-schedule" [attr.aria-label]="'Estimated fees for 1 contract, ' + g.title">
           <thead>
             <tr>
@@ -366,6 +366,10 @@
             platform, so it has both platforms' fees, each at its own price.
           } @else {
             A dash means that platform's fee isn't available.
+          }
+          @if (simulated) {
+            These rates are made up (change them under Fee rates above). In live mode, the app gets each
+            platform's current fee rates from its API and keeps them up to date.
           }
         </p>
       </details>

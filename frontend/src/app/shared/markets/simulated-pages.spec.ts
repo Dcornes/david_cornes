@@ -83,7 +83,10 @@ describe('The pages in simulated mode', () => {
   it("show the made-up games, with the made-up platforms' fees", async () => {
     const html = await render(PredictionsPage);
     expect([...html.querySelectorAll('.game-title')].map(text)).toEqual(SIMULATED_GAMES.map((g) => g.title));
-    expect(text(html.querySelector('.fees summary'))).toBe('Estimated fees for 1 contract, with made-up rates');
+    expect(text(html.querySelector('.fees summary'))).toBe('Fee schedule');
+    expect(text(html.querySelector('.fee-note'))).toContain(
+      "In live mode, the app gets each platform's current fee rates from its API and keeps them up to date.",
+    );
     expect([...html.querySelector('.fee-schedule')!.querySelectorAll('th[scope="col"]')].map(text)).toEqual(['Price', 'Platform A', 'Platform B']);
     const halfway = html.querySelector('.fee-schedule tbody tr:last-child')!;
     expect([...halfway.children].map(text)).toEqual(['50¢', '1.50¢', '1.00¢']); // 0.06 and 0.04 × 0.5 × 0.5
