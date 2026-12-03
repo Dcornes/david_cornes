@@ -38,11 +38,7 @@
       @if (r.photo; as photo) {
         <figure class="resort-photo">
           <img [src]="photo.src" [alt]="r.name" width="240" height="160" decoding="async" />
-          <figcaption>
-            <a [href]="photo.page" target="_blank" rel="noopener" [title]="'Photo by ' + photo.author + ', ' + photo.license">
-              Photo: {{ photo.author }}, {{ photo.license }}
-            </a>
-          </figcaption>
+          <figcaption><app-photo-credit [photo]="photo" /></figcaption>
         </figure>
       }
       <h2 class="resort-name">{{ r.name }}</h2>

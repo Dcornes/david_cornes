@@ -113,16 +113,6 @@ h1 .muted {
 
 .resort-photo figcaption {
   margin-top: 0.2rem;
-  font-size: 0.625rem;
-  line-height: 1.3;
-  color: var(--muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.resort-photo figcaption a:hover {
-  text-decoration: underline;
 }
 
 /* --- Feature tabs under the resort name --- */

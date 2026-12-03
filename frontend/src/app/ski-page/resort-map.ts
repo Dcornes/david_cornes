@@ -6,6 +6,7 @@ import type * as Mapbox from 'mapbox-gl';
 import { applyWinterPalette, EMPTY, FOG, loadMapbox, MAPBOX_DEM, MAPBOX_PUBLIC_TOKEN, OUTDOORS_STYLE, SATELLITE_SOURCE, SNOWFALL } from '../mapbox';
 import { HEAT_STOPS, heatLines, HeatGrid, LatLon } from '../heatmap-page/run-heatmap';
 import type { Resort, SnowData, Webcam } from '../snow-page/snow-page';
+import { PhotoCredit } from './photo-credit';
 import type { SkiResort } from './ski-page';
 
 /** What /api/snow/recent returns: new snow on each of the last 7 mornings. */
@@ -52,7 +53,7 @@ const LABEL_LEFT = new Set(['grand-targhee', 'big-sky']);
  * the mountain in 3D with my powder heat map and the lifts, on Mapbox (Outdoors style and terrain).
  */
 @Component({
-  imports: [DatePipe, DecimalPipe, RouterLink],
+  imports: [DatePipe, DecimalPipe, PhotoCredit, RouterLink],
   selector: 'app-resort-map',
   styleUrl: './resort-map.css',
   templateUrl: './resort-map.html',

@@ -202,7 +202,18 @@ figure {
   padding-right: 1.5rem;
 }
 
+.card-head .photo {
+  flex: none;
+  width: 6rem;
+  margin: 0;
+}
+
+.card-head .photo figcaption {
+  margin-top: 0.15rem;
+}
+
 .card-head img {
+  display: block;
   width: 6rem;
   height: 4rem;
   object-fit: cover;

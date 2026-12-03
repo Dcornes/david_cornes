@@ -8,6 +8,7 @@ import { LiftsPage } from '../lifts-page/lifts-page';
 import { SiteNav } from '../site-nav/site-nav';
 import { SnowData, SnowPage, Stat } from '../snow-page/snow-page';
 import { AllHeatmaps } from './all-heatmaps';
+import { PhotoCredit, ResortPhoto } from './photo-credit';
 import { latestSnow, RecentSnow, ResortMap } from './resort-map';
 
 /** A ski area on the Skiing page, and what there is for it. */
@@ -19,8 +20,8 @@ export interface SkiResort {
   lifts: boolean; // lift vertical data
   bearing: number; // which way the 3D camera looks: up the mountain
   center: [number, number]; // lat, lon of the base area
-  /** A freely licensed photo of the resort (Wikimedia Commons), credited as its licence asks. */
-  photo?: { src: string; page: string; author: string; license: string };
+  /** A freely licensed photo of the resort (Wikimedia Commons), credited where it's shown (PhotoCredit). */
+  photo?: ResortPhoto;
 }
 
 export const SKI_RESORTS: SkiResort[] = [
@@ -83,7 +84,7 @@ export function featuresFor(resort: SkiResort | null): { key: Feature; label: st
  * own address (/ski/big-sky/map), and only the open tab loads.
  */
 @Component({
-  imports: [AllHeatmaps, HeatmapPage, LiftsPage, ResortMap, RouterLink, SiteNav, SnowPage],
+  imports: [AllHeatmaps, HeatmapPage, LiftsPage, PhotoCredit, ResortMap, RouterLink, SiteNav, SnowPage],
   selector: 'app-ski-page',
   styleUrl: './ski-page.css',
   templateUrl: './ski-page.html',

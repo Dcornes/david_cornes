@@ -17,7 +17,10 @@
       <button type="button" class="close" aria-label="Close" (click)="choose.emit(null)">×</button>
       <header class="card-head">
         @if (r.photo; as photo) {
-          <img [src]="photo.src" [alt]="r.name" width="96" height="64" />
+          <figure class="photo">
+            <img [src]="photo.src" [alt]="r.name" width="96" height="64" />
+            <figcaption><app-photo-credit [photo]="photo" /></figcaption>
+          </figure>
         }
         <div>
           <h3>{{ r.name }}</h3>
