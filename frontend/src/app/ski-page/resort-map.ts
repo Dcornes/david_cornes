@@ -128,9 +128,8 @@ export class ResortMap implements AfterViewInit, OnDestroy {
       maxPitch: 75,
       projection: 'mercator',
       scrollZoom: true, // the mouse wheel zooms
-      attributionControl: false,
+      // Mapbox's own attribution: the full text on wide maps, an (i) button only on narrow ones.
     });
-    map.addControl(new ml.AttributionControl({ compact: true }));
     map.addControl(new ml.NavigationControl({ visualizePitch: true }), 'top-left');
     map.addControl(new ml.FullscreenControl(), 'top-left');
     this.map = map;
