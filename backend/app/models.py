@@ -28,6 +28,24 @@ class SkiDay(Base):
     heat: Mapped[list | None] = mapped_column(JSONB)
 
 
+class GpxDay(Base):
+    """A ski day analysed from a GPX file recorded with Slopes (lifts/lift_vertical/gpx_days.py):
+    the same results as a SkiDay, keyed by the file's SHA-256. No GPS points."""
+
+    __tablename__ = "gpx_days"
+
+    file_hash: Mapped[str] = mapped_column(Text, primary_key=True)
+    file_name: Mapped[str] = mapped_column(Text)
+    resort: Mapped[str | None] = mapped_column(Text)
+    start_date: Mapped[date | None] = mapped_column(Date)
+    rides: Mapped[list] = mapped_column(JSONB)
+    laps: Mapped[list] = mapped_column(JSONB)
+    runs: Mapped[dict | None] = mapped_column(JSONB)
+    heat: Mapped[list | None] = mapped_column(JSONB)
+    points: Mapped[int] = mapped_column(Integer)
+    analysed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class SnowDay(Base):
     """New snow at a resort on a day, measured over a window of hours."""
 

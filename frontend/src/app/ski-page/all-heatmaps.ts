@@ -102,7 +102,7 @@ import type { SkiResort } from './ski-page';
     <h2>Where I ski on powder days</h2>
     <p class="muted note">
       Everywhere I've skied on days with at least the chosen amount of new snow in the 48 hours before, redder the more
-      often, from my Strava GPS. Pick a resort to see its map.
+      often, from my GPS tracks (recorded with Slopes). Pick a resort to see its map.
     </p>
     <div class="picker" role="group" aria-label="Resort to show">
       @for (r of heated(); track r.slug) {

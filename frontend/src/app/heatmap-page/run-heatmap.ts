@@ -152,7 +152,7 @@ const EXAGGERATION = 1.3;
 
 
 /**
- * A 3D Strava-style heatmap: a map or satellite imagery on terrain (tilted, looking up the
+ * A 3D heatmap: a map or satellite imagery on terrain (tilted, looking up the
  * mountain), with where I skied laid over it, redder the more often. Runs (faint, hover for name
  * and count) and lifts (dotted) give context. Drag to pan; right-drag or Ctrl-drag to tilt and turn.
  * On Mapbox (Outdoors style and terrain), which loads only when the map is shown.

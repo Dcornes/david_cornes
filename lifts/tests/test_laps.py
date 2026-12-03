@@ -78,3 +78,16 @@ def test_overpass_parsing_names_and_resorts() -> None:
     assert name_key("Bridger Lift") == name_key("Bridger") == "bridger"
     assert name_key("Pierre's Knob Chair") == name_key("Pierre's Knob")
     assert resort_near(45.82, -110.90) == "Bridger Bowl" and resort_near(40.0, -100.0) is None
+
+
+def test_a_stray_gps_point_mid_ride_leaves_a_finite_distance() -> None:
+    """A wild point (far outside the lift's area) in a gap that's filled in still counts as the ride,
+    but has no distance from the line, so it's left out of the mean (which was infinite)."""
+    import math
+
+    track = day()
+    lats, lons = list(track.lat), list(track.lon)
+    lats[30], lons[30] = 46.5, -110.0  # one point, 80 km away, in the middle of the first ride
+    rides = find_rides(Track(track.time, lats, lons, track.altitude, track.speed), [LIFT])
+    assert [r.lift for r in rides] == ["Bridger"] * 3
+    assert all(math.isfinite(r.distance_m) for r in rides)

@@ -7,7 +7,8 @@ They're off on the live site until each data provider's terms are known to allow
 - crypto, Kalshi and Polymarket prices stream only while their page is open, and aren't saved;
 - resort sites and snow stations aren't checked, and neither are Lift Blog and OpenStreetMap (what's
   already saved in the local database can still be shown);
-- Strava isn't used at all: it isn't checked, and saved ski days aren't loaded.
+- Strava isn't used at all: it isn't checked, and the ski days saved from it aren't loaded. My ski
+  days come from GPX files recorded with Slopes instead (snow/gpx, imported into gpx_days).
 Only weather forecasts (Open-Meteo) are fetched, when the ski page asks (SNOW_ENABLED=0: never).
 """
 
@@ -50,6 +51,7 @@ def start(pages: list[str]) -> list[asyncio.Task]:
     if "ski" in pages:
         from app import lifts, snow
 
-        snow.report.enabled = lifts.lift_data.enabled = False
+        snow.report.enabled = lifts.lift_data.enabled = lifts.snow_history.fetching = False
         snow.forecasts_enabled = os.environ.get("SNOW_ENABLED", "1") != "0"
+        jobs.append(lifts.load_gpx_days())  # my ski days, from GPX files recorded with Slopes (not Strava)
     return [asyncio.create_task(job) for job in jobs]

@@ -31,3 +31,6 @@ frontend/src/app/env.generated.ts
 
 # Private keys (e.g. the Kalshi API key for prediction markets)
 *.pem
+
+# Ski GPS tracks exported from Slopes (where and when I skied): never committed
+snow/gpx/

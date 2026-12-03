@@ -78,6 +78,7 @@ class SnowHistory:
     def __init__(self, store=None) -> None:
         self.snow: dict[tuple[str, str], float | None] = {}
         self.store = store  # PostgresDays, or None
+        self.fetching = True  # False: only use what the database already has (no SNOTEL or resort requests)
         self._loaded = False
         self._lock = asyncio.Lock()
 
@@ -91,6 +92,8 @@ class SnowHistory:
                     self._loaded = True
                 except Exception as error:  # noqa: BLE001 - the database is optional
                     log.warning("Couldn't load snow history from the database (%s)", error)
+            if not self.fetching:
+                return
             missing = sorted({d for d in dates if (resort, d) not in self.snow})
             fetched: dict[tuple[str, str], tuple[float | None, str]] = {}  # -> (inches, station)
             if resort == "Bridger Bowl" and missing:

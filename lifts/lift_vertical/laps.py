@@ -146,7 +146,9 @@ def rides_on(lift: Aerialway, track: Track, xy: list[tuple[float, float]], altit
                     duration = track.time[ride_end] - track.time[ride_start]
                     climb = altitude[ride_end] - altitude[ride_start]
                     if climb >= MIN_CLIMB_M and MIN_RIDE_S <= duration <= MAX_RIDE_S:
-                        mean_d = statistics.fmean(measures[m][0] for m in range(ride_start, ride_end + 1))
+                        # Points let in to fill a gap can be outside the lift's box (no distance): leave them out.
+                        found = [measures[m][0] for m in range(ride_start, ride_end + 1) if math.isfinite(measures[m][0])]
+                        mean_d = statistics.fmean(found) if found else CORRIDOR_M
                         rides.append(Ride(lift.name, track.time[ride_start], track.time[ride_end], climb, mean_d))
                     start = None
         i = j + 1

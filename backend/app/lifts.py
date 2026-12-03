@@ -1,9 +1,10 @@
-"""Lift vertical vs ride time for the website, plus your real lap times from Strava.
+"""Lift vertical vs ride time for the website, plus your real lap times from your GPS tracks.
 
 The fetching lives in lifts/lift_vertical (installed like snow/snow_report). To keep requests to
 other sites (and CPU) down, everything is cached:
 - Lift Blog data: fetched when asked for and over a week old, kept in the database.
-- Your Strava days: kept in the database; Strava is checked for new days once a day.
+- Your ski days: from GPX files recorded with Slopes (load_gpx_days), kept in the database.
+  (The Strava code is still here, but isn't used: see local_pages.py.)
 - Lift and run maps: shipped with the code; OpenStreetMap is asked monthly, or after new ski days.
 - Heatmaps: worked out once per resort and snow threshold until the data changes.
 - Ways down I've skied (for lifts the run map can't route): worked out once until the maps or days change.
@@ -12,19 +13,25 @@ Responses also tell browsers how long they can reuse them.
 
 import asyncio
 import functools
+import logging
+import os
+from pathlib import Path
 
 import httpx
 from fastapi import APIRouter, HTTPException, Query, Response
 from lift_vertical import heatmap
 from lift_vertical.aerialways import RESORT_CENTERS
 from lift_vertical.day_store import PostgresDays
+from lift_vertical.gpx_days import DEFAULT_DIR, GpxDays, import_folder
 from lift_vertical.liftblog import fetch_lifts
-from lift_vertical.my_laps import DEFAULT_CACHE, MyLapsCache, run_my_laps_updates
+from lift_vertical.my_laps import DEFAULT_CACHE, MyLapsCache, liftblog_index, run_my_laps_updates, summarize
 from lift_vertical.routes import RouteCache, run_route_updates
 from lift_vertical.runs import load_snapshot
 from lift_vertical.skied_routes import with_skied_routes
 
 from app.stored import StoredValue
+
+log = logging.getLogger(__name__)
 
 LIFT_DATA_MAX_AGE = 7 * 24 * 60 * 60  # lift specs change maybe once a season
 STRAVA_CHECK_SECONDS = 24 * 60 * 60
@@ -39,7 +46,7 @@ async def fetch_lift_data(previous: dict | None) -> dict:
 
 lift_data = StoredValue("liftblog", LIFT_DATA_MAX_AGE, fetch_lift_data)
 # Empty on purpose: giving it the saved file (DEFAULT_CACHE) would load my analysed Strava days as
-# soon as this is imported. Strava isn't used for now (see local_pages.py).
+# soon as this is imported. Strava isn't used: load_gpx_days fills it from GPX files instead.
 my_laps = MyLapsCache()
 
 routes = RouteCache(DEFAULT_CACHE.parent / "lift_routes.json")  # saved lift and run maps (public OSM data)
@@ -143,6 +150,29 @@ async def powder_heatmap(response: Response, resort: str = "Big Sky", min_snow: 
         _heatmaps[key] = heatmap.heatmap(days, resort, min_snow, snow_history)
     cacheable(response, 3600)
     return _heatmaps[key]
+
+
+async def load_gpx_days(folder: Path | None = None) -> None:
+    """Use the ski days from GPX files recorded with Slopes for the lap times, heatmaps and ways
+    down: import the folder's new files into the database (gpx_days), then load every stored day.
+    Without a database, the folder's files are analysed at each start instead. Strava isn't used."""
+    folder = folder or Path(os.environ.get("GPX_DIR") or DEFAULT_DIR)
+    store = GpxDays.from_env()
+    snow_history.store = PostgresDays.from_env()  # new snow already saved (nothing is fetched locally)
+    try:
+        if store:
+            if folder.is_dir():
+                new = await asyncio.to_thread(import_folder, folder, store)
+                log.info("Imported %d new GPX ski days from %s", len(new), folder)
+            days = await asyncio.to_thread(store.load)
+        else:
+            days = await asyncio.to_thread(import_folder, folder, None) if folder.is_dir() else {}
+    except Exception:  # noqa: BLE001 - the rest of the ski page still works without them
+        log.exception("Couldn't load the GPX ski days")
+        return
+    my_laps.days = days  # file hash -> day (the endpoints only use the days themselves)
+    my_laps.latest = summarize(days, liftblog_index(lift_data.data)) if any(d.rides for d in days.values()) else None
+    log.info("Using %d GPX ski days (%d with lift rides)", len(days), sum(1 for d in days.values() if d.rides))
 
 
 async def run_my_laps() -> None:

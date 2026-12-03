@@ -24,7 +24,7 @@
     @if (heatAvailable()) {
     <p class="muted note">
       Everywhere I've skied on days with at least {{ minSnow() }}″ of new snow in the 48 hours before, redder the more
-      often, from my Strava GPS.
+      often, from my GPS tracks (recorded with Slopes).
       @if (heat()?.snow_source; as src) {
         New snow is the 48-hour total in
         <a [href]="src.url" target="_blank" rel="noopener">{{ src.name }}</a>; for days before December 2020, the rise
@@ -43,7 +43,7 @@
     </p>
     } @else {
       <p class="muted note">
-        Lifts and runs from OpenStreetMap on 3D terrain. I haven't skied here on Strava yet, so there's no heat map.
+        Lifts and runs from OpenStreetMap on 3D terrain. I don't have GPS tracks from here yet, so there's no heat map.
       </p>
     }
     }

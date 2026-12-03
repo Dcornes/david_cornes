@@ -43,7 +43,7 @@
       @if (mine(); as m) {
         <p class="muted note my-note">
           <span class="mine-mark" aria-hidden="true">●</span> Lap times marked with a dot are my real round trips (ride, ski
-          down and any line), medians from {{ m.days }} ski days and {{ m.laps }} laps on Strava. The table shows the lifts
+          down and any line), medians from {{ m.days }} ski days and {{ m.laps }} laps (GPS tracks recorded with Slopes). The table shows the lifts
           I've lapped; tick the box below to add the rest, with estimates from the settings above.
         </p>
       }
@@ -104,7 +104,7 @@
                 <td class="num">{{ lift.vert_per_minute | number: '1.0-0' }}</td>
                 <td class="num">{{ lift.lap_vert_per_minute | number: '1.0-0' }}</td>
                 <td class="num" [class.mine]="lift.my_laps !== null"
-                  [title]="lift.my_laps !== null ? 'My median round trip over ' + lift.my_laps + ' laps (Strava)' : 'Estimate from the settings above'">
+                  [title]="lift.my_laps !== null ? 'My median round trip over ' + lift.my_laps + ' laps (GPS)' : 'Estimate from the settings above'">
                   {{ lift.lap_minutes | number: '1.1-1' }} min@if (lift.my_laps !== null) {<span class="mine-mark" aria-label="my time">●</span>}
                 </td>
                 <td class="num strong">{{ lift.laps }}</td>
@@ -177,7 +177,7 @@
                   <span class="muted">Ski down via</span>
                   {{ route.runs.length ? route.runs.join(' → ') : 'unnamed runs' }}
                   @if (route.source === 'mine') {
-                    <span class="muted">(the way I ski it, from my Strava laps)</span>
+                    <span class="muted">(the way I ski it, from my GPS laps)</span>
                   }
                 </p>
               } @else {

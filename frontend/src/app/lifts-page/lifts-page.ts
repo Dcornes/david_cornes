@@ -22,7 +22,7 @@ export interface LiftData {
   lifts: Lift[];
 }
 
-/** Your real rides on one lift, from Strava (medians; null where there were no laps). */
+/** Your real rides on one lift, from my GPS tracks (medians; null where there were no laps). */
 export interface MyLift {
   resort: string;
   lift: string; // OpenStreetMap's name
@@ -54,7 +54,7 @@ export interface LiftRoute {
   length_m: number;
   runs: string[];
   difficulty: string | null; // the hardest run's difficulty, when mapped
-  /** 'mine': the way I've skied down, from my Strava laps; 'bowl': straight across a mapped bowl. */
+  /** 'mine': the way I've skied down, from my GPS laps; 'bowl': straight across a mapped bowl. */
   source?: 'mine' | 'bowl';
 }
 
@@ -80,7 +80,7 @@ export interface LiftDay extends Lift {
   laps: number; // whole laps that fit in the day
   daily_vertical: number; // feet
   lap_vert_per_minute: number; // vertical over the whole lap: ride up, ski down and extra time
-  /** My real laps on this lift (Strava), when there are any; then lap_minutes is my median round trip. */
+  /** My real laps on this lift (GPS), when there are any; then lap_minutes is my median round trip. */
   my_laps: number | null;
 }
 
@@ -135,7 +135,7 @@ export function liftDay(
 /**
  * How much longer my real laps take than ride time plus skiing down at my speed (lines,
  * loading, traverses, stops): the median over lifts I've lapped at least 3 times, to the
- * nearest half minute. Null without enough Strava laps. Estimates for other lifts add this.
+ * nearest half minute. Null without enough laps. Estimates for other lifts add this.
  */
 export function myExtraMinutes(mine: MyLaps | null, lifts: Lift[]): number | null {
   const rate = mine?.ski_rate_ft_min;
@@ -206,7 +206,7 @@ export class LiftsPage implements OnInit {
   readonly bestLap = output<BestLap | null>();
   protected readonly data = signal<LiftData | null>(null);
   protected readonly error = signal<string | null>(null);
-  /** Your lap times from Strava; null until loaded, or when there are none. */
+  /** Your lap times from my GPS tracks; null until loaded, or when there are none. */
   protected readonly mine = signal<MyLaps | null>(null);
   /** Lift lines and lap routes per resort, for the route map. */
   protected readonly maps = signal<ResortMap[] | null>(null);
@@ -264,7 +264,7 @@ export class LiftsPage implements OnInit {
   private timer?: ReturnType<typeof setTimeout>;
   private mapTimer?: ReturnType<typeof setTimeout>;
 
-  /** Show lifts I haven't lapped too (by default only those with my Strava lap times). */
+  /** Show lifts I haven't lapped too (by default only those with my lap times). */
   protected readonly showUnridden = signal(false);
 
   /** Every lift at the chosen resort(s), with a day of laps on it. */
@@ -350,7 +350,7 @@ export class LiftsPage implements OnInit {
     this.mapTimer = setTimeout(() => void this.loadMaps(), 60_000); // maps load a few minutes after the server starts
   }
 
-  /** Your lap times, if the site is connected to Strava (404 otherwise; the section stays hidden). */
+  /** Your lap times, if there are GPS days (404 otherwise; the section stays hidden). */
   private async loadMine(): Promise<void> {
     try {
       const response = await fetch('/api/lifts/mine');
@@ -363,7 +363,7 @@ export class LiftsPage implements OnInit {
     }
   }
 
-  /** My Strava laps on a lift in the table (matched by resort and Lift Blog name), if any. */
+  /** My laps on a lift in the table (matched by resort and Lift Blog name), if any. */
   protected myLift(lift: Lift): MyLift | null {
     return this.mine()?.lifts.find((m) => m.resort === lift.resort && m.liftblog_name === lift.name) ?? null;
   }
@@ -375,7 +375,7 @@ export class LiftsPage implements OnInit {
     }
   }
 
-  /** My real ski-down speed and typical extra time per lap, from Strava. */
+  /** My real ski-down speed and typical extra time per lap, from my GPS tracks. */
   protected useMySpeed(): void {
     const rate = this.mine()?.ski_rate_ft_min;
     if (rate) {

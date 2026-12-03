@@ -98,11 +98,13 @@ def test_local_pages_never_start_strava_or_check_the_resorts_or_lift_blog(monkey
 
     monkeypatch.setattr(local_pages, "run_while_watched", job("predictions"))
     monkeypatch.setattr(quotes, "run_market_data_on_demand", job("markets"))
-    for module, name in ((lifts, "run_my_laps"), (lifts, "run_routes"), (predictions, "run_predictions")):
+    for module, name in ((lifts, "run_my_laps"), (lifts, "run_routes"), (predictions, "run_predictions"),
+                         (lifts, "load_gpx_days")):
         monkeypatch.setattr(module, name, job(name))
     # Put back afterwards.
     monkeypatch.setattr(snow.report, "enabled", True)
     monkeypatch.setattr(lifts.lift_data, "enabled", True)
+    monkeypatch.setattr(lifts.snow_history, "fetching", True)
     monkeypatch.setattr(snow, "forecasts_enabled", False)
     monkeypatch.delenv("SNOW_ENABLED", raising=False)
     monkeypatch.delenv("MARKET_DATA_ENABLED", raising=False)
@@ -111,8 +113,9 @@ def test_local_pages_never_start_strava_or_check_the_resorts_or_lift_blog(monkey
         await asyncio.gather(*local_pages.start(["markets", "predictions", "ski"]))
 
     asyncio.run(main())
-    assert sorted(started) == ["markets", "predictions"]
+    assert sorted(started) == ["load_gpx_days", "markets", "predictions"]  # GPX days, not Strava
     assert not snow.report.enabled and not lifts.lift_data.enabled and snow.forecasts_enabled
+    assert not lifts.snow_history.fetching  # no SNOTEL or resort requests for the heatmap
 
 
 def test_local_pages_dont_load_saved_strava_days(tmp_path) -> None:
