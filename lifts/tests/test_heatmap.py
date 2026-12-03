@@ -124,3 +124,20 @@ def test_morning_reports_take_the_first_report_before_10am() -> None:
         {"date": "2024-03-04 14:00:00", "recent_snow": 3},  # afternoon only: no morning report
     ]
     assert heatmap.morning_reports(reports) == {"2024-03-03": 24.0}
+
+
+def test_a_day_recorded_in_two_files_counts_once_but_all_its_runs_count() -> None:
+    from lift_vertical.my_laps import summarize
+
+    ride = [Ride("Ramcharger 8", 0.0, 500.0, 300.0, 2.0)]
+    morning = SkiDay("Big Sky", ride, [], "2025-01-02", {"1": 2}, [[0, 0, 2]])
+    afternoon = SkiDay("Big Sky", ride, [], "2025-01-02", {"1": 1, "2": 1}, [[0, 0, 1]])
+    other = SkiDay("Big Sky", ride, [], "2025-01-05", {"3": 1}, [[9, 9, 1]])
+    snow = heatmap.SnowHistory()
+    snow.snow = {("Big Sky", "2025-01-02"): 12.0, ("Big Sky", "2025-01-05"): 2.0}
+    result = heatmap.heatmap([morning, afternoon, other], "Big Sky", 8, snow)
+    assert (result["days"], result["days_with_runs"]) == (1, 2)
+    assert result["snow_amounts"] == [12.0, 2.0]
+    assert result["counts"] == {"1": 3, "2": 1} and result["heat"]["cells"] == [[0, 0, 3]]
+    summary = summarize({"a": morning, "b": afternoon, "c": other}, {})
+    assert (summary["days"], summary["rides"]) == (2, 3)

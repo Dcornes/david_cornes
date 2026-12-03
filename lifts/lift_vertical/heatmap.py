@@ -237,6 +237,8 @@ def heatmap(days: list[SkiDay], resort: str, min_snow: float, snow: SnowHistory)
     with_runs = [d for d in days if d.resort == resort and d.runs is not None and d.rides]
     amounts = [(d, snow.get(resort, d.date)) for d in with_runs]
     chosen = [d for d, inches in amounts if inches is not None and inches >= min_snow]
+    # A day recorded in two files (stopped and restarted) counts once in the day totals.
+    by_date = {d.date or id(d): inches for d, inches in amounts}
     counts: dict[str, int] = defaultdict(int)
     cells: dict[tuple[int, int], int] = defaultdict(int)
     for day in chosen:
@@ -256,11 +258,11 @@ def heatmap(days: list[SkiDay], resort: str, min_snow: float, snow: SnowHistory)
                         if resort == "Bridger Bowl" else None),
         "station": stations[0] if stations else None,
         "backup_stations": stations[1:],
-        "days_with_runs": len(with_runs),
-        "days_unknown_snow": sum(1 for _, inches in amounts if inches is None),
-        "days": len(chosen),
+        "days_with_runs": len(by_date),
+        "days_unknown_snow": sum(1 for inches in by_date.values() if inches is None),
+        "days": len({d.date or id(d) for d in chosen}),
         # New snow on each of your days here, largest first (no dates), for the threshold control.
-        "snow_amounts": sorted((round(i, 1) for _, i in amounts if i is not None), reverse=True),
+        "snow_amounts": sorted((round(i, 1) for i in by_date.values() if i is not None), reverse=True),
         "descents": sum(counts.values()),
         "counts": dict(counts),
         # Where I went on those days, summed: [x, y, passes] per grid cell, x east and y north in

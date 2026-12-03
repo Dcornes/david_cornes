@@ -48,7 +48,8 @@ def summarize(days: dict[str, SkiDay], liftblog_names: dict[str, dict[str, str]]
     rate = statistics.median(lap.descent_m * FEET_PER_METER / (lap.ski_s / 60) for lap in all_laps) if all_laps else None
     return {
         "fetched_at": datetime.now(timezone.utc).isoformat(),
-        "days": sum(1 for day in days.values() if day.rides),
+        # A day recorded in two files (stopped and restarted) counts once.
+        "days": len({(day.resort, day.date) if day.date else id(day) for day in days.values() if day.rides}),
         "rides": sum(len(r) for r in rides_by.values()),
         "laps": len(all_laps),
         "ski_rate_ft_min": rate,
