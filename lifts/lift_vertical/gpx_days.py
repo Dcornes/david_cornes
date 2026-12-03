@@ -8,10 +8,13 @@ themselves aren't stored: only these results, one row per file, keyed by a hash 
 (pack_heat), about a fifth the size of the same cells as JSON. Lift lines come from the map snapshot
 shipped with the code (data/lift_routes.json, public OpenStreetMap data), so nothing is fetched.
 
-The GPX files stay on your own computer (snow/gpx is ignored by Git). Run from the lifts/
-directory (with DATABASE_URL or DATABASE_URL_DEV set, e.g. in backend/.env) to import a folder of them:
+The GPX files stay on your own computer (snow/gpx is ignored by Git). Put new ones in snow/gpx/new:
+they're imported (by the backend when it starts, with SKI_PAGE=live, or by running this), then moved
+up into snow/gpx. So only the new files are read, however many days are already there. Run from the
+lifts/ directory (with DATABASE_URL or DATABASE_URL_DEV set, e.g. in backend/.env):
 
-    python -m lift_vertical.gpx_days ../snow/gpx
+    python -m lift_vertical.gpx_days ../snow/gpx          # the files in ../snow/gpx/new
+    python -m lift_vertical.gpx_days ../snow/gpx --all    # also every file already in ../snow/gpx
 """
 
 import hashlib
@@ -37,6 +40,7 @@ log = logging.getLogger(__name__)
 
 # Where the backend looks for GPX files to import (when SKI_PAGE=live), unless GPX_DIR says otherwise.
 DEFAULT_DIR = Path(__file__).resolve().parents[2] / "snow" / "gpx"
+NEW_FOLDER = "new"  # new GPX files go in this subfolder; once stored, they're moved up into the folder
 GPX = "{http://www.topografix.com/GPX/1/1}"
 
 
@@ -209,9 +213,10 @@ class GpxDays:
 
 
 def import_folder(folder: Path, store: GpxDays | None, known: set[str] | None = None,
-                  lifts: dict[str, list[Aerialway]] | None = None) -> dict[str, SkiDay]:
+                  lifts: dict[str, list[Aerialway]] | None = None, done: list[Path] | None = None) -> dict[str, SkiDay]:
     """Analyse the folder's GPX files that aren't stored yet (by contents), and store them.
-    Returns the newly analysed days (file hash -> day). Without a store, analyses every file."""
+    Returns the newly analysed days (file hash -> day). Without a store, analyses every file.
+    `done`, if given, collects the files that are stored (now or already): not ones that can't be read."""
     known = set(known if known is not None else (store.hashes() if store else set()))
     lifts = lifts if lifts is not None else bundled_lifts()
     new: dict[str, SkiDay] = {}
@@ -220,6 +225,8 @@ def import_folder(folder: Path, store: GpxDays | None, known: set[str] | None = 
         data = file.read_bytes()
         key = file_hash(data)
         if key in known or key in new:
+            if done is not None:
+                done.append(file)
             continue
         try:
             gpx = parse_gpx(data.decode("utf-8"))
@@ -232,6 +239,8 @@ def import_folder(folder: Path, store: GpxDays | None, known: set[str] | None = 
         day = analyse(gpx, lifts)
         new[key] = day
         pending[key] = (file.name, day, len(gpx.track.time))
+        if done is not None:
+            done.append(file)
         log.info("GPX day %d: %s, %d lift rides, %d laps, %d runs", len(new), day.resort or "away from the mapped resorts",
                  len(day.rides), len(day.laps), len(day.runs or {}))
         if store and len(pending) >= 10:
@@ -242,6 +251,34 @@ def import_folder(folder: Path, store: GpxDays | None, known: set[str] | None = 
     return new
 
 
+def import_new(folder: Path, store: GpxDays, lifts: dict[str, list[Aerialway]] | None = None) -> dict[str, SkiDay]:
+    """Import the GPX files in folder/new, then move each one that's stored up into folder. Only
+    new/ is read. Files that can't be read stay in new/ (with a warning in the log); if saving
+    fails, nothing is moved, and the next import picks up where this one stopped."""
+    inbox = folder / NEW_FOLDER
+    if not inbox.is_dir():
+        return {}
+    done: list[Path] = []
+    new = import_folder(inbox, store, lifts=lifts, done=done)
+    for file in done:
+        move_up(file, folder)
+    return new
+
+
+def move_up(file: Path, folder: Path) -> None:
+    """Move a file into folder. If a file of that name is there already, an identical one just
+    replaces nothing (the new copy goes), and a different one gets a numbered name instead."""
+    target = folder / file.name
+    if target.exists():
+        if target.read_bytes() == file.read_bytes():
+            file.unlink()
+            return
+        n = 2
+        while (target := folder / f"{file.stem} ({n}){file.suffix}").exists():
+            n += 1
+    file.replace(target)
+
+
 def main() -> None:
     import argparse
 
@@ -250,6 +287,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("folder", type=Path, nargs="?", default=DEFAULT_DIR)
     parser.add_argument("--env", type=Path, default=Path(__file__).resolve().parents[2] / "backend" / ".env")
+    parser.add_argument("--all", action="store_true",
+                        help="Also check every file already in the folder, not just new/ (e.g. after the database was reset)")
     args = parser.parse_args()
     load_dotenv(args.env)
     if not os.environ.get("DATABASE_URL") and os.environ.get("DATABASE_URL_DEV"):
@@ -258,7 +297,8 @@ def main() -> None:
     store = GpxDays.from_env()
     if store is None:
         raise SystemExit("Set DATABASE_URL_DEV first (see backend/.env).")
-    new = import_folder(args.folder, store)
+    new = import_folder(args.folder, store) if args.all else {}
+    new |= import_new(args.folder, store)
     days = store.load()
     print(f"Imported {len(new)} new GPX days; {len(days)} in the database, "
           f"{sum(1 for d in days.values() if d.rides)} with lift rides at a mapped resort.")

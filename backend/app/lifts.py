@@ -20,7 +20,7 @@ import httpx
 from fastapi import APIRouter, HTTPException, Query, Response
 from lift_vertical import heatmap
 from lift_vertical.aerialways import RESORT_CENTERS
-from lift_vertical.gpx_days import DEFAULT_DIR, GpxDays, import_folder
+from lift_vertical.gpx_days import DEFAULT_DIR, NEW_FOLDER, GpxDays, import_folder, import_new
 from lift_vertical.liftblog import fetch_lifts
 from lift_vertical.my_laps import MyLaps, liftblog_index, summarize
 from lift_vertical.routes import RouteCache, run_route_updates
@@ -150,19 +150,22 @@ async def powder_heatmap(response: Response, resort: str = "Big Sky", min_snow: 
 
 async def load_gpx_days(folder: Path | None = None) -> None:
     """Use the ski days from GPX files recorded with Slopes for the lap times, heatmaps and ways
-    down: import the folder's new files into the database (gpx_days), then load every stored day.
-    Without a database, the folder's files are analysed at each start instead."""
+    down: import the files in the folder's new/ subfolder into the database (gpx_days) and move them
+    up into the folder, then load every stored day. Without a database, every file in the folder
+    and new/ is analysed at each start instead (and nothing is moved)."""
     folder = folder or Path(os.environ.get("GPX_DIR") or DEFAULT_DIR)
     store = GpxDays.from_env()
     snow_history.store = postgres_days()  # new snow already saved, through the connection pool
     try:
         if store:
-            if folder.is_dir():
-                new = await asyncio.to_thread(import_folder, folder, store)
-                log.info("Imported %d new GPX ski days from %s", len(new), folder)
+            new = await asyncio.to_thread(import_new, folder, store)
+            log.info("Imported %d new GPX ski days from %s", len(new), folder / NEW_FOLDER)
             days = await asyncio.to_thread(store.load)
         else:
-            days = await asyncio.to_thread(import_folder, folder, None) if folder.is_dir() else {}
+            days = {}
+            for place in (folder, folder / NEW_FOLDER):
+                if place.is_dir():
+                    days |= await asyncio.to_thread(import_folder, place, None)
     except Exception:  # noqa: BLE001 - the rest of the ski page still works without them
         log.exception("Couldn't load the GPX ski days")
         return

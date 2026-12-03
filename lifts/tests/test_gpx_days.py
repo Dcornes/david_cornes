@@ -7,7 +7,8 @@ from pathlib import Path
 import pytest
 
 from lift_vertical.aerialways import Aerialway
-from lift_vertical.gpx_days import analyse, bundled_lifts, file_hash, import_folder, pack_heat, parse_gpx, unpack_heat
+from lift_vertical.gpx_days import (analyse, bundled_lifts, file_hash, import_folder, import_new, pack_heat, parse_gpx,
+                                   unpack_heat)
 from lift_vertical.track import Track
 
 NORTH_PER_M = 1 / 110_540
@@ -140,3 +141,43 @@ def test_heat_grids_pack_small_and_come_back_the_same() -> None:
     assert unpack_heat(pack_heat([])) == []
     with pytest.raises(ValueError):
         unpack_heat(b"\x00 not packed")
+
+
+def test_new_files_are_imported_from_new_and_moved_up_and_old_ones_arent_read(tmp_path: Path, monkeypatch) -> None:
+    from lift_vertical import gpx_days
+
+    inbox = tmp_path / "new"
+    inbox.mkdir()
+    (tmp_path / "old.gpx").write_text(gpx(made_up_day(), EVENING), encoding="utf-8")
+    (inbox / "day 1.gpx").write_text(gpx(made_up_day(), EVENING + timedelta(days=1)), encoding="utf-8")
+    (inbox / "old.gpx").write_text(gpx(made_up_day(), EVENING + timedelta(days=2)), encoding="utf-8")  # same name, another day
+    (tmp_path / "copy.gpx").write_text(gpx(made_up_day(), EVENING + timedelta(days=3)), encoding="utf-8")
+    (inbox / "copy.gpx").write_text(gpx(made_up_day(), EVENING + timedelta(days=3)), encoding="utf-8")  # already there
+    (inbox / "broken.gpx").write_text("not a gpx file", encoding="utf-8")
+    store = Store({file_hash((tmp_path / "copy.gpx").read_bytes())})
+    read = []
+    real = Path.read_bytes
+    monkeypatch.setattr(Path, "read_bytes", lambda self: read.append(self.parent.name) or real(self))
+
+    new = import_new(tmp_path, store, lifts=LIFTS)
+    assert len(new) == 2 and sorted(d.date for d in new.values()) == ["2025-02-01", "2025-02-02"]
+    assert set(read[:4]) == {"new"}  # the import only read new/ (the rest is checking names when moving)
+    assert sorted(f.name for f in inbox.iterdir()) == ["broken.gpx"]  # unreadable: left to look at
+    assert sorted(f.name for f in tmp_path.glob("*.gpx")) == ["copy.gpx", "day 1.gpx", "old (2).gpx", "old.gpx"]
+    assert import_new(tmp_path, store, lifts=LIFTS) == {}
+    assert import_new(tmp_path / "missing", store, lifts=LIFTS) == {}  # no new/ folder: nothing to do
+
+
+def test_nothing_is_moved_if_saving_fails(tmp_path: Path) -> None:
+    class Broken(Store):
+        def save(self, days):
+            raise ConnectionError
+
+    inbox = tmp_path / "new"
+    inbox.mkdir()
+    (inbox / "a.gpx").write_text(gpx(made_up_day(), EVENING), encoding="utf-8")
+    try:
+        import_new(tmp_path, Broken(), lifts=LIFTS)
+    except ConnectionError:
+        pass
+    assert (inbox / "a.gpx").exists() and not (tmp_path / "a.gpx").exists()
