@@ -44,6 +44,7 @@
     } @else {
       <p class="muted note">
         Lifts and runs from OpenStreetMap on 3D terrain. I don't have GPS tracks from here yet, so there's no heat map.
+        <app-osm-credit />.
       </p>
     }
     }
@@ -185,7 +186,7 @@
       @if (heat()?.days_unknown_snow) {
         {{ heat()!.days_unknown_snow }} day(s) had no snow reading and are left out.
       }
-      Only totals over the chosen days are published, never single tracks or dates. Map data © OpenStreetMap contributors; snow data USDA
+      Only totals over the chosen days are published, never single tracks or dates. <app-osm-credit />; snow data USDA
       NRCS SNOTEL.
     </p>
     }

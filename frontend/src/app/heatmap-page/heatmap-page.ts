@@ -2,6 +2,7 @@ import { DecimalPipe } from '@angular/common';
 import { Component, computed, DestroyRef, inject, input, OnInit, signal } from '@angular/core';
 import { RouterLink } from '@angular/router';
 import { SiteNav } from '../site-nav/site-nav';
+import { OsmCredit } from '../shared/osm-credit';
 import { BestLap, DIFFICULTY_LABELS, HEAT_STOPS, heatBin, HeatGrid, LatLon, RunHeatmap, RunShape } from './run-heatmap';
 
 /** What /api/lifts/heatmap/runs returns: a resort's runs and lifts (OpenStreetMap). */
@@ -58,7 +59,7 @@ export const DEFAULT_MIN_SNOW = 8; // inches
 export const HEATMAP_RESORTS = ['Big Sky', 'Bridger Bowl'];
 
 @Component({
-  imports: [DecimalPipe, RouterLink, RunHeatmap, SiteNav],
+  imports: [DecimalPipe, OsmCredit, RouterLink, RunHeatmap, SiteNav],
   selector: 'app-heatmap-page',
   styleUrl: './heatmap-page.css',
   templateUrl: './heatmap-page.html',

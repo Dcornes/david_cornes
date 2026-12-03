@@ -1,6 +1,7 @@
 import { Component, computed, input, signal } from '@angular/core';
 import { RouterLink } from '@angular/router';
 import { HeatmapPage } from '../heatmap-page/heatmap-page';
+import { OsmCredit } from '../shared/osm-credit';
 import type { SkiResort } from './ski-page';
 
 /**
@@ -10,7 +11,7 @@ import type { SkiResort } from './ski-page';
  * run table is on the resort's own page.
  */
 @Component({
-  imports: [HeatmapPage, RouterLink],
+  imports: [HeatmapPage, OsmCredit, RouterLink],
   selector: 'app-all-heatmaps',
   styles: `
     h2,
@@ -123,8 +124,7 @@ import type { SkiResort } from './ski-page';
     }
     <p class="muted footer">
       The heat map sums every pass through each 10 m square over those days, lift rides included. Only totals are
-      published, never single tracks or dates. Each resort's own page says where its snow figures come from. Map data ©
-      OpenStreetMap contributors.
+      published, never single tracks or dates. Each resort's own page says where its snow figures come from. <app-osm-credit />.
     </p>
   `,
 })

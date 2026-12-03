@@ -2,6 +2,7 @@ import { DecimalPipe } from '@angular/common';
 import { Component, computed, DestroyRef, effect, inject, input, OnInit, output, signal } from '@angular/core';
 import { RouterLink } from '@angular/router';
 import { SiteNav } from '../site-nav/site-nav';
+import { OsmCredit } from '../shared/osm-credit';
 import { BestLap, FocusPiece, LatLon, RunHeatmap } from '../heatmap-page/run-heatmap';
 
 export interface Lift {
@@ -160,7 +161,7 @@ export function myExtraMinutes(mine: MyLaps | null, lifts: Lift[]): number | nul
 }
 
 @Component({
-  imports: [DecimalPipe, RouterLink, RunHeatmap, SiteNav],
+  imports: [DecimalPipe, OsmCredit, RouterLink, RunHeatmap, SiteNav],
   selector: 'app-lifts-page',
   styleUrl: './lifts-page.css',
   templateUrl: './lifts-page.html',
