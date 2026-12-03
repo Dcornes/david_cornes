@@ -1,7 +1,6 @@
 import { TestBed } from '@angular/core/testing';
 import { provideRouter, Route, Router, Routes } from '@angular/router';
 import { routes } from './app.routes';
-import { LOCAL_PAGES, LOCAL_ROUTES } from './local-pages';
 import { forgetPages, ifOn, loadPages, pageMode, projectLinks } from './pages';
 
 /** Pretend the backend says this about the pages (or fails). */
@@ -44,9 +43,12 @@ describe('The project pages', () => {
     });
   }
 
-  it('leave Ski Stats out of the normal build', () => {
-    expect(LOCAL_ROUTES).toEqual([]);
-    expect(LOCAL_PAGES).toEqual([]);
+  it('include Ski Stats in the normal build, open while it is live', async () => {
+    backendSays({ ski: 'live' });
+    expect(await goTo('/ski/big-sky/map')).toEqual(['/ski/big-sky/map', 'Ski Stats · David Cornes']);
+    expect((await goTo('/heatmap'))[0]).toBe('/ski/big-sky/map');
+    backendSays({});
+    expect((await goTo('/ski'))[0]).toBe('/');
   });
 
   /** Where the app's routes (with stand-in pages) take a URL, and the tab's title. */
@@ -65,7 +67,7 @@ describe('The project pages', () => {
   it('only open while on, titled for how', async () => {
     backendSays({ markets: 'simulated', predictions: 'live' });
     expect(await goTo('/markets')).toEqual(['/markets', 'Markets (simulated) · David Cornes']);
-    expect(await goTo('/predictions')).toEqual(['/predictions', 'Prediction markets (local) · David Cornes']);
+    expect(await goTo('/predictions')).toEqual(['/predictions', 'Prediction markets · David Cornes']);
 
     backendSays({});
     expect((await goTo('/markets'))[0]).toBe('/');

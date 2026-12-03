@@ -4,9 +4,8 @@ import { Route, Routes } from '@angular/router';
 /**
  * Which project pages are on, and how: each has its own setting on the backend (MARKETS_PAGE,
  * PREDICTIONS_PAGE and SKI_PAGE, see backend/app/main.py), and the site asks once as it loads.
- * - simulated: made-up prices worked out in the browser, from made-up exchanges (the only way
- *   they can be on the live site);
- * - live: real prices from the backend, only when running the site on your own computer.
+ * - simulated: made-up prices worked out in the browser, from made-up exchanges;
+ * - live: real data from the backend.
  * A page that isn't listed is off: its links are hidden and its address goes home.
  */
 export type PageMode = 'simulated' | 'live';
@@ -57,14 +56,9 @@ export function ifOn(page: string, routes: Routes): Routes {
         : {
             ...route,
             canMatch: [() => loadPages().then(() => pageMode(page) !== undefined)],
-            title: () => loadPages().then(() => `${NAMES[page][pageMode(page) ?? 'live']}${local(page)} · David Cornes`),
+            title: () => loadPages().then(() => `${NAMES[page][pageMode(page) ?? 'live']} · David Cornes`),
           },
   );
-}
-
-/** "(local)" in the tab's title for a live page, since those only run on your own computer. */
-function local(page: string): string {
-  return pageMode(page) === 'live' ? ' (local)' : '';
 }
 
 /** The Projects menu's links: the pages that are on, of those this build has. */

@@ -2,11 +2,11 @@ import { Routes } from '@angular/router';
 import { ifOn } from './pages';
 
 /**
- * Replaces local-pages.ts in `npm run build:local`. Don't deploy that build: Ski Stats is off the
- * live site until each data provider's terms are known to allow it. It only has a live mode, which
- * only works on your own computer (SKI_PAGE=live).
+ * Ski Stats, on while SKI_PAGE is "public" (the live site, with the sources switched on there: see
+ * backend/app/ski_sources.py) or "live" (your own computer, every source). The page is lazy-loaded,
+ * so its code (and Mapbox's) is only downloaded when it's opened.
  */
-export const LOCAL_ROUTES: Routes = ifOn('ski', [
+export const SKI_ROUTES: Routes = ifOn('ski', [
   ...['ski', 'ski/:resort', 'ski/:resort/:feature'].map((path) => ({
     path,
     loadComponent: () => import('./ski-page/ski-page').then((m) => m.SkiPage),
@@ -16,5 +16,3 @@ export const LOCAL_ROUTES: Routes = ifOn('ski', [
   { path: 'lifts', redirectTo: 'ski' },
   { path: 'heatmap', redirectTo: 'ski/big-sky/map' },
 ]);
-
-export const LOCAL_PAGES = ['ski'];

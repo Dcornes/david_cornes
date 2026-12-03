@@ -36,9 +36,9 @@ RENDER = {"RENDER": "true"}
     (pages(markets="simulated", predictions="live"), {"markets": "simulated", "predictions": "live"}),
     (pages("simulated", "simulated"), {"markets": "simulated", "predictions": "simulated"}),
     (pages(" Simulated ", "LIVE"), {"markets": "simulated", "predictions": "live"}),  # case and spaces don't matter
-    # Live is never on Render: a live page is off there, not simulated. Simulated is allowed.
-    (pages("live", "live", "live") | RENDER, {}),
-    (pages("simulated", "live", "live") | RENDER, {"markets": "simulated"}),
+    # Both are allowed on Render too.
+    (pages("live", "live", "live") | RENDER, {"markets": "live", "predictions": "live", "ski": "live"}),
+    (pages("simulated", "live", "live") | RENDER, {"markets": "simulated", "predictions": "live", "ski": "live"}),
     (pages("simulated", "simulated") | RENDER, {"markets": "simulated", "predictions": "simulated"}),
     # Ski Stats has no simulated mode; and anything else leaves a page off.
     (pages(ski="simulated"), {}),
@@ -86,7 +86,7 @@ def test_the_website_can_ask_how_each_page_is_on() -> None:
     assert client.get("/api/pages").json() == {"markets": "live", "predictions": "live", "ski": "live"}
 
 
-def test_local_pages_dont_check_the_resorts_or_lift_blog(monkeypatch) -> None:
+def test_the_live_ski_page_fetches_its_sources(monkeypatch) -> None:
     from app import lifts, local_pages, predictions, quotes, snow
 
     started = []
@@ -102,9 +102,7 @@ def test_local_pages_dont_check_the_resorts_or_lift_blog(monkeypatch) -> None:
                          (lifts, "load_gpx_days")):
         monkeypatch.setattr(module, name, job(name))
     # Put back afterwards.
-    monkeypatch.setattr(snow.report, "enabled", True)
-    monkeypatch.setattr(lifts.lift_data, "enabled", True)
-    monkeypatch.setattr(lifts.snow_history, "fetching", True)
+    monkeypatch.setattr(snow.report, "enabled", False)
     monkeypatch.setattr(snow, "forecasts_enabled", False)
     monkeypatch.delenv("SNOW_ENABLED", raising=False)
     monkeypatch.delenv("MARKET_DATA_ENABLED", raising=False)
@@ -113,6 +111,6 @@ def test_local_pages_dont_check_the_resorts_or_lift_blog(monkeypatch) -> None:
         await asyncio.gather(*local_pages.start(["markets", "predictions", "ski"]))
 
     asyncio.run(main())
-    assert sorted(started) == ["load_gpx_days", "markets", "predictions"]
-    assert not snow.report.enabled and not lifts.lift_data.enabled and snow.forecasts_enabled
-    assert not lifts.snow_history.fetching  # no SNOTEL or resort requests for the heatmap
+    assert sorted(started) == ["load_gpx_days", "markets", "predictions", "run_routes"]
+    assert snow.report.enabled and lifts.lift_data.enabled and snow.forecasts_enabled
+    assert lifts.snow_history.fetching  # SNOTEL and Bridger Bowl's reports for the heatmap

@@ -36,10 +36,10 @@ Each page has its own setting. Anything other than these values (or no setting) 
 | `PREDICTIONS_PAGE` | `/predictions` | `off`, `simulated` or `live` |
 | `SKI_PAGE` | `/ski` | `off` or `live` |
 
-- **`simulated`**: the website makes up prices at random in the browser (`frontend/src/app/shared/markets/simulation.ts`), for made-up exchanges, assets, games, platforms and fee rates. Nothing comes from or is based on a real market, and the backend imports none of the page's code. The page says it's simulated in its title, badge, a notice at the top, the crossed markets, the charts, the fee table and the footer. This is the only way a project page can be on the live site: set it in Render's Environment settings.
-- **`live`**: real data, from the backend (`backend/app/local_pages.py`). Never on Render, which sets `RENDER`: a live page is off there. Being able to run a page doesn't mean its data providers' terms allow it, so check those first. What each page still uses is at the top of `local_pages.py`; the notes below also cover parts that are turned off, such as the resorts' sites.
+- **`simulated`**: the website makes up prices at random in the browser (`frontend/src/app/shared/markets/simulation.ts`), for made-up exchanges, assets, games, platforms and fee rates. Nothing comes from or is based on a real market, and the backend imports none of the page's code. The page says it's simulated in its title, badge, a notice at the top, the crossed markets, the charts, the fee table and the footer. Set it in Render's Environment settings.
+- **`live`**: real data, from the backend (`backend/app/local_pages.py`), locally or on the live site (set it in Render's Environment settings). What each page uses is at the top of `local_pages.py`.
 
-The normal build (`npm run build`, which Render uses) has the markets and prediction pages; Ski Stats is only in `npm run build:local` (output in `frontend/dist/local`; don't deploy it). Neither needs rebuilding to change a setting, just restarting the backend. Locally:
+The normal build (`npm run build`, which Render uses) has all three pages; `npm run build:local` (output in `frontend/dist/local`) only adds the live pages' screenshots for the home page. Neither needs rebuilding to change a setting, just restarting the backend. Locally:
 
 - `backend-simulated` in `.claude/launch.json` runs the normal build with both pages simulated, like the live site would be.
 - `backend-local-pages` runs the local build with all three set to `"off"`: change the ones you want, then start it (or restart it).

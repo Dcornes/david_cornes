@@ -1,7 +1,7 @@
 import { Routes } from '@angular/router';
-import { LOCAL_ROUTES } from './local-pages';
 import { ifOn } from './pages';
 import { ResumePage } from './resume-page/resume-page';
+import { SKI_ROUTES } from './ski-routes';
 
 export const routes: Routes = [
   { path: '', component: ResumePage, title: 'David Cornes' },
@@ -10,6 +10,6 @@ export const routes: Routes = [
   ...ifOn('predictions', [
     { path: 'predictions', loadComponent: () => import('./predictions-page/predictions-page').then((m) => m.PredictionsPage) },
   ]),
-  ...LOCAL_ROUTES,
+  ...SKI_ROUTES,
   { path: '**', redirectTo: '' },
 ];

@@ -32,15 +32,13 @@ def page_modes() -> dict[str, str]:
     """How each project page is on; pages that are off aren't listed.
 
     - simulated: the website makes up prices from made-up exchanges in the browser. The backend
-      does nothing for it (none of the page's code is imported), so it can be on the live site.
-    - live: real data, from app/local_pages.py. Never on Render (which sets RENDER), since the
-      pages' data providers' terms aren't known to allow it there: a live page is off instead.
+      does nothing for it (none of the page's code is imported).
+    - live: real data, from app/local_pages.py, locally or on the live site.
     """
-    on_render = bool(os.environ.get("RENDER"))
     modes = {}
     for page, setting in PAGE_SETTINGS.items():
         mode = os.environ.get(setting, "").strip().lower()
-        if (mode == "simulated" and page in SIMULATED_PAGES) or (mode == "live" and not on_render):
+        if (mode == "simulated" and page in SIMULATED_PAGES) or mode == "live":
             modes[page] = mode
     return modes
 
