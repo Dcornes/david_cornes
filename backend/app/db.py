@@ -1,11 +1,18 @@
 """The database connection (SQLAlchemy, from DATABASE_URL) and migrations (Alembic)."""
 
+import contextlib
 import functools
 import logging
 import os
 from pathlib import Path
 
+from collections.abc import Iterator
+from typing import TYPE_CHECKING
+
 from sqlalchemy import Engine, create_engine
+
+if TYPE_CHECKING:  # imported only when used: the live site's app doesn't load the pages' code
+    from lift_vertical.day_store import PostgresDays
 
 log = logging.getLogger(__name__)
 
@@ -36,7 +43,32 @@ def database_url() -> str | None:
 @functools.cache
 def engine() -> Engine | None:
     url = database_url()
-    return create_engine(url, pool_pre_ping=True, pool_size=2, max_overflow=2) if url else None
+    # Up to 5 connections, shared by the markets' chart history, the exchanges list, the snow
+    # pages' saved copies and the snow history.
+    return create_engine(url, pool_pre_ping=True, pool_size=3, max_overflow=2) if url else None
+
+
+@contextlib.contextmanager
+def pooled_connection() -> Iterator:
+    """A psycopg connection borrowed from the engine's pool, instead of a new one each time (a new
+    connection to Neon costs a TCP, TLS and login round trip, or longer if it has to wake up).
+    Commits at the end (rolls back on an error) and goes back to the pool."""
+    connection = engine().raw_connection()
+    try:
+        yield connection.driver_connection
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()  # back to the pool
+
+
+def postgres_days() -> "PostgresDays | None":
+    """The snow and cached-response tables, through the connection pool; None without DATABASE_URL."""
+    from lift_vertical.day_store import PostgresDays
+
+    return PostgresDays(database_url(), connect=pooled_connection) if engine() is not None else None
 
 
 def migrate() -> None:

@@ -13,6 +13,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.db import migrate, use_dev_database
 from app.history_store import clear_old_prices
+from app.http_clients import close_clients
 
 # Local secrets (e.g. the database) from backend/.env; on Render they come from the environment.
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
@@ -65,6 +66,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     for task in tasks:
         task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
+    await close_clients()
 
 
 app = FastAPI(title="API", lifespan=lifespan)

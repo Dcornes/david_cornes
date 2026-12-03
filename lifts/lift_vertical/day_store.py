@@ -9,6 +9,7 @@ publishes totals over many days.
 
 import json
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from .laps import Lap, Ride
@@ -34,10 +35,15 @@ ON CONFLICT (resort, day, window_hours) DO UPDATE SET new_snow_in = EXCLUDED.new
 """
 
 class PostgresDays:
-    """Loads and saves daily new snow and cached responses. Calls block; run them with asyncio.to_thread."""
+    """Loads and saves daily new snow and cached responses. Calls block; run them with asyncio.to_thread.
 
-    def __init__(self, url: str) -> None:
+    `connect`, if given, returns a connection to use as a context manager that commits at the end
+    (the website passes one that borrows from its connection pool); otherwise each call opens its
+    own connection to `url`."""
+
+    def __init__(self, url: str, connect: Callable | None = None) -> None:
         self.url = url
+        self.connect = connect
 
     @classmethod
     def from_env(cls) -> "PostgresDays | None":
@@ -45,6 +51,8 @@ class PostgresDays:
         return cls(url) if url else None
 
     def _connect(self):
+        if self.connect is not None:
+            return self.connect()
         import psycopg  # only needed when a database is configured
 
         return psycopg.connect(self.url, connect_timeout=15)

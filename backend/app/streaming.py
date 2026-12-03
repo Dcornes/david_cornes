@@ -14,6 +14,7 @@ import json
 import logging
 import math
 import time
+from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -49,12 +50,14 @@ class PriceHistory:
     def __init__(self, seconds: float = HISTORY_SECONDS, sample: float = HISTORY_SAMPLE_SECONDS,
                  clock: Callable[[], float] = time.time) -> None:
         self.seconds, self.sample, self.clock = seconds, sample, clock
-        self.points: dict[str, list[list]] = {}  # symbol -> [[time ms, {exchange: [bid, ask]}], ...]
+        # symbol -> [[time ms, {exchange: [bid, ask]}], ...], oldest first. A deque, since the oldest
+        # point is dropped as each new one comes in.
+        self.points: dict[str, deque[list]] = {}
         self.unsaved: list[tuple[str, int, dict]] = []  # (symbol, time ms, quotes) not yet saved (app/history_store.py)
 
     def record(self, snapshot: dict) -> None:
         now = self.clock()
-        points = self.points.setdefault(snapshot["symbol"], [])
+        points = self.points.setdefault(snapshot["symbol"], deque())
         if points and now * 1000 - points[-1][0] < self.sample * 1000:
             return
         quotes = {q["exchange"]: [number(q.get("bid")), number(q.get("ask"))] for q in snapshot.get("exchanges", [])}
@@ -62,7 +65,7 @@ class PriceHistory:
         self.unsaved.append((snapshot["symbol"], int(now * 1000), quotes))
         cutoff = (now - self.seconds) * 1000
         while points and points[0][0] < cutoff:
-            points.pop(0)
+            points.popleft()
         # Samples waiting to be saved expire too, so they can't pile up without a working database.
         while self.unsaved and self.unsaved[0][1] < cutoff:
             self.unsaved.pop(0)
@@ -72,7 +75,7 @@ class PriceHistory:
         cutoff = (self.clock() - self.seconds) * 1000
         removed = False
         for symbol in list(self.points):
-            kept = [p for p in self.points[symbol] if p[0] >= cutoff]
+            kept = deque(p for p in self.points[symbol] if p[0] >= cutoff)
             if len(kept) != len(self.points[symbol]):
                 removed = True
                 self.points[symbol] = kept
@@ -85,7 +88,7 @@ class PriceHistory:
         as they are, so this can be done again later to pick up newly saved ones."""
         for symbol, points in saved.items():
             by_time = {p[0]: p for p in points} | {p[0]: p for p in self.points.get(symbol, [])}
-            self.points[symbol] = [by_time[t] for t in sorted(by_time)]
+            self.points[symbol] = deque(by_time[t] for t in sorted(by_time))
         self.prune()
 
     def take_unsaved(self) -> list[tuple[str, int, dict]]:
@@ -303,7 +306,7 @@ async def event_stream(
     try:
         if source.history:  # the past hour for the charts, once (not part of a resync)
             source.history.prune()
-            yield sse(source.history.points, event="history")
+            yield sse({symbol: list(points) for symbol, points in source.history.points.items()}, event="history")
         for message in source.initial_messages():
             yield message
         while (remaining := deadline - time.monotonic()) > 0:

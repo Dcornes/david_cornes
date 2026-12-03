@@ -6,14 +6,15 @@ restart) and, if it's over an hour old, refreshes it once in the background. So 
 sites are only asked when someone is looking, at most hourly.
 """
 
-import httpx
 from fastapi import APIRouter, HTTPException, Response
 from lift_vertical.heatmap import recent_snowfall
 from snow_report.resorts import RESORTS, SnowCache, update
 
+from app.http_clients import shared_client
 from app.stored import StoredValue
 
 MAX_AGE = 60 * 60
+USER_AGENT = "davidcornes.com snow page"
 cache = SnowCache()
 
 
@@ -22,8 +23,7 @@ async def fetch(previous: dict | None) -> dict | None:
     if previous and not cache.resorts:
         cache.resorts = {r["id"]: r for r in previous["resorts"]}
         cache.fetched_at = previous["fetched_at"]
-    async with httpx.AsyncClient(timeout=20, headers={"User-Agent": "davidcornes.com snow page"}) as client:
-        succeeded = await update(cache, client, RESORTS)
+    succeeded = await update(cache, shared_client(USER_AGENT, 20), RESORTS)
     return cache.latest if succeeded else None
 
 
@@ -41,8 +41,7 @@ _recent: dict[str, StoredValue] = {}
 def recent_for(slug: str) -> StoredValue:
     if slug not in _recent:
         async def fetch(previous: dict | None) -> dict:
-            async with httpx.AsyncClient(timeout=30, headers={"User-Agent": "davidcornes.com snow page"}) as client:
-                return {"resort": slug, **await recent_snowfall(client, NAMES[slug])}
+            return {"resort": slug, **await recent_snowfall(shared_client(USER_AGENT, 30), NAMES[slug])}
 
         _recent[slug] = StoredValue(f"snow_recent:{slug}", RECENT_MAX_AGE, fetch)
         _recent[slug].enabled = report.enabled
@@ -106,10 +105,9 @@ def forecast_for(slug: str) -> StoredValue:
                 "daily": "snowfall_sum,temperature_2m_max,temperature_2m_min", "forecast_days": FORECAST_DAYS + 1,
                 "precipitation_unit": "inch", "temperature_unit": "fahrenheit",
             }
-            async with httpx.AsyncClient(timeout=20, headers={"User-Agent": "davidcornes.com snow page"}) as client:
-                response = await client.get(OPEN_METEO, params=params)
-                response.raise_for_status()
-                return parse_forecast(slug, response.json())
+            response = await shared_client(USER_AGENT, 20).get(OPEN_METEO, params=params)
+            response.raise_for_status()
+            return parse_forecast(slug, response.json())
 
         _forecasts[slug] = StoredValue(f"snow_forecast:{slug}", FORECAST_MAX_AGE, fetch)
         _forecasts[slug].enabled = forecasts_enabled

@@ -13,6 +13,8 @@ from collections.abc import Awaitable, Callable
 
 from lift_vertical.day_store import PostgresDays
 
+from app.db import postgres_days
+
 log = logging.getLogger(__name__)
 
 FIRST_FETCH_WAIT = 30  # seconds a first visitor waits for data before getting "try again"
@@ -33,7 +35,7 @@ class StoredValue:
         self._task: asyncio.Task | None = None
 
     def store(self) -> PostgresDays | None:
-        return PostgresDays.from_env()
+        return postgres_days()  # through the connection pool
 
     async def get(self) -> dict | None:
         if not self._loaded:

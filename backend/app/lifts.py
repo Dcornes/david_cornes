@@ -20,7 +20,6 @@ import httpx
 from fastapi import APIRouter, HTTPException, Query, Response
 from lift_vertical import heatmap
 from lift_vertical.aerialways import RESORT_CENTERS
-from lift_vertical.day_store import PostgresDays
 from lift_vertical.gpx_days import DEFAULT_DIR, GpxDays, import_folder
 from lift_vertical.liftblog import fetch_lifts
 from lift_vertical.my_laps import MyLaps, liftblog_index, summarize
@@ -28,6 +27,8 @@ from lift_vertical.routes import RouteCache, run_route_updates
 from lift_vertical.runs import load_snapshot
 from lift_vertical.skied_routes import with_skied_routes
 
+from app.db import postgres_days
+from app.http_clients import shared_client
 from app.stored import StoredValue
 
 log = logging.getLogger(__name__)
@@ -39,8 +40,7 @@ CACHE_DIR = Path(__file__).resolve().parents[1] / ".cache"
 
 
 async def fetch_lift_data(previous: dict | None) -> dict:
-    async with httpx.AsyncClient(timeout=20) as client:
-        return await fetch_lifts(client)
+    return await fetch_lifts(shared_client(timeout=20))
 
 
 lift_data = StoredValue("liftblog", LIFT_DATA_MAX_AGE, fetch_lift_data)
@@ -133,8 +133,8 @@ async def powder_heatmap(response: Response, resort: str = "Big Sky", min_snow: 
     if not dates:
         raise HTTPException(404, "No ski days with runs yet.")
     try:
-        async with httpx.AsyncClient(headers={"User-Agent": "davidcornes.com snow heatmap"}) as client:
-            await snow_history.ensure(client, resort, dates)  # only fetches dates it hasn't stored
+        # Only fetches dates it hasn't stored. (httpx's default 5 s timeout, as before.)
+        await snow_history.ensure(shared_client("davidcornes.com snow heatmap", 5), resort, dates)
     except httpx.HTTPError as error:
         raise HTTPException(503, f"Couldn't load snow history; try again shortly ({error.__class__.__name__}).")
     # The same answer until a ski day or a snow total is added.
@@ -154,7 +154,7 @@ async def load_gpx_days(folder: Path | None = None) -> None:
     Without a database, the folder's files are analysed at each start instead."""
     folder = folder or Path(os.environ.get("GPX_DIR") or DEFAULT_DIR)
     store = GpxDays.from_env()
-    snow_history.store = PostgresDays.from_env()  # new snow already saved (nothing is fetched locally)
+    snow_history.store = postgres_days()  # new snow already saved, through the connection pool
     try:
         if store:
             if folder.is_dir():

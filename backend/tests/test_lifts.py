@@ -49,7 +49,7 @@ def test_ski_days_come_from_gpx_files(monkeypatch, tmp_path) -> None:
     for i in range(2):
         (tmp_path / f"day {i}.gpx").write_text(gpx(made_up_day(), EVENING.replace(day=10 + i)), encoding="utf-8")
     monkeypatch.setattr(lifts.GpxDays, "from_env", classmethod(lambda cls: None))
-    monkeypatch.setattr(lifts.PostgresDays, "from_env", classmethod(lambda cls: None))
+    monkeypatch.setattr(lifts, "postgres_days", lambda: None)
     monkeypatch.setattr(gpx_days, "bundled_lifts", lambda: LIFTS)  # the made-up lift
     monkeypatch.setattr(lifts, "my_laps", lifts.MyLaps())
     snow = lifts.heatmap.SnowHistory()
