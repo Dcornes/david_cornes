@@ -1,12 +1,13 @@
 """GPX ski days, with made-up tracks (the same made-up lift as test_laps.py, near Bridger Bowl)."""
 
+import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
 from lift_vertical.aerialways import Aerialway
-from lift_vertical.gpx_days import analyse, bundled_lifts, file_hash, import_folder, parse_gpx
+from lift_vertical.gpx_days import analyse, bundled_lifts, file_hash, import_folder, pack_heat, parse_gpx, unpack_heat
 from lift_vertical.strava import Track
 
 NORTH_PER_M = 1 / 110_540
@@ -127,3 +128,15 @@ def test_imports_only_new_files_and_skips_unreadable_ones(tmp_path: Path) -> Non
 def test_without_a_database_every_file_is_analysed(tmp_path: Path) -> None:
     (tmp_path / "a.gpx").write_text(gpx(made_up_day(), EVENING), encoding="utf-8")
     assert len(import_folder(tmp_path, None, lifts=LIFTS)) == 1
+
+
+def test_heat_grids_pack_small_and_come_back_the_same() -> None:
+    heat = analyse(parse_gpx(gpx(made_up_day(), EVENING)), LIFTS).heat
+    packed = pack_heat(heat)
+    assert sorted(unpack_heat(packed)) == sorted(heat)
+    assert len(packed) < len(json.dumps(heat, separators=(",", ":"))) / 4
+    odd = [[-497, 3, 1], [0, 0, 34], [497, -497, 200], [-1, -1, 1]]  # far cells, many passes, any order
+    assert sorted(unpack_heat(pack_heat(odd))) == sorted(odd)
+    assert unpack_heat(pack_heat([])) == []
+    with pytest.raises(ValueError):
+        unpack_heat(b"\x00 not packed")

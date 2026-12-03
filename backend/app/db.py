@@ -12,6 +12,16 @@ log = logging.getLogger(__name__)
 BACKEND = Path(__file__).resolve().parents[1]  # backend/ locally, /app in Docker
 
 
+def use_dev_database() -> None:
+    """Locally, use DATABASE_URL_DEV (backend/.env) when DATABASE_URL isn't set. Never the prod
+    database (DATABASE_URL_PROD): that's only for scripts that copy data to it on purpose. On
+    Render, DATABASE_URL is set in the service's Environment settings."""
+    if not os.environ.get("RENDER") and not os.environ.get("DATABASE_URL", "").strip():
+        dev = os.environ.get("DATABASE_URL_DEV", "").strip()
+        if dev:
+            os.environ["DATABASE_URL"] = dev
+
+
 def database_url() -> str | None:
     """DATABASE_URL in SQLAlchemy's form (with the psycopg driver), or None if it isn't set."""
     url = os.environ.get("DATABASE_URL", "").strip()

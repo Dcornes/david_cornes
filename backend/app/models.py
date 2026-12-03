@@ -4,7 +4,7 @@
 from datetime import date, datetime
 from decimal import Decimal
 
-from sqlalchemy import REAL, BigInteger, Boolean, Date, DateTime, Index, Integer, Numeric, Text, false, func
+from sqlalchemy import REAL, BigInteger, Boolean, Date, DateTime, Index, Integer, LargeBinary, Numeric, Text, false, func
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -30,7 +30,8 @@ class SkiDay(Base):
 
 class GpxDay(Base):
     """A ski day analysed from a GPX file recorded with Slopes (lifts/lift_vertical/gpx_days.py):
-    the same results as a SkiDay, keyed by the file's SHA-256. No GPS points."""
+    the same results as a SkiDay, keyed by the file's SHA-256. No GPS points. The heat grid is
+    packed (lift_vertical.gpx_days.pack_heat; migration 0006)."""
 
     __tablename__ = "gpx_days"
 
@@ -41,7 +42,7 @@ class GpxDay(Base):
     rides: Mapped[list] = mapped_column(JSONB)
     laps: Mapped[list] = mapped_column(JSONB)
     runs: Mapped[dict | None] = mapped_column(JSONB)
-    heat: Mapped[list | None] = mapped_column(JSONB)
+    heat: Mapped[bytes | None] = mapped_column(LargeBinary)
     points: Mapped[int] = mapped_column(Integer)
     analysed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 

@@ -4,11 +4,12 @@ Strava days were, and kept in Postgres (the gpx_days table).
 Each file is one day. It's read, matched to lifts and runs, and boiled down to what the site uses:
 the resort, the lift rides and laps, the runs skied, a 10 m heat grid and the date. The GPS points
 themselves aren't stored: only these results, one row per file, keyed by a hash of its contents
-(so importing again only analyses new or changed files). Lift lines come from the map snapshot
+(so importing again only analyses new or changed files). The heat grid is stored packed
+(pack_heat), about a fifth the size of the same cells as JSON. Lift lines come from the map snapshot
 shipped with the code (data/lift_routes.json, public OpenStreetMap data), so nothing is fetched.
 
 The GPX files stay on your own computer (snow/gpx is ignored by Git). Run from the lifts/
-directory (with DATABASE_URL set, e.g. from backend/.env) to import a folder of them:
+directory (with DATABASE_URL or DATABASE_URL_DEV set, e.g. in backend/.env) to import a folder of them:
 
     python -m lift_vertical.gpx_days ../snow/gpx
 """
@@ -19,6 +20,7 @@ import logging
 import os
 import statistics
 import xml.etree.ElementTree as ET
+import zlib
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
@@ -104,6 +106,49 @@ def analyse(gpx: GpxTrack, lifts: dict[str, list[Aerialway]]) -> SkiDay:
     return SkiDay(resort, rides, laps, gpx.date, runs_skied(track, rides, index) if index else None, resort_heat(track, resort))
 
 
+HEAT_FORMAT = 1  # the first byte of a packed heat grid
+
+
+def _zigzag(v: int) -> int:
+    return (v << 1) ^ (v >> 63)
+
+
+def pack_heat(cells: list[list[int]]) -> bytes:
+    """A day's heat grid ([x, y, passes] per 10 m cell) as compact bytes for the database: the
+    cells sorted, each as varints of its step from the one before (and passes - 1), compressed.
+    The cells' order isn't kept (they're only ever summed)."""
+    out = bytearray()
+    px = py = 0
+    for x, y, n in sorted(cells):
+        for v in (_zigzag(x - px), _zigzag(y - py), n - 1):
+            while v > 0x7F:
+                out.append(v & 0x7F | 0x80)
+                v >>= 7
+            out.append(v)
+        px, py = x, y
+    return bytes([HEAT_FORMAT]) + zlib.compress(bytes(out), 9)
+
+
+def unpack_heat(data: bytes) -> list[list[int]]:
+    if not data or data[0] != HEAT_FORMAT:
+        raise ValueError("not a packed heat grid")
+    raw = zlib.decompress(data[1:])
+    values, v, shift = [], 0, 0
+    for byte in raw:
+        v |= (byte & 0x7F) << shift
+        shift += 7
+        if not byte & 0x80:
+            values.append(v)
+            v = shift = 0
+    cells, px, py = [], 0, 0
+    for i in range(0, len(values) - 2, 3):
+        dx, dy, n = values[i:i + 3]
+        px += (dx >> 1) ^ -(dx & 1)
+        py += (dy >> 1) ^ -(dy & 1)
+        cells.append([px, py, n + 1])
+    return cells
+
+
 def file_hash(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -118,7 +163,7 @@ ON CONFLICT (file_hash) DO UPDATE SET file_name = EXCLUDED.file_name, resort = E
 
 
 class GpxDays:
-    """The gpx_days table (created by the website's migration 0005). Calls block; run them with
+    """The gpx_days table (created by the website's migrations 0005, packed heat since 0006). Calls block; run them with
     asyncio.to_thread. Separate from ski_days, which holds the days analysed from Strava."""
 
     def __init__(self, url: str) -> None:
@@ -127,7 +172,7 @@ class GpxDays:
     @classmethod
     def from_env(cls) -> "GpxDays | None":
         url = os.environ.get("DATABASE_URL", "").strip()
-        return cls(url) if url else None
+        return cls(url) if url else None  # the backend sets it from DATABASE_URL_DEV locally
 
     def _connect(self):
         import psycopg
@@ -144,7 +189,8 @@ class GpxDays:
             cursor.execute("SELECT file_hash, resort, rides, laps, start_date, runs, heat FROM gpx_days")
             return {
                 key: SkiDay(resort, [Ride(**r) for r in rides], [Lap(**lap) for lap in laps],
-                            start_date.isoformat() if start_date else None, runs, heat)
+                            start_date.isoformat() if start_date else None, runs,
+                            None if heat is None else unpack_heat(bytes(heat)))
                 for key, resort, rides, laps, start_date, runs, heat in cursor.fetchall()
             }
 
@@ -155,7 +201,7 @@ class GpxDays:
         rows = [
             (key, name, day.resort, day.date, json.dumps([asdict(r) for r in day.rides]),
              json.dumps([asdict(lap) for lap in day.laps]), None if day.runs is None else json.dumps(day.runs),
-             None if day.heat is None else json.dumps(day.heat, separators=(",", ":")), points)
+             None if day.heat is None else pack_heat(day.heat), points)
             for key, (name, day, points) in days.items()
         ]
         with self._connect() as connection, connection.cursor() as cursor:
@@ -206,10 +252,12 @@ def main() -> None:
     parser.add_argument("--env", type=Path, default=Path(__file__).resolve().parents[2] / "backend" / ".env")
     args = parser.parse_args()
     load_dotenv(args.env)
+    if not os.environ.get("DATABASE_URL") and os.environ.get("DATABASE_URL_DEV"):
+        os.environ["DATABASE_URL"] = os.environ["DATABASE_URL_DEV"]  # the dev database, never prod
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     store = GpxDays.from_env()
     if store is None:
-        raise SystemExit("Set DATABASE_URL first (see backend/.env).")
+        raise SystemExit("Set DATABASE_URL_DEV first (see backend/.env).")
     new = import_folder(args.folder, store)
     days = store.load()
     print(f"Imported {len(new)} new GPX days; {len(days)} in the database, "

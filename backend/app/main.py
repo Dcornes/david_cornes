@@ -11,11 +11,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from app.db import migrate
+from app.db import migrate, use_dev_database
 from app.history_store import clear_old_prices
 
 # Local secrets (e.g. Strava) from backend/.env; on Render they come from the environment.
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+use_dev_database()  # DATABASE_URL_DEV locally, unless DATABASE_URL is set
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)
