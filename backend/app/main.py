@@ -14,7 +14,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from app.db import migrate, use_dev_database
 from app.history_store import clear_old_prices
 
-# Local secrets (e.g. Strava) from backend/.env; on Render they come from the environment.
+# Local secrets (e.g. the database) from backend/.env; on Render they come from the environment.
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 use_dev_database()  # DATABASE_URL_DEV locally, unless DATABASE_URL is set
 

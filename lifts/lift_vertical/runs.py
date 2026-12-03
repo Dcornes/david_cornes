@@ -17,7 +17,7 @@ from pathlib import Path
 
 from .aerialways import RESORT_BOX, RESORT_CENTERS, overpass
 from .laps import Projector, Ride
-from .strava import Track
+from .track import Track
 
 SNAPSHOT = Path(__file__).resolve().parent / "data" / "pistes.json"
 RUN_M = 30  # how far from a run's line a GPS point can be and still be on it
@@ -169,7 +169,7 @@ MAX_GAP_S = 60
 def heat_cells(track: Track, center: tuple[float, float], box_m: float) -> list[list[int]]:
     """Where you went, as [x, y, passes] per HEAT_CELL_M grid cell (x east, y north, from the
     resort center), within box_m of it. The track is drawn cell by cell between GPS points, and
-    a cell counts once each time you pass through it. Lift rides are included, as on Strava."""
+    a cell counts once each time you pass through it. Lift rides are included."""
     project = Projector(*center)
     passes: dict[tuple[int, int], int] = defaultdict(int)
     previous_cell, previous = None, None

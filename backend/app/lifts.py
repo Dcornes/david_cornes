@@ -4,8 +4,7 @@ The fetching lives in lifts/lift_vertical (installed like snow/snow_report). To 
 other sites (and CPU) down, everything is cached:
 - Lift Blog data: fetched when asked for and over a week old, kept in the database.
 - Your ski days: from GPX files recorded with Slopes (load_gpx_days), kept in the database.
-  (The Strava code is still here, but isn't used: see local_pages.py.)
-- Lift and run maps: shipped with the code; OpenStreetMap is asked monthly, or after new ski days.
+- Lift and run maps: shipped with the code; OpenStreetMap is asked monthly.
 - Heatmaps: worked out once per resort and snow threshold until the data changes.
 - Ways down I've skied (for lifts the run map can't route): worked out once until the maps or days change.
 Responses also tell browsers how long they can reuse them.
@@ -24,7 +23,7 @@ from lift_vertical.aerialways import RESORT_CENTERS
 from lift_vertical.day_store import PostgresDays
 from lift_vertical.gpx_days import DEFAULT_DIR, GpxDays, import_folder
 from lift_vertical.liftblog import fetch_lifts
-from lift_vertical.my_laps import DEFAULT_CACHE, MyLapsCache, liftblog_index, run_my_laps_updates, summarize
+from lift_vertical.my_laps import MyLaps, liftblog_index, summarize
 from lift_vertical.routes import RouteCache, run_route_updates
 from lift_vertical.runs import load_snapshot
 from lift_vertical.skied_routes import with_skied_routes
@@ -34,9 +33,9 @@ from app.stored import StoredValue
 log = logging.getLogger(__name__)
 
 LIFT_DATA_MAX_AGE = 7 * 24 * 60 * 60  # lift specs change maybe once a season
-STRAVA_CHECK_SECONDS = 24 * 60 * 60
 MAP_REFRESH_SECONDS = 30 * 24 * 60 * 60
 DAY = 24 * 60 * 60
+CACHE_DIR = Path(__file__).resolve().parents[1] / ".cache"
 
 
 async def fetch_lift_data(previous: dict | None) -> dict:
@@ -45,12 +44,9 @@ async def fetch_lift_data(previous: dict | None) -> dict:
 
 
 lift_data = StoredValue("liftblog", LIFT_DATA_MAX_AGE, fetch_lift_data)
-# Empty on purpose: giving it the saved file (DEFAULT_CACHE) would load my analysed Strava days as
-# soon as this is imported. Strava isn't used: load_gpx_days fills it from GPX files instead.
-my_laps = MyLapsCache()
+my_laps = MyLaps()  # filled from the GPX days by load_gpx_days
 
-routes = RouteCache(DEFAULT_CACHE.parent / "lift_routes.json")  # saved lift and run maps (public OSM data)
-route_refresh = asyncio.Event()  # set when new Strava ski days arrive, to refresh the maps early
+routes = RouteCache(CACHE_DIR / "lift_routes.json")  # saved lift and run maps (public OSM data)
 
 router = APIRouter(prefix="/api/lifts", tags=["lifts"])
 
@@ -71,7 +67,7 @@ async def lift_vertical(response: Response) -> dict:
 
 @router.get("/mine")
 def my_lap_times(response: Response) -> dict:
-    """Per-lift medians of your real rides and laps (from Strava). Totals only: no tracks or dates."""
+    """Per-lift medians of my real rides and laps (from my GPX days). Totals only: no tracks or dates."""
     if my_laps.latest is None:
         raise HTTPException(404, "No lap times yet.")
     cacheable(response, 3600)
@@ -155,7 +151,7 @@ async def powder_heatmap(response: Response, resort: str = "Big Sky", min_snow: 
 async def load_gpx_days(folder: Path | None = None) -> None:
     """Use the ski days from GPX files recorded with Slopes for the lap times, heatmaps and ways
     down: import the folder's new files into the database (gpx_days), then load every stored day.
-    Without a database, the folder's files are analysed at each start instead. Strava isn't used."""
+    Without a database, the folder's files are analysed at each start instead."""
     folder = folder or Path(os.environ.get("GPX_DIR") or DEFAULT_DIR)
     store = GpxDays.from_env()
     snow_history.store = PostgresDays.from_env()  # new snow already saved (nothing is fetched locally)
@@ -175,14 +171,6 @@ async def load_gpx_days(folder: Path | None = None) -> None:
     log.info("Using %d GPX ski days (%d with lift rides)", len(days), sum(1 for d in days.values() if d.rides))
 
 
-async def run_my_laps() -> None:
-    my_laps.store = PostgresDays.from_env()  # read here: backend/.env is loaded after this module
-    snow_history.store = my_laps.store  # daily new snow is kept in the same database
-    await lift_data.get()  # Lift Blog names, for matching lifts (from the database when cached)
-    await run_my_laps_updates(my_laps, lambda: lift_data.data, refresh=STRAVA_CHECK_SECONDS,
-                              on_new_days=lambda count: route_refresh.set())
-
-
 async def run_routes() -> None:
-    # Starts from the shipped snapshot (or saved maps), refreshes monthly, and sooner on new Strava days.
-    await run_route_updates(routes, refresh=MAP_REFRESH_SECONDS, wake=route_refresh)
+    # Starts from the shipped snapshot (or saved maps), and refreshes monthly.
+    await run_route_updates(routes, refresh=MAP_REFRESH_SECONDS)

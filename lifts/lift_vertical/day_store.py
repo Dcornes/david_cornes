@@ -1,16 +1,15 @@
-"""Analysed ski days, and keeping them in Postgres so they survive deploys (Render's disk is
-wiped on each one).
+"""An analysed ski day (SkiDay), and the Postgres tables for daily new snow and cached responses,
+so they survive deploys (Render's disk is wiped on each one). Set DATABASE_URL to use them.
 
-Set DATABASE_URL (e.g. a Neon connection string) to use it. Each row is one Strava activity:
-the resort, the lift rides and laps found in it, the runs skied (OpenStreetMap way id ->
-descents), where you went as a 10 m grid of cells around the resort (no raw GPS points or
-times), and the date. Dates and single days stay in the database; the site only publishes
-totals over many days.
+A day has the resort, the lift rides and laps found in it, the runs skied (OpenStreetMap way id ->
+descents), where I went as a 10 m grid of cells around the resort (no raw GPS points or times), and
+the date. The days themselves are kept in the gpx_days table (gpx_days.py). The site only
+publishes totals over many days.
 """
 
 import json
 import os
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 
 from .laps import Lap, Ride
 
@@ -24,21 +23,8 @@ class SkiDay:
     runs: dict[str, int] | None = None  # OSM piste way id -> descents on it; None until worked out
     heat: list[list[int]] | None = None  # [x, y, passes] per 10 m grid cell around the resort; None until worked out
 
-    def to_json(self) -> dict:
-        return {"resort": self.resort, "rides": [asdict(r) for r in self.rides], "laps": [asdict(lap) for lap in self.laps],
-                "date": self.date, "runs": self.runs, "heat": self.heat}
 
-    @classmethod
-    def from_json(cls, data: dict) -> "SkiDay":
-        return cls(data["resort"], [Ride(**r) for r in data["rides"]], [Lap(**lap) for lap in data["laps"]],
-                   data.get("date"), data.get("runs"), data.get("heat"))
-
-    def richness(self) -> int:
-        """How much is known, to keep the fuller copy when two disagree."""
-        return (self.date is not None) + (self.runs is not None) + (self.heat is not None)
-
-
-# The tables (ski_days, snow_days, cache_entries) are created and changed by the website's
+# The tables (snow_days, cache_entries) are created and changed by the website's
 # database migrations (backend/migrations), which run when the backend starts.
 
 SNOW_UPSERT = """
@@ -47,17 +33,8 @@ ON CONFLICT (resort, day, window_hours) DO UPDATE SET new_snow_in = EXCLUDED.new
     station = EXCLUDED.station, fetched_at = now()
 """
 
-UPSERT = """
-INSERT INTO ski_days (activity_id, resort, rides, laps, start_date, runs, heat) VALUES (%s, %s, %s, %s, %s, %s, %s)
-ON CONFLICT (activity_id) DO UPDATE SET resort = EXCLUDED.resort, rides = EXCLUDED.rides, laps = EXCLUDED.laps,
-    start_date = COALESCE(EXCLUDED.start_date, ski_days.start_date), runs = COALESCE(EXCLUDED.runs, ski_days.runs),
-    heat = COALESCE(EXCLUDED.heat, ski_days.heat),
-    analysed_at = now()
-"""
-
-
 class PostgresDays:
-    """Loads and saves analysed days. Calls block; run them with asyncio.to_thread."""
+    """Loads and saves daily new snow and cached responses. Calls block; run them with asyncio.to_thread."""
 
     def __init__(self, url: str) -> None:
         self.url = url
@@ -71,28 +48,6 @@ class PostgresDays:
         import psycopg  # only needed when a database is configured
 
         return psycopg.connect(self.url, connect_timeout=15)
-
-    def load(self) -> dict[int, SkiDay]:
-        with self._connect() as connection, connection.cursor() as cursor:
-            cursor.execute("SELECT activity_id, resort, rides, laps, start_date, runs, heat FROM ski_days")
-            return {
-                activity_id: SkiDay(resort, [Ride(**r) for r in rides], [Lap(**lap) for lap in laps],
-                                    start_date.isoformat() if start_date else None, runs, heat)
-                for activity_id, resort, rides, laps, start_date, runs, heat in cursor.fetchall()
-            }
-
-    def save(self, days: dict[int, SkiDay]) -> None:
-        """Insert or replace these days (a missing date or runs never erases a stored one)."""
-        if not days:
-            return
-        rows = [
-            (activity_id, day.resort, json.dumps([asdict(r) for r in day.rides]), json.dumps([asdict(lap) for lap in day.laps]),
-             day.date, None if day.runs is None else json.dumps(day.runs),
-             None if day.heat is None else json.dumps(day.heat, separators=(",", ":")))
-            for activity_id, day in days.items()
-        ]
-        with self._connect() as connection, connection.cursor() as cursor:
-            cursor.executemany(UPSERT, rows)
 
     def load_entry(self, key: str) -> tuple[dict, float] | None:
         """A cached response and when it was saved (Unix time), or None."""

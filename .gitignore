@@ -18,7 +18,7 @@ Thumbs.db
 #keys
 .env
 
-# Local caches (e.g. analysed Strava ski days)
+# Local caches (e.g. saved lift maps)
 .cache/
 
 

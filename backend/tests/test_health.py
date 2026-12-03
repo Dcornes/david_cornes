@@ -86,7 +86,7 @@ def test_the_website_can_ask_how_each_page_is_on() -> None:
     assert client.get("/api/pages").json() == {"markets": "live", "predictions": "live", "ski": "live"}
 
 
-def test_local_pages_never_start_strava_or_check_the_resorts_or_lift_blog(monkeypatch) -> None:
+def test_local_pages_dont_check_the_resorts_or_lift_blog(monkeypatch) -> None:
     from app import lifts, local_pages, predictions, quotes, snow
 
     started = []
@@ -98,7 +98,7 @@ def test_local_pages_never_start_strava_or_check_the_resorts_or_lift_blog(monkey
 
     monkeypatch.setattr(local_pages, "run_while_watched", job("predictions"))
     monkeypatch.setattr(quotes, "run_market_data_on_demand", job("markets"))
-    for module, name in ((lifts, "run_my_laps"), (lifts, "run_routes"), (predictions, "run_predictions"),
+    for module, name in ((lifts, "run_routes"), (predictions, "run_predictions"),
                          (lifts, "load_gpx_days")):
         monkeypatch.setattr(module, name, job(name))
     # Put back afterwards.
@@ -113,31 +113,6 @@ def test_local_pages_never_start_strava_or_check_the_resorts_or_lift_blog(monkey
         await asyncio.gather(*local_pages.start(["markets", "predictions", "ski"]))
 
     asyncio.run(main())
-    assert sorted(started) == ["load_gpx_days", "markets", "predictions"]  # GPX days, not Strava
+    assert sorted(started) == ["load_gpx_days", "markets", "predictions"]
     assert not snow.report.enabled and not lifts.lift_data.enabled and snow.forecasts_enabled
     assert not lifts.snow_history.fetching  # no SNOTEL or resort requests for the heatmap
-
-
-def test_local_pages_dont_load_saved_strava_days(tmp_path) -> None:
-    """Even with a saved file (here a made-up one), which used to load as soon as app.lifts was imported."""
-    code = """
-import json, os
-from pathlib import Path
-from lift_vertical import my_laps
-opened = []
-real = Path.read_text
-def read_text(self, *args, **kwargs):
-    if self.name == "saved_days.json":
-        opened.append(str(self))
-    return real(self, *args, **kwargs)
-Path.read_text = read_text
-saved = Path(os.environ["LAP_CACHE_FILE"])
-my_laps.DEFAULT_CACHE = saved
-from app import local_pages, lifts
-print(json.dumps([lifts.my_laps.days, lifts.my_laps.latest, lifts.my_laps.file, opened]))
-"""
-    saved = tmp_path / "saved_days.json"
-    saved.write_text("{}", encoding="utf-8")
-    env = {**os.environ, "SKI_PAGE": "live", "LAP_CACHE_FILE": str(saved)}
-    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, env=env)
-    assert json.loads(result.stdout) == [{}, None, None, []]

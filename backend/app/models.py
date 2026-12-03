@@ -4,7 +4,7 @@
 from datetime import date, datetime
 from decimal import Decimal
 
-from sqlalchemy import REAL, BigInteger, Boolean, Date, DateTime, Index, Integer, LargeBinary, Numeric, Text, false, func
+from sqlalchemy import REAL, Boolean, Date, DateTime, Index, Integer, LargeBinary, Numeric, Text, false, func
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -13,24 +13,9 @@ class Base(DeclarativeBase):
     pass
 
 
-class SkiDay(Base):
-    """An analysed Strava ski day: rides and laps, and the runs skied and heat (lifts/lift_vertical)."""
-
-    __tablename__ = "ski_days"
-
-    activity_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
-    resort: Mapped[str | None] = mapped_column(Text)
-    rides: Mapped[list] = mapped_column(JSONB)
-    laps: Mapped[list] = mapped_column(JSONB)
-    analysed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    start_date: Mapped[date | None] = mapped_column(Date)
-    runs: Mapped[dict | None] = mapped_column(JSONB)
-    heat: Mapped[list | None] = mapped_column(JSONB)
-
-
 class GpxDay(Base):
     """A ski day analysed from a GPX file recorded with Slopes (lifts/lift_vertical/gpx_days.py):
-    the same results as a SkiDay, keyed by the file's SHA-256. No GPS points. The heat grid is
+    rides, laps, runs skied and heat, keyed by the file's SHA-256. No GPS points. The heat grid is
     packed (lift_vertical.gpx_days.pack_heat; migration 0006)."""
 
     __tablename__ = "gpx_days"

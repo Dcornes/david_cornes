@@ -101,7 +101,7 @@ def test_shipped_snapshot_has_every_resort() -> None:
     assert cache.latest["failed"] == []
 
 
-def test_new_strava_days_wake_the_refresh_early(monkeypatch) -> None:
+def test_waking_refreshes_early(monkeypatch) -> None:
     import asyncio
     import time
 
@@ -120,7 +120,7 @@ def test_new_strava_days_wake_the_refresh_early(monkeypatch) -> None:
         task = asyncio.create_task(routes.run_route_updates(cache, refresh=3600, wake=wake))
         await asyncio.sleep(0.05)
         assert fetched == []  # fresh, so no refresh yet
-        wake.set()  # new Strava ski days
+        wake.set()
         await asyncio.sleep(0.05)
         task.cancel()
 

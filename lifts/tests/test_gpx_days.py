@@ -8,7 +8,7 @@ import pytest
 
 from lift_vertical.aerialways import Aerialway
 from lift_vertical.gpx_days import analyse, bundled_lifts, file_hash, import_folder, pack_heat, parse_gpx, unpack_heat
-from lift_vertical.strava import Track
+from lift_vertical.track import Track
 
 NORTH_PER_M = 1 / 110_540
 LIFT = Aerialway("Bridger", "chair_lift", (45.80, 45.80 + 1000 * NORTH_PER_M), (-110.90, -110.90))
@@ -72,7 +72,7 @@ def test_leaves_speed_out_unless_every_point_has_one_and_skips_untimed_points() 
     assert parse_gpx('<gpx xmlns="http://www.topografix.com/GPX/1/1"><trk><trkseg/></trk></gpx>') is None
 
 
-def test_finds_the_rides_and_laps_like_a_strava_day() -> None:
+def test_finds_the_rides_laps_runs_and_heat() -> None:
     day = analyse(parse_gpx(gpx(made_up_day(), EVENING)), LIFTS)
     assert day.resort == "Bridger Bowl" and day.date == "2025-01-31"
     assert [r.lift for r in day.rides] == ["Bridger"] * 3

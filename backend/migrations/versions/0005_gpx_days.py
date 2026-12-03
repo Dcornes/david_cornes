@@ -1,6 +1,6 @@
 """gpx_days: ski days analysed from GPX files (recorded with Slopes), one row per file
 
-Kept apart from ski_days, which holds the days analysed from Strava. Like those, a row has what
+Kept apart from ski_days (the days analysed from Strava, dropped in 0007). A row has what
 the site uses (the resort, lift rides, laps, runs skied, a 10 m heat grid and the date), not the
 GPS points. file_hash (SHA-256 of the file) means a file is only analysed again if it changes.
 Filled by lift_vertical.gpx_days (the backend imports new files when SKI_PAGE=live).

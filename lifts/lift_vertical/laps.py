@@ -14,7 +14,7 @@ import statistics
 from dataclasses import dataclass
 
 from .aerialways import Aerialway
-from .strava import Track
+from .track import Track
 
 CORRIDOR_M = 45  # how far from the lift line GPS points can be and still count as riding it
 END_FRACTION = 0.15  # "near the bottom/top": within the first/last 15% of the line

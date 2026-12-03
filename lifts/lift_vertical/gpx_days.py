@@ -1,5 +1,5 @@
-"""Ski days from GPX files (recorded with the Slopes app and exported from it), analysed like the
-Strava days were, and kept in Postgres (the gpx_days table).
+"""Ski days from GPX files (recorded with the Slopes app and exported from it), analysed and kept
+in Postgres (the gpx_days table).
 
 Each file is one day. It's read, matched to lifts and runs, and boiled down to what the site uses:
 the resort, the lift rides and laps, the runs skied, a 10 m heat grid and the date. The GPS points
@@ -31,7 +31,7 @@ from .laps import Lap, Ride, find_laps, find_rides
 from .my_laps import piste_index, resort_heat
 from .routes import BUNDLED
 from .runs import runs_skied
-from .strava import Track
+from .track import Track
 
 log = logging.getLogger(__name__)
 
@@ -94,7 +94,7 @@ def bundled_lifts(file: Path = BUNDLED) -> dict[str, list[Aerialway]]:
 
 
 def analyse(gpx: GpxTrack, lifts: dict[str, list[Aerialway]]) -> SkiDay:
-    """A day's rides, laps, runs and heat grid, like a Strava day's (see my_laps.update). Days away
+    """A day's rides, laps, runs and heat grid. Days away
     from the mapped resorts (off-piste, or another resort) keep only their date."""
     track = gpx.track
     resort = resort_near(statistics.median(track.lat), statistics.median(track.lon))
@@ -164,7 +164,7 @@ ON CONFLICT (file_hash) DO UPDATE SET file_name = EXCLUDED.file_name, resort = E
 
 class GpxDays:
     """The gpx_days table (created by the website's migrations 0005, packed heat since 0006). Calls block; run them with
-    asyncio.to_thread. Separate from ski_days, which holds the days analysed from Strava."""
+    asyncio.to_thread."""
 
     def __init__(self, url: str) -> None:
         self.url = url

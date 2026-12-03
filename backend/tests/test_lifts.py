@@ -22,7 +22,7 @@ def test_heatmap_publishes_counts_without_dates(monkeypatch) -> None:
 
     client = TestClient(app)
     ride = [Ride("Ramcharger 8", 0.0, 500.0, 300.0, 2.0)]
-    monkeypatch.setattr(lifts.my_laps, "days", {1: SkiDay("Big Sky", ride, [], "2025-01-02", {"7": 2})})
+    monkeypatch.setattr(lifts.my_laps, "days", {"a": SkiDay("Big Sky", ride, [], "2025-01-02", {"7": 2})})
     snow = lifts.heatmap.SnowHistory()
     snow.snow = {("Big Sky", "2025-01-02"): 11.0}
     monkeypatch.setattr(lifts, "snow_history", snow)
@@ -51,7 +51,7 @@ def test_ski_days_come_from_gpx_files(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(lifts.GpxDays, "from_env", classmethod(lambda cls: None))
     monkeypatch.setattr(lifts.PostgresDays, "from_env", classmethod(lambda cls: None))
     monkeypatch.setattr(gpx_days, "bundled_lifts", lambda: LIFTS)  # the made-up lift
-    monkeypatch.setattr(lifts, "my_laps", lifts.MyLapsCache())
+    monkeypatch.setattr(lifts, "my_laps", lifts.MyLaps())
     snow = lifts.heatmap.SnowHistory()
     snow.fetching = False
     monkeypatch.setattr(lifts, "snow_history", snow)

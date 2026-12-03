@@ -6,7 +6,7 @@ share a point), and the shortest path from near a lift's top to near its bottom 
 lift's lap route. OSM lift lines are drawn bottom to top by convention. Nothing here
 comes from anyone's GPS tracks.
 
-run_route_updates refreshes a RouteCache daily, or sooner when new Strava ski days arrive
+run_route_updates refreshes a RouteCache daily, or sooner when asked
 (the backend serves it at /api/lifts/routes). The page starts from a snapshot shipped with
 the code (data/lift_routes.json); `--snapshot` rewrites it from fresh data.
 Run from the lifts/ directory to print each resort's routes:
@@ -31,7 +31,7 @@ from .runs import inside, segment_distance
 
 log = logging.getLogger(__name__)
 
-REFRESH_SECONDS = 24 * 60 * 60  # daily; sooner when new Strava ski days arrive
+REFRESH_SECONDS = 24 * 60 * 60  # daily; sooner when woken
 RETRY_SECONDS = 60 * 60
 # A snapshot shipped with the code, so the map works straight after a deploy.
 BUNDLED = Path(__file__).resolve().parent / "data" / "lift_routes.json"
@@ -302,7 +302,7 @@ def merge(previous: dict | None, data: dict) -> dict:
 
 async def run_route_updates(cache: RouteCache, refresh: float = REFRESH_SECONDS, wake: asyncio.Event | None = None) -> None:
     """Refresh every resort's lifts and runs once the maps are `refresh` old (daily), or
-    straight away when `wake` is set (new Strava ski days). Until cancelled."""
+    straight away when `wake` is set. Until cancelled."""
     async with httpx.AsyncClient(timeout=70, headers={"User-Agent": "davidcornes.com lift routes"}) as client:
         while True:
             age = time.time() - cache.loaded_at
@@ -312,7 +312,7 @@ async def run_route_updates(cache: RouteCache, refresh: float = REFRESH_SECONDS,
                 woken = await sleep_until(fresh_for - age, wake)
                 if not woken:
                     continue  # time's up: loop round and refresh
-                log.info("New Strava ski days; refreshing lift maps")
+                log.info("Asked to refresh the lift maps early")
             try:
                 cache.latest = merge(cache.latest, await fetch_routes(client))
                 cache.loaded_at = time.time()

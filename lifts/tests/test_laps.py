@@ -2,7 +2,7 @@ import pytest
 
 from lift_vertical.aerialways import Aerialway, name_key, parse_overpass, resort_near
 from lift_vertical.laps import find_laps, find_rides, summarize_lift
-from lift_vertical.strava import Track
+from lift_vertical.track import Track
 
 # A straight lift running 1 km north from (45.80, -110.90), and a parallel one 500 m east.
 NORTH_PER_M = 1 / 110_540

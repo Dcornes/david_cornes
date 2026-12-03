@@ -68,7 +68,7 @@ def test_heatmap_counts_runs_only_on_deep_days() -> None:
 
 def test_heat_cells_draw_between_points_and_count_each_pass() -> None:
     from lift_vertical.runs import heat_cells
-    from lift_vertical.strava import Track
+    from lift_vertical.track import Track
 
     lat0, lon0 = 45.0, -111.0
     north = lambda m: lat0 + m / 110_540
