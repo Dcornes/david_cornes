@@ -2,6 +2,7 @@ import { Component, computed, inject } from '@angular/core';
 import { RouterLink } from '@angular/router';
 import { loadPages, pageMode, PageMode } from '../pages';
 import { SiteNav } from '../site-nav/site-nav';
+import { HeroMountains } from './hero-mountains';
 import { RESUME } from '../resume';
 import { Theme } from '../theme';
 
@@ -64,7 +65,7 @@ const UPCOMING = [
 ];
 
 @Component({
-  imports: [RouterLink, SiteNav],
+  imports: [HeroMountains, RouterLink, SiteNav],
   selector: 'app-resume-page',
   styleUrl: './resume-page.css',
   templateUrl: './resume-page.html',
