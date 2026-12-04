@@ -1,5 +1,6 @@
 import { DatePipe, DecimalPipe } from '@angular/common';
 import { Component, computed, effect, input, signal } from '@angular/core';
+import { ForecastCredit } from './forecast-credit';
 
 export interface ForecastDay {
   date: string;
@@ -23,7 +24,7 @@ const MIN_SCALE_INCHES = 4;
 
 /** Expected new snow on each of the next 7 days at one resort, as bars. */
 @Component({
-  imports: [DatePipe, DecimalPipe],
+  imports: [DatePipe, DecimalPipe, ForecastCredit],
   selector: 'app-snow-forecast',
   styleUrl: './snow-forecast.css',
   template: `
@@ -43,8 +44,9 @@ const MIN_SCALE_INCHES = 4;
           }
         </div>
         <p class="note muted">
-          Forecast at {{ f.elevation_ft | number }} ft from <a [href]="f.source_url" target="_blank" rel="noopener">{{ f.source }}</a>.
+          Forecast at {{ f.elevation_ft | number }} ft.
         </p>
+        <app-forecast-credit />
       </section>
     } @else if (failed()) {
       <p class="note muted">The snow forecast isn't available right now.</p>
