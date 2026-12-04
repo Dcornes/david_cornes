@@ -59,6 +59,9 @@
       @switch (feature()) {
         @case ('snow') {
           <app-snow-page [embedded]="true" [resort]="resort()?.slug ?? null" [part]="resort() ? 'stats' : 'all'" />
+          @if (resort(); as res) {
+            <app-snow-seasons [resort]="res.slug" />
+          }
         }
         @case ('map') {
           @if (resort()) {

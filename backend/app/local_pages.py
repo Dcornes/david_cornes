@@ -29,9 +29,10 @@ def add_routes(app: FastAPI, pages: list[str]) -> None:
 
         app.include_router(predictions.router)
     if "ski" in pages:
-        from app import lifts, snow
+        from app import lifts, snow, snow_seasons
 
         app.include_router(snow.router)
+        app.include_router(snow_seasons.router)
         app.include_router(lifts.router)
 
 
@@ -47,9 +48,9 @@ def start(pages: list[str]) -> list[asyncio.Task]:
 
         jobs.append(run_while_watched(predictions.broadcaster, predictions.run_prices, "prediction market prices"))
     if "ski" in pages:
-        from app import lifts, snow
+        from app import lifts, snow, snow_seasons
 
-        snow.report.enabled = snow.forecasts_enabled = os.environ.get("SNOW_ENABLED", "1") != "0"
+        snow.report.enabled = snow.forecasts_enabled = snow_seasons.enabled = os.environ.get("SNOW_ENABLED", "1") != "0"
         jobs.append(lifts.load_gpx_days())  # my ski days, from GPX files recorded with Slopes
         jobs.append(lifts.run_routes())  # the lift and run maps: the shipped snapshot, refreshed monthly
     return [asyncio.create_task(job) for job in jobs]
