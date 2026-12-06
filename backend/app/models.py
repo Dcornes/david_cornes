@@ -45,6 +45,18 @@ class SnowDay(Base):
     fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class SnowDepth(Base):
+    """A snow station's daily snow depth (SNOTEL's daily reading), for the ski page's season chart
+    (app/snow_seasons.py). Past days don't change, so only new days are fetched."""
+
+    __tablename__ = "snow_depths"
+
+    station: Mapped[str] = mapped_column(Text, primary_key=True)  # SNOTEL triplet, e.g. '590:MT:SNTL'
+    day: Mapped[date] = mapped_column(Date, primary_key=True)
+    depth_in: Mapped[float] = mapped_column(REAL)
+    fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class CacheEntry(Base):
     """A cached response from another site (snow report, Lift Blog data), refreshed when stale."""
 

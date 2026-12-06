@@ -25,7 +25,7 @@ class SkiDay:
     heat: list[list[int]] | None = None  # [x, y, passes] per 10 m grid cell around the resort; None until worked out
 
 
-# The tables (snow_days, cache_entries) are created and changed by the website's
+# The tables (snow_days, snow_depths, cache_entries) are created and changed by the website's
 # database migrations (backend/migrations), which run when the backend starts.
 
 SNOW_UPSERT = """
@@ -33,6 +33,12 @@ INSERT INTO snow_days (resort, day, window_hours, new_snow_in, station) VALUES (
 ON CONFLICT (resort, day, window_hours) DO UPDATE SET new_snow_in = EXCLUDED.new_snow_in,
     station = EXCLUDED.station, fetched_at = now()
 """
+
+DEPTH_UPSERT = """
+INSERT INTO snow_depths (station, day, depth_in) VALUES (%s, %s, %s)
+ON CONFLICT (station, day) DO UPDATE SET depth_in = EXCLUDED.depth_in, fetched_at = now()
+"""
+
 
 class PostgresDays:
     """Loads and saves daily new snow and cached responses. Calls block; run them with asyncio.to_thread.
@@ -85,3 +91,16 @@ class PostgresDays:
         rows = [(resort, day, window_hours, inches, station) for (resort, day), (inches, station) in snow.items()]
         with self._connect() as connection, connection.cursor() as cursor:
             cursor.executemany(SNOW_UPSERT, rows)
+
+    def load_depths(self, station: str) -> dict:
+        """A snow station's saved daily snow depths (date -> inches)."""
+        with self._connect() as connection, connection.cursor() as cursor:
+            cursor.execute("SELECT day, depth_in FROM snow_depths WHERE station = %s", (station,))
+            return dict(cursor.fetchall())
+
+    def save_depths(self, station: str, depths: dict) -> None:
+        """Save a snow station's daily snow depths (date -> inches)."""
+        if not depths:
+            return
+        with self._connect() as connection, connection.cursor() as cursor:
+            cursor.executemany(DEPTH_UPSERT, [(station, day, inches) for day, inches in depths.items()])
