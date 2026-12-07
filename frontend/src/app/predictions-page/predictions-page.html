@@ -84,6 +84,16 @@
       </p>
     </section>
   }
+  @if (paper(); as state) {
+    <div class="paper-tabs" role="tablist" aria-label="Markets or paper trading summary">
+      <button type="button" role="tab" [attr.aria-selected]="tab() === 'markets'" (click)="tab.set('markets')">Markets</button>
+      <button type="button" role="tab" [attr.aria-selected]="tab() === 'summary'" (click)="tab.set('summary')">Paper summary</button>
+    </div>
+    @if (tab() === 'summary') {
+      <app-paper-summary [paper]="state" [snapshots]="market.snapshots()" />
+    }
+  }
+  @if (tab() === 'markets' || !paper()) {
   @if (games()?.length === 0) {
     <p class="muted empty">There's no open sports game listed on both Kalshi and Polymarket right now.</p>
   } @else if (games() === undefined) {
@@ -328,6 +338,9 @@
       } @else {
         <div class="skeleton table" aria-hidden="true"></div>
       }
+      @if (s && paper(); as state) {
+        <app-spread-books [symbol]="g.symbol" [snapshot]="s" [paper]="state" />
+      }
       @let c = charts()[g.symbol];
       <div class="chart-fees" role="group" [attr.aria-label]="'Charts for ' + g.title">
         <button type="button" [attr.aria-pressed]="!c.withFees" (click)="withFees.set(false)">Without fees</button>
@@ -374,6 +387,7 @@
         </p>
       </details>
     </section>
+  }
   }
 
   <section class="health" aria-labelledby="health-heading">

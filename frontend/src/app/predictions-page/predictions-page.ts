@@ -8,6 +8,9 @@ import { SiteNav } from '../site-nav/site-nav';
 import { pageMode } from '../pages';
 import { SIMULATED_PLATFORMS, SIMULATED_RATES, simulatedGames } from './simulated-games';
 import { Crossing, CrossingTracker, LOG_SIZE } from './crossings';
+import { PaperState } from './paper';
+import { PaperSummary } from './paper-summary';
+import { SpreadBooks } from './spread-books';
 import { afterFees, crossProfit, CrossProfit, oneContractFee, pointAfterFees, SCHEDULE_PRICES, TakerRates, takerFee } from './fees';
 
 /** A game on show, from the `games` event; `symbol` is its contract's snapshot. */
@@ -46,7 +49,7 @@ const STATUS_LABELS: Record<StreamStatus, string> = {
 };
 
 @Component({
-  imports: [DatePipe, DecimalPipe, PriceChart, RouterLink, SiteNav, TimeZonePipe],
+  imports: [DatePipe, DecimalPipe, PaperSummary, PriceChart, RouterLink, SiteNav, SpreadBooks, TimeZonePipe],
   providers: [MarketStream],
   selector: 'app-predictions-page',
   styleUrls: ['../shared/markets/markets.css', './predictions-page.css'],
@@ -58,6 +61,10 @@ export class PredictionsPage implements OnInit {
   protected readonly simulated = pageMode('predictions') === 'simulated';
   protected readonly platforms = this.simulated ? SIMULATED_PLATFORMS : ['Kalshi', 'Polymarket'];
   private readonly listed = signal<GameInfo[] | undefined>(undefined); // undefined: not heard yet
+  /** Paper orders and fills on the spread books: only sent by a local server (null until then). */
+  protected readonly paper = signal<PaperState | null>(null);
+  /** With paper trading: the markets, or the paper trading summary (balances at each platform). */
+  protected readonly tab = signal<'markets' | 'summary'>('markets');
   /** Simulated mode's made-up fee rates, which the visitor can change. */
   protected readonly feeRates = signal<Record<string, number>>({ ...SIMULATED_RATES });
   /** The games on show; in simulated mode, with the fee rates the visitor chose. */
@@ -209,6 +216,7 @@ export class PredictionsPage implements OnInit {
 
   ngOnInit(): void {
     this.market.listen('games', (data) => this.listed.set(data as GameInfo[]));
+    this.market.listen('paper', (data) => this.paper.set(data as PaperState));
     if (this.simulated) {
       this.market.simulate(simulatedGames());
     } else {

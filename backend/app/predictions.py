@@ -20,10 +20,12 @@ import time
 from datetime import datetime, timezone
 
 import httpx
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from prediction_markets import compare, kalshi, kalshi_ws, polymarket, polymarket_ws
+from pydantic import BaseModel
 
+from app import paper_trading
 from app.streaming import QuoteBroadcaster, event_stream, price_changed, run_while_watched, sse
 
 log = logging.getLogger(__name__)
@@ -64,6 +66,21 @@ class GameBroadcaster(QuoteBroadcaster):
         self.matchups: list[compare.Matchup] = []
         self.finished: set[str] = set()
         self.kalshi_rates: dict[str, float | None] = {}  # series -> taker fee rate, once known
+        self.paper = paper_trading.PaperTrader()  # paper orders on the spread books (local only)
+
+    def publish(self, snapshot: dict) -> None:
+        """Publish a contract's new prices, and fill any paper orders they reach."""
+        super().publish(snapshot)
+        symbol = snapshot["symbol"]
+        if paper_trading.enabled() and self.paper.has_open(symbol) and self.paper.match(snapshot, self.fee_rates(symbol)):
+            self.publish_paper()
+
+    def fee_rates(self, symbol: str) -> dict[str, float | None]:
+        """Each platform's taker fee rate for a contract on show (empty if it isn't)."""
+        return next((g["fees"] for g in self.games() if g["symbol"] == symbol), {})
+
+    def publish_paper(self) -> None:
+        self._broadcast(sse(self.paper.state(), event="paper"))
 
     def record_history(self, snapshot: dict) -> None:
         """Only with both platforms' prices: without one (e.g. it's reconnecting), the best bid
@@ -100,7 +117,8 @@ class GameBroadcaster(QuoteBroadcaster):
         self._broadcast(sse(self.games(), event="games"))
 
     def initial_messages(self) -> list[str]:
-        return [sse(self.games(), event="games")] + super().initial_messages()
+        paper = [sse(self.paper.state(), event="paper")] if paper_trading.enabled() else []
+        return [sse(self.games(), event="games"), *paper] + super().initial_messages()
 
     def remove(self, symbol: str) -> None:
         """Forget a symbol (its game is over), so new viewers aren't sent it and the team's next
@@ -113,6 +131,8 @@ class GameBroadcaster(QuoteBroadcaster):
         self.crosses.forget(symbol)
         if self.history:
             self.history.forget(symbol)
+        if self.paper.expire(symbol):
+            self.publish_paper()
 
 
 broadcaster = GameBroadcaster()
@@ -344,3 +364,42 @@ async def stream() -> StreamingResponse:
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+class PaperOrderRequest(BaseModel):
+    symbol: str
+    book: str  # "Kalshi-Polymarket" or "Polymarket-Kalshi"
+    side: str  # "buy" or "sell"
+    price: float  # dollars; can be below zero
+    quantity: float
+
+
+def paper_trader() -> paper_trading.PaperTrader:
+    if not paper_trading.enabled():
+        raise HTTPException(404, "Paper trading only runs on a local server")
+    return broadcaster.paper
+
+
+@router.post("/paper/orders")
+async def place_paper_order(request: PaperOrderRequest) -> dict:
+    """Place a paper limit order on a spread book (see app/paper_trading.py). It fills against the
+    current prices at once if they reach it; nothing is sent to either platform."""
+    trader = paper_trader()
+    try:
+        order = trader.place(request.symbol, request.book, request.side, request.price, request.quantity)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    latest = broadcaster.latest.get(request.symbol)
+    if latest:
+        trader.match(latest, broadcaster.fee_rates(request.symbol))
+    broadcaster.publish_paper()
+    return trader.state() | {"placed": order.id}
+
+
+@router.delete("/paper/orders/{order_id}")
+async def cancel_paper_order(order_id: int) -> dict:
+    trader = paper_trader()
+    if trader.cancel(order_id) is None:
+        raise HTTPException(404, "No open order with that id")
+    broadcaster.publish_paper()
+    return trader.state()
