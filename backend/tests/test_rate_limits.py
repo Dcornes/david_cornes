@@ -127,3 +127,21 @@ def test_a_fill_is_sent_on_a_copy_and_the_answers_copied_back(monkeypatch) -> No
     assert fill["legs"][0]["status"] == "sending"  # untouched while it was being sent
     order_sender.apply_legs(fill, sent)
     assert fill["legs"][0] == {"platform": "Kalshi", "status": "filled", "quantity": 10.0}
+
+
+def test_unsigned_kalshi_requests_go_through_the_public_bucket(monkeypatch) -> None:
+    bucket = TokenBucket("test", rate=1000, capacity=1000)
+    monkeypatch.setattr(rate_limits, "KALSHI_PUBLIC", bucket)
+    answers = iter([429, 200, 200])
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(next(answers), json={})
+
+    async def go() -> None:
+        async with rate_limits.public_client(transport=httpx.MockTransport(handle)) as client:
+            await client.get("https://api.elections.kalshi.com/trade-api/v2/markets")  # 429: holds them back
+            await client.get("https://api.elections.kalshi.com/trade-api/v2/events", headers={"KALSHI-ACCESS-KEY": "k"})
+            await client.get("https://example.test/")
+
+    asyncio.run(go())
+    assert bucket.tokens < 0  # took one, then the 429 emptied it; the signed and other-host requests took none

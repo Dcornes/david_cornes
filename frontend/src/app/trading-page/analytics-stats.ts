@@ -122,6 +122,9 @@ export interface Summary {
   medianWait: number | null;
   fees: number | null;
   net: number | null;
+  /** Dollars, for all the contracts. */
+  feesTotal: number;
+  netTotal: number;
 }
 
 export function summarize(executions: Execution[]): Summary {
@@ -136,6 +139,8 @@ export function summarize(executions: Execution[]): Summary {
     medianWait: median(executions.map((e) => e.wait).filter((w): w is number => w != null)),
     fees: weighted(executions, (e) => e.fees),
     net: weighted(executions, (e) => e.net),
+    feesTotal: executions.reduce((sum, e) => sum + e.fill.fees, 0),
+    netTotal: executions.reduce((sum, e) => sum + e.fill.net_pnl, 0),
   };
 }
 
@@ -150,13 +155,15 @@ export function groupBy(executions: Execution[], key: (e: Execution) => string):
     .sort((a, b) => b.summary.contracts - a.summary.contracts);
 }
 
-/** Each platform's legs: the contract-weighted mean slippage past its best price, and how many legs. */
-export function legsByPlatform(executions: Execution[]): { platform: string; legs: number; slippage: number | null; worst: number | null }[] {
-  const platforms = new Map<string, { total: number; weight: number; legs: number; worst: number | null }>();
+/** Each platform's legs: the contract-weighted mean slippage past its best price, how many legs
+ * and how many contracts they traded. */
+export function legsByPlatform(executions: Execution[]): { platform: string; legs: number; contracts: number; slippage: number | null; worst: number | null }[] {
+  const platforms = new Map<string, { total: number; weight: number; legs: number; contracts: number; worst: number | null }>();
   for (const e of executions) {
     for (const leg of e.legs) {
-      const p = platforms.get(leg.platform) ?? { total: 0, weight: 0, legs: 0, worst: null };
+      const p = platforms.get(leg.platform) ?? { total: 0, weight: 0, legs: 0, contracts: 0, worst: null };
       p.legs += 1;
+      p.contracts += e.quantity;
       if (leg.slippage != null) {
         p.total += leg.slippage * e.quantity;
         p.weight += e.quantity;
@@ -168,6 +175,7 @@ export function legsByPlatform(executions: Execution[]): { platform: string; leg
   return [...platforms.entries()].map(([platform, p]) => ({
     platform,
     legs: p.legs,
+    contracts: p.contracts,
     slippage: p.weight ? Math.round((p.total / p.weight) * 100) / 100 : null,
     worst: p.worst,
   }));
@@ -445,4 +453,52 @@ export function smallFills(executions: Execution[], below = 1): { fills: number;
     share: executions.length ? small.length / executions.length : null,
     feeShare: fees > 0 ? small.reduce((sum, e) => sum + e.fill.fees, 0) / fees : null,
   };
+}
+
+// --- Days ---
+
+/** A time's day on this computer's clock, as YYYY-MM-DD (days start at local midnight). */
+export function dayKey(at: string | number | Date): string {
+  const d = new Date(at);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+/** Whether a time falls on the days from `from` to `to` (YYYY-MM-DD, both counted; either may be
+ * empty for no limit). */
+export function inDays(at: string, from: string, to: string): boolean {
+  const day = dayKey(at);
+  return (!from || day >= from) && (!to || day <= to);
+}
+
+/** The date range of a preset, as [from, to] (YYYY-MM-DD; empty for no limit). */
+export function presetDays(preset: 'today' | 'yesterday' | 'week' | 'month' | 'all', now = new Date()): [string, string] {
+  const back = (days: number) => dayKey(new Date(now.getFullYear(), now.getMonth(), now.getDate() - days));
+  switch (preset) {
+    case 'today':
+      return [back(0), back(0)];
+    case 'yesterday':
+      return [back(1), back(1)];
+    case 'week':
+      return [back(6), back(0)];
+    case 'month':
+      return [back(29), back(0)];
+    default:
+      return ['', ''];
+  }
+}
+
+/** Gross, fees, net (dollars) and contracts traded by day, oldest first. */
+export function dailyPnl(executions: Execution[]): { day: string; gross: number; fees: number; net: number; contracts: number; fills: number }[] {
+  const days = new Map<string, { gross: number; fees: number; net: number; contracts: number; fills: number }>();
+  for (const e of executions) {
+    const key = dayKey(e.fill.at);
+    const d = days.get(key) ?? { gross: 0, fees: 0, net: 0, contracts: 0, fills: 0 };
+    d.gross += e.fill.gross_pnl;
+    d.fees += e.fill.fees;
+    d.net += e.fill.net_pnl;
+    d.contracts += e.quantity;
+    d.fills += 1;
+    days.set(key, d);
+  }
+  return [...days.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([day, d]) => ({ day, ...d }));
 }

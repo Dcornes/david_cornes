@@ -28,7 +28,7 @@ from fastapi.responses import StreamingResponse
 from prediction_markets import compare, extras, kalshi, kalshi_ws, polymarket_us as pm_us
 from pydantic import BaseModel
 
-from app import game_scores, live_orders, order_sender, order_store, paper_trading, polymarket_us, spread_history
+from app import auto_trader, game_scores, live_orders, order_sender, order_store, paper_trading, polymarket_us, rate_limits, spread_history
 from app.streaming import QuoteBroadcaster, event_stream, price_changed, run_while_watched, sse
 
 log = logging.getLogger(__name__)
@@ -117,13 +117,98 @@ class GameBroadcaster(QuoteBroadcaster):
         self._listings = asyncio.Semaphore(LISTINGS_AT_ONCE)
         self._list_client: httpx.AsyncClient | None = None  # keep_listings's, for lists listed again in the background
         self._refreshing: set[str] = set()
+        self.auto = auto_trader.AutoTrader()  # trades markets by itself past a threshold (app/auto_trader.py)
 
     def publish(self, snapshot: dict) -> None:
-        """Publish a contract's new prices, and fill any paper orders they reach."""
+        """Publish a contract's new prices, fill any paper orders they reach, and let the auto
+        trader trade it if they're far enough past breakeven."""
         super().publish(snapshot)
         symbol = snapshot["symbol"]
         if paper_trading.enabled() and self.paper.has_open(symbol):
             self.match(symbol, snapshot)
+        if self.auto.on and paper_trading.enabled():
+            self.auto_trade(symbol, snapshot)
+
+    def auto_trade(self, symbol: str, snapshot: dict) -> None:
+        """If the auto trader may trade this market and its K − P book is past breakeven plus the
+        rule's edge: place a live order for the rule's quantity at that threshold, fill it against
+        the books at once (sending both legs), and cancel whatever didn't fill. The market then
+        waits for the platforms' answers (auto_answered) before it can trade again."""
+        rule = self.auto.armed(symbol)
+        if rule is None:
+            return
+        rates = self.fee_rates(symbol)
+        depth = self.depth(symbol, MATCH_DEPTH)
+        decision = auto_trader.decide(rule, snapshot, depth, rates)
+        if decision is None:
+            return
+        side, price = decision
+        if not self.live_status()["on"]:
+            self.auto.stop("Live trading is off")
+            self.publish_paper()
+            return
+        for platform in PLATFORMS:  # both legs must fit: up to $1 a contract on each platform
+            available = (self.exchange_balances.get(platform) or {}).get("available")
+            if available is None or available < rule.quantity:
+                note = (f"{platform}'s balance isn't known" if available is None
+                        else f"Not enough on {platform}: ${available:.2f} for {rule.quantity} contracts")
+                if rule.note != note:
+                    rule.note = note
+                    self.publish_paper()
+                return
+        try:
+            order_id = order_store.order_ids(1)[0]
+        except Exception:
+            log.exception("Couldn't get a client order id for the auto trader")
+            self.auto.stop("Couldn't get an order id from the database")
+            self.publish_paper()
+            return
+        ticker = self.instruments().get(symbol, {}).get("Kalshi")
+        order = self.paper.place(symbol, auto_trader.BOOK, side, price, rule.quantity, order_id, live=True,
+                                 ticker=ticker, arrival=paper_trading.touch(snapshot, auto_trader.BOOK, side))
+        self.auto.pending[symbol] = order.id
+        order_store.save([order])
+        fills = [f for f in self.match(symbol, snapshot) if f["order_id"] == order.id]
+        if self.paper.cancel(order.id, reason="auto: rest not there"):  # nothing rests
+            order_store.save([order])
+        rule.last_at = auto_trader.now()
+        if fills:
+            self.auto.unanswered[order.id] = len(fills)
+            rule.trades += 1
+            filled = sum(f["quantity"] for f in fills)
+            rule.note = f"{side.capitalize()} {filled:g} at {price * 100:+.1f}¢: waiting for both platforms"
+        else:  # the prices moved before it got there
+            self.auto.pending.pop(symbol, None)
+            rule.note = "Prices moved before it traded"
+        self.publish_paper()
+
+    def auto_answered(self, fill: dict) -> None:
+        """Both platforms answered one of an auto trade's fills. Once all of them have, the market
+        may trade again (now, if the prices are still there). A leg that didn't fill in full stops
+        the auto trader, so it never trades on a broken hedge."""
+        order_id = fill["order_id"]
+        if order_id not in self.auto.unanswered:
+            return
+        rule = self.auto.rules.get(fill["symbol"])
+        missed = [leg for leg in fill["legs"] if leg.get("status") != "filled"]
+        if missed:
+            leg = missed[0]
+            self.auto.stop(f"{fill['symbol']}: the {leg['platform']} leg was {leg.get('status') or 'not answered'}"
+                           f"{' (' + leg['message'] + ')' if leg.get('message') else ''}; check both accounts")
+            if rule:
+                rule.note = f"{leg['platform']} leg {leg.get('status')}: auto trader stopped"
+        self.auto.unanswered[order_id] -= 1
+        if self.auto.unanswered[order_id] > 0:
+            return
+        del self.auto.unanswered[order_id]
+        symbol = fill["symbol"]
+        if self.auto.pending.get(symbol) == order_id:
+            del self.auto.pending[symbol]
+        if rule and not missed:
+            rule.note = "Traded: both platforms filled"
+        latest = self.latest.get(symbol)
+        if latest and self.auto.on:
+            self.auto_trade(symbol, latest)  # again, if the prices are still there
 
     def match(self, symbol: str, snapshot: dict) -> list[dict]:
         """Fill the open orders a contract's prices reach: save the fills, send live ones' legs."""
@@ -159,6 +244,7 @@ class GameBroadcaster(QuoteBroadcaster):
             order_store.save([], [fill], instruments)
             if any(leg["platform"] == "Kalshi" and leg.get("status") != "not_sent" for leg in fill["legs"]):
                 await self.refresh_balances()  # an order went to Kalshi: its balance has changed
+            self.auto_answered(fill)  # after the balance, so a next auto trade is checked against it
             self.publish_paper()
 
     def polymarket_balance(self, balance: dict) -> None:
@@ -218,7 +304,10 @@ class GameBroadcaster(QuoteBroadcaster):
         return status
 
     def paper_state(self) -> dict:
-        return self.paper.state() | {"live": self.live_status(), "exchange_balances": self.exchange_balances}
+        live = self.live_status()
+        if self.auto.on and not live["on"]:
+            self.auto.stop("Live trading is off")
+        return self.paper.state() | {"live": live, "exchange_balances": self.exchange_balances, "auto": self.auto.state()}
 
     def cancel(self, orders: list[paper_trading.Order]) -> None:
         """Save and show cancelled orders."""
@@ -337,14 +426,15 @@ class GameBroadcaster(QuoteBroadcaster):
 
     def watch(self, pair: extras.Pair) -> None:
         """Stream an extra market (picked on the trading screen), dropping the oldest picked
-        beyond MAX_EXTRAS that have no open orders or contracts held."""
+        beyond MAX_EXTRAS that have no open orders, contracts held or auto trader rule on."""
         if pair.symbol in self.extras:
             return
         self.extras[pair.symbol] = pair
+        auto = set(self.auto.enabled_symbols())
         for symbol in list(self.extras):
             if len(self.extras) <= MAX_EXTRAS:
                 break
-            if symbol != pair.symbol and not self.paper.needs_prices(symbol):
+            if symbol != pair.symbol and not self.paper.needs_prices(symbol) and symbol not in auto:
                 self.unwatch(symbol)
         self.extras_changed.set()
         self.publish_extras()
@@ -365,7 +455,9 @@ class GameBroadcaster(QuoteBroadcaster):
         the P/L can value them), e.g. read back after a restart: once their game is on show (or for
         Bitcoin, at once)."""
         on_show = {compare.symbol(m) for m in self.matchups} | set(self.extras)
-        for symbol, ticker in self.paper.priced_markets():
+        known = dict(self.paper.priced_markets())
+        auto = [(s, None) for s in self.auto.enabled_symbols() if s not in known]  # the auto trader's markets too
+        for symbol, ticker in [*known.items(), *auto]:
             if symbol in on_show or (ticker and ticker in self.finished_tickers):
                 continue
             pair = self.known_pairs.get(symbol)
@@ -584,6 +676,28 @@ class GameBroadcaster(QuoteBroadcaster):
             log.info("Read back %d open orders and %d fills", len(self.paper.open_orders()), len(loaded[1]))
             self.publish_paper()
             order_store.warm_order_ids()  # ids ready, so the first order needn't wait on the database
+
+    async def restore_auto_rules(self) -> None:
+        """Read back the auto trader's saved rules (it stays off until switched on)."""
+        try:
+            rules = await asyncio.to_thread(auto_trader.load_rules)
+        except Exception:
+            log.exception("Couldn't read back the auto trader's rules")
+            return
+        self.auto.rules = {r.symbol: r for r in rules}
+
+    def tradeable(self) -> list[dict]:
+        """The markets the auto trader can be set up on: those in the trading screen's market picker
+        (the games on show and every game's extra markets listed), not finished, not Bitcoin (its
+        markets on the two platforms aren't a K − P pair)."""
+        games = [{"symbol": g["symbol"], "title": g.get("title", ""), "group": g.get("id"), "kind": "Winner",
+                  "fees": g.get("fees") or {}} for g in self.games()]
+        seen = {g["symbol"] for g in games}
+        extras_listed = [{"symbol": p.symbol, "title": p.title, "group": p.group, "kind": p.kind,
+                          "fees": {"Kalshi": p.kalshi_rate, "Polymarket": p.polymarket_rate}}
+                         for p in self.known_pairs.values()
+                         if not p.expired and p.group != extras.BTC_GROUP and p.symbol not in seen]
+        return games + sorted(extras_listed, key=lambda m: (m["group"] or "", m["kind"] or "", m["symbol"]))
 
     async def cancel_finished_orders(self, client: httpx.AsyncClient) -> None:
         """Cancel open orders on games that are over but not on show (e.g. ones read back after a
@@ -877,7 +991,7 @@ async def run_prices(source: GameBroadcaster = broadcaster, check: float = CHECK
     searched_at = -SEARCH_RETRY_SECONDS
     feeds: asyncio.Task | None = None
     feeds_for: tuple[str, ...] = ()
-    async with httpx.AsyncClient(timeout=10, headers={"User-Agent": "davidcornes.com prediction markets"}) as client:
+    async with rate_limits.public_client(timeout=10, headers={"User-Agent": "davidcornes.com prediction markets"}) as client:
         source.publish_games()  # the games from before (if any), for this viewer
         fees = asyncio.create_task(follow_fees(source, client))
         try:
@@ -916,13 +1030,14 @@ async def keep_orders(source: GameBroadcaster = broadcaster, every: float = CHEC
     if not paper_trading.enabled():
         return
     await source.restore_orders()
+    await source.restore_auto_rules()
     await source.refresh_balances()  # once at the start, so Kalshi's isn't blank until an order is sent
     source.publish_paper()
     # Polymarket US's balance, as it pushes it (only with its API key)
     balance = asyncio.create_task(polymarket_us.follow_balance(source.polymarket_balance, source.polymarket_balance_lost))
     scores = extra = listings = lag = suggesting = None
     try:
-        async with httpx.AsyncClient(timeout=10, headers={"User-Agent": "davidcornes.com prediction markets"}) as client:
+        async with rate_limits.public_client(timeout=10, headers={"User-Agent": "davidcornes.com prediction markets"}) as client:
             scores = asyncio.create_task(source.keep_scores(client))  # the games' live scores
             extra = asyncio.create_task(stream_extras(source, client))  # the extra markets picked
             listings = asyncio.create_task(source.keep_listings(client))  # every game's extra markets, kept ready
@@ -1201,6 +1316,66 @@ async def set_live_trading(request: LiveRequest) -> dict:
     return broadcaster.live_status()
 
 
+
+@router.get("/trading/auto")
+def auto_trading() -> dict:
+    """The auto trader (app/auto_trader.py): on or off (and why it stopped), each market's rule,
+    and the markets it can be set up on (those in the trading screen's market picker)."""
+    paper_trader()
+    return broadcaster.auto.state() | {"markets": broadcaster.tradeable()}
+
+
+@router.post("/trading/auto")
+def set_auto_trading(request: LiveRequest) -> dict:
+    """Turn the auto trader on or off. It only trades live: refused (409) while live trading is off."""
+    paper_trader()
+    if request.on and not broadcaster.live_status()["on"]:
+        raise HTTPException(409, "Turn live trading on first: the auto trader only places live orders")
+    broadcaster.auto.on, broadcaster.auto.reason = request.on, None
+    if request.on:
+        for symbol in broadcaster.auto.enabled_symbols():  # trade any already past their threshold
+            latest = broadcaster.latest.get(symbol)
+            if latest:
+                broadcaster.auto_trade(symbol, latest)
+    broadcaster.publish_paper()
+    return broadcaster.auto.state()
+
+
+class AutoRuleRequest(BaseModel):
+    enabled: bool
+    quantity: float  # contracts a trade (whole)
+    edge_cents: float  # wanted beyond breakeven
+
+
+@router.put("/trading/auto/rules/{symbol}")
+async def set_auto_rule(symbol: str, request: AutoRuleRequest) -> dict:
+    """Set a market's auto trading rule (and stream it, so its prices are watched)."""
+    paper_trader()
+    try:
+        quantity, edge = auto_trader.check_rule(request.quantity, request.edge_cents)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    pair = broadcaster.known_pairs.get(symbol)
+    if pair is None and not any(g["symbol"] == symbol for g in broadcaster.games()):
+        raise HTTPException(404, f"{symbol} isn't in the market picker")
+    if pair is not None and (pair.expired or pair.group == extras.BTC_GROUP):
+        raise HTTPException(409, f"{symbol} can't be auto traded")
+    rule = broadcaster.auto.rules.get(symbol) or auto_trader.Rule(symbol)
+    rule.enabled, rule.quantity, rule.edge_cents = request.enabled, quantity, edge
+    try:
+        await asyncio.to_thread(auto_trader.save_rule, rule)
+    except Exception as error:
+        log.exception("Couldn't save the auto trader rule for %s", symbol)
+        raise HTTPException(503, "Couldn't save the rule to the database") from error
+    broadcaster.auto.rules[symbol] = rule
+    if rule.enabled and pair is not None and symbol not in broadcaster.extras:
+        broadcaster.watch(pair)
+    latest = broadcaster.latest.get(symbol)
+    if latest:
+        broadcaster.auto_trade(symbol, latest)
+    broadcaster.publish_paper()
+    return broadcaster.auto.state()
+
 history_cache = spread_history.HistoryCache()
 LAST_SECONDS = 1  # each market's last trade is looked up at most this often (a local page: no need to save requests)
 _last_trades: dict[str, tuple[float, dict | None]] = {}  # market -> (when looked up, its last trade)
@@ -1215,7 +1390,7 @@ async def last_trade(platform: str, market: str) -> dict | None:
     if known and time.monotonic() - known[0] < LAST_SECONDS:
         return known[1]
     if _last_client is None:
-        _last_client = httpx.AsyncClient(timeout=5, headers={"User-Agent": "davidcornes.com prediction markets"})
+        _last_client = rate_limits.public_client(timeout=5, headers={"User-Agent": "davidcornes.com prediction markets"})
     found = None
     try:
         if platform == "Kalshi":
@@ -1290,7 +1465,7 @@ async def history_points(symbol: str) -> list[list]:
     series, ticker, market, flip = source
 
     async def load() -> list[list]:
-        async with httpx.AsyncClient(timeout=15, headers={"User-Agent": "davidcornes.com prediction markets"}) as client:
+        async with rate_limits.public_client(timeout=15, headers={"User-Agent": "davidcornes.com prediction markets"}) as client:
             return await spread_history.fetch(client, series, ticker, market, flip=flip)
 
     return await history_cache.get(symbol, load)
@@ -1351,7 +1526,7 @@ async def spray_candidates() -> list[dict]:
     """The contracts a spray pool is picked from: the games on show and the extra markets listed
     so far but player props and Bitcoin (listing the most traded games' first if they aren't), the
     MAX_DEVIATIONS most traded."""
-    async with httpx.AsyncClient(timeout=15, headers={"User-Agent": "davidcornes.com prediction markets"}) as client:
+    async with rate_limits.public_client(timeout=15, headers={"User-Agent": "davidcornes.com prediction markets"}) as client:
         groups = [m.kalshi.event_ticker for m in sorted(broadcaster.matchups, key=lambda m: m.kalshi.volume, reverse=True)[:4]]
         for group in groups:
             try:
@@ -1535,7 +1710,7 @@ async def trading_extras(group: str) -> list[dict]:
     """A game's spreads, totals and player props listed on both platforms (group: the game's Kalshi
     event ticker), or Bitcoin's hourly markets (group BTC), most traded first. Local only."""
     paper_trader()
-    async with httpx.AsyncClient(timeout=15, headers={"User-Agent": "davidcornes.com prediction markets"}) as client:
+    async with rate_limits.public_client(timeout=15, headers={"User-Agent": "davidcornes.com prediction markets"}) as client:
         try:
             pairs = await broadcaster.list_pairs(client, group)
         except LookupError as error:

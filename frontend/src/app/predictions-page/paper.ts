@@ -94,6 +94,28 @@ export interface PaperState {
   live?: LiveStatus;
   /** The real accounts' balances, by platform, read when an order is sent there (local server). */
   exchange_balances?: Record<string, ExchangeBalance>;
+  /** The trading screen's auto trader (local server, see backend/app/auto_trader.py). */
+  auto?: AutoState;
+}
+
+/** The auto trader: on or off (and why it stopped by itself), and each market's rule. */
+export interface AutoState {
+  on: boolean;
+  reason: string | null;
+  rules: AutoRule[];
+}
+
+export interface AutoRule {
+  symbol: string;
+  enabled: boolean;
+  quantity: number;
+  edge_cents: number;
+  /** What it last did, or why it didn't trade. */
+  note: string | null;
+  trades: number;
+  last_at: string | null;
+  /** A trade of it is waiting for both platforms' answers. */
+  pending: boolean;
 }
 
 export interface ExchangeBalance {

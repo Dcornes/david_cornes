@@ -858,3 +858,40 @@
 .board[hidden] {
   display: none !important;
 }
+
+/* Today's figures and their P/L chart, by the accounts */
+.totals .day-note {
+  margin-right: 0.6rem;
+  font-size: 0.7rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.chart-toggle {
+  margin-left: 0.75rem;
+  padding: 0.15rem 0.6rem;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+
+.pnl-chart {
+  flex-basis: 100%;
+  max-width: 44rem;
+  margin: 0.25rem 0 0 auto;
+}
+
+.views .auto-on {
+  margin-left: 0.35rem;
+  padding: 0 0.3rem;
+  border-radius: 3px;
+  background: #e34948;
+  color: #fff;
+  font-size: 0.6rem;
+  font-weight: 700;
+  text-transform: uppercase;
+}

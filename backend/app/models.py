@@ -209,3 +209,15 @@ class TradingAdjustment(Base):
     platform: Mapped[str] = mapped_column(Text, nullable=False)
     amount: Mapped[float] = mapped_column(Numeric(14, 2), nullable=False)
     adjusted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class AutoTradingRule(Base):
+    """The trading screen's auto trader: a rule per market (migration 0017, app/auto_trader.py)."""
+
+    __tablename__ = "auto_trading_rules"
+
+    symbol: Mapped[str] = mapped_column(Text, primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=false())
+    quantity: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    edge_cents: Mapped[float] = mapped_column(Numeric(6, 2), nullable=False, server_default="0")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())

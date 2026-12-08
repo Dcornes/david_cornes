@@ -1,11 +1,11 @@
 import { DatePipe, DecimalPipe } from '@angular/common';
-import { Component, computed, effect, input, signal, untracked } from '@angular/core';
+import { Component, computed, DestroyRef, effect, inject, input, signal, untracked } from '@angular/core';
 import { PaperFill, PaperOrder } from '../predictions-page/paper';
 import {
-  busiestMinutes, byFillPrice, byWait, cumulative, execution, Execution, fillByDistance, fillRate, groupBy, smallFills, hedgeOutcomes, hedges, histogram, legsByPlatform, Markout, MARKOUT_MINUTES, markouts,
+  busiestMinutes, byFillPrice, byWait, cumulative, dailyPnl, dayKey, execution, inDays, presetDays, Execution, fillByDistance, fillRate, groupBy, smallFills, hedgeOutcomes, hedges, histogram, legsByPlatform, Markout, MARKOUT_MINUTES, markouts,
   markoutSummary, netByMarket, summarize,
 } from './analytics-stats';
-import { isToday, PricePoint } from './trading-stats';
+import { PricePoint } from './trading-stats';
 import { LegendItem, XYChart, XYPoint } from './xy-chart';
 
 const WIN = '#2a78d6';
@@ -30,9 +30,14 @@ const ROWS = 200;
     <div class="analytics">
       <div class="tools">
         <div class="range" role="radiogroup" aria-label="Period">
-          <button type="button" role="radio" [attr.aria-checked]="period() === 'today'" (click)="period.set('today')">Today</button>
-          <button type="button" role="radio" [attr.aria-checked]="period() === 'all'" (click)="period.set('all')">All fills</button>
+          @for (p of presets; track p.id) {
+            <button type="button" role="radio" [attr.aria-checked]="preset() === p.id" (click)="usePreset(p.id)">{{ p.label }}</button>
+          }
         </div>
+        <span class="dates" role="group" aria-label="Date range">
+          <label>From <input type="date" [value]="from()" [max]="to() || today()" (change)="setDays($any($event.target).value, to())" /></label>
+          <label>to <input type="date" [value]="to()" [min]="from()" [max]="today()" (change)="setDays(from(), $any($event.target).value)" /></label>
+        </span>
         <label class="market-pick">
           <span class="visually-hidden">Market</span>
           <select [value]="market()" (change)="market.set($any($event.target).value)" [disabled]="!marketOptions().length">
@@ -63,12 +68,12 @@ const ROWS = 200;
         <div class="tile" title="Contracts filled out of those asked for on finished (filled or cancelled) orders">
           <span class="label">Fill rate</span><strong>{{ rate() == null ? '–' : (rate()! * 100 | number: '1.0-0') + '%' }}</strong><span class="muted">finished orders</span>
         </div>
-        <div class="tile"><span class="label">Fees</span><strong>{{ s.fees == null ? '–' : (s.fees | number: '1.2-2') + '¢' }}</strong><span class="muted">per contract</span></div>
-        <div class="tile"><span class="label">Net</span><strong [class]="pnl(s.net)">{{ signed(s.net) }}</strong><span class="muted">per contract</span></div>
+        <div class="tile"><span class="label">Fees</span><strong>{{ '$' + (s.feesTotal | number: '1.2-2') }}</strong><span class="muted">{{ s.fees == null ? '–' : (s.fees | number: '1.2-2') + '¢' }} a contract</span></div>
+        <div class="tile"><span class="label">Net P/L</span><strong [class]="pnl(s.netTotal)">{{ money(s.netTotal) }}</strong><span class="muted">{{ signed(s.net) }} a contract</span></div>
       </div>
 
       @if (!executions().length) {
-        <p class="muted empty">No fills {{ period() === 'today' ? 'today' : 'yet' }}.</p>
+        <p class="muted empty">No fills {{ rangeText() }}.</p>
       } @else {
         <h2 class="part">What the trades say
           <button type="button" class="refresh" (click)="loadReview()" [disabled]="reviewing()">{{ reviewing() ? 'Reading…' : 'Refresh' }}</button>
@@ -129,7 +134,7 @@ const ROWS = 200;
         <section class="card" aria-label="Minutes that made the most">
           <h3>Minutes that made the most <span class="muted">a jump on one platform fills many orders at once: check these would have filled live</span></h3>
           <table>
-            <thead><tr><th scope="col">Minute</th><th scope="col">Fills</th><th scope="col">Net</th><th scope="col">Share</th><th scope="col" class="name">Markets</th></tr></thead>
+            <thead><tr><th scope="col">Minute</th><th scope="col">Fills</th><th scope="col">Net P/L ($)</th><th scope="col">Share</th><th scope="col" class="name">Markets</th></tr></thead>
             <tbody>
               @for (m of busy.minutes; track m.at) {
                 <tr><td>{{ m.at | date: 'MMM d, h:mm a' }}</td><td>{{ m.fills }}</td><td [class]="pnl(m.net)">{{ money(m.net) }}</td>
@@ -141,6 +146,22 @@ const ROWS = 200;
         </section>
 
         <h2 class="part">Where we won and where we lost</h2>
+        <section class="card" aria-label="P/L by day">
+          <h3>P/L by day <span class="muted">net after fees, fees beside it; days start at midnight on this computer</span></h3>
+          <ul class="legend"><li><i [style.background]="win"></i>Net (won)</li><li><i [style.background]="loss"></i>Net (lost)</li><li><i class="fee-key"></i>Fees</li></ul>
+          <div class="buckets days" role="img" [attr.aria-label]="dayLabel()">
+            @for (d of days(); track d.day) {
+              <div class="bucket" [title]="dayName(d.day) + ': net ' + money(d.net) + ' (gross ' + money(d.gross) + ', fees ' + money(d.fees) + ') · ' + (d.contracts | number: '1.0-0') + ' contracts over ' + d.fills + ' fills'">
+                <div class="pair">
+                  <span class="bar2" [class.win]="d.net >= 0" [class.loss]="d.net < 0" [style.height.%]="(Math.abs(d.net) / maxDay()) * 100"></span>
+                  <span class="bar2 fee" [style.height.%]="(d.fees / maxDay()) * 100"></span>
+                </div>
+                <span class="blabel">{{ dayName(d.day) }}</span>
+                <span class="bnet" [class]="pnl(d.net)">{{ money(d.net) }}</span>
+              </div>
+            }
+          </div>
+        </section>
         <div class="row even">
           <section class="card" aria-label="Net P/L over time">
             <h3>Net P/L over time <span class="muted">running total; each dot a fill</span></h3>
@@ -299,12 +320,12 @@ const ROWS = 200;
           </section>
 
           <section class="card" aria-label="By platform">
-            <h3>Legs by platform</h3>
+            <h3>Contracts by platform</h3>
             <table>
-              <thead><tr><th scope="col"></th><th scope="col">Legs</th><th scope="col" title="Past the best price as it filled">Mean</th><th scope="col">Worst</th></tr></thead>
+              <thead><tr><th scope="col"></th><th scope="col" title="Contracts traded on the platform (each fill trades its quantity on both)">Contracts</th><th scope="col" title="Past the best price as it filled">Mean</th><th scope="col">Worst</th></tr></thead>
               <tbody>
                 @for (p of platforms(); track p.platform) {
-                  <tr><th scope="row">{{ p.platform }}</th><td>{{ p.legs }}</td><td [class]="tone(p.slippage)">{{ signed(p.slippage) }}</td><td>{{ signed(p.worst) }}</td></tr>
+                  <tr><th scope="row">{{ p.platform }}</th><td [title]="p.legs + ' legs'">{{ p.contracts | number: '1.0-0' }}</td><td [class]="tone(p.slippage)">{{ signed(p.slippage) }}</td><td>{{ signed(p.worst) }}</td></tr>
                 }
               </tbody>
             </table>
@@ -327,7 +348,7 @@ const ROWS = 200;
             <table>
               <thead>
                 <tr><th scope="col" class="name">Market</th><th scope="col">Fills</th><th scope="col">Contracts</th><th scope="col">Slippage</th><th scope="col">Worst</th>
-                  <th scope="col">Improvement</th><th scope="col">Leg slippage</th><th scope="col">Time to fill</th><th scope="col">Fees</th><th scope="col">Net</th></tr>
+                  <th scope="col">Improvement</th><th scope="col">Leg slippage</th><th scope="col">Time to fill</th><th scope="col">Fees ($)</th><th scope="col">Net P/L ($)</th></tr>
               </thead>
               <tbody>
                 @for (g of markets(); track g.key) {
@@ -335,8 +356,8 @@ const ROWS = 200;
                     <th scope="row" class="name">{{ g.key }}</th><td>{{ g.summary.fills }}</td><td>{{ g.summary.contracts | number: '1.0-0' }}</td>
                     <td [class]="tone(g.summary.slippage)">{{ signed(g.summary.slippage) }}</td><td>{{ signed(g.summary.worst) }}</td>
                     <td>{{ signed(g.summary.improvement) }}</td><td [class]="tone(g.summary.legSlippage)">{{ signed(g.summary.legSlippage) }}</td>
-                    <td>{{ wait(g.summary.medianWait) }}</td><td>{{ g.summary.fees == null ? '–' : (g.summary.fees | number: '1.2-2') }}</td>
-                    <td [class]="pnl(g.summary.net)">{{ signed(g.summary.net) }}</td>
+                    <td>{{ wait(g.summary.medianWait) }}</td><td>{{ '$' + (g.summary.feesTotal | number: '1.2-2') }}</td>
+                    <td [class]="pnl(g.summary.netTotal)">{{ money(g.summary.netTotal) }}</td>
                   </tr>
                 }
               </tbody>
@@ -353,7 +374,7 @@ const ROWS = 200;
                   <th scope="col">Time</th><th scope="col" class="name">Market</th><th scope="col">Side</th><th scope="col">Qty</th>
                   <th scope="col" title="The book's best price when the order went in">Expected</th><th scope="col">Limit</th><th scope="col">Filled</th>
                   <th scope="col">Slippage</th><th scope="col" title="Kalshi leg: its best price as it filled → its fill price">Kalshi leg</th>
-                  <th scope="col" title="Polymarket leg: its best price as it filled → its fill price">Poly leg</th><th scope="col">Waited</th><th scope="col">Net</th>
+                  <th scope="col" title="Polymarket leg: its best price as it filled → its fill price">Poly leg</th><th scope="col">Waited</th><th scope="col">Net P/L ($)</th>
                 </tr>
               </thead>
               <tbody>
@@ -375,7 +396,7 @@ const ROWS = 200;
                       </td>
                     }
                     <td>{{ wait(e.wait) }}</td>
-                    <td [class]="pnl(e.net)">{{ signed(e.net) }}</td>
+                    <td [class]="pnl(e.fill.net_pnl)" [title]="signed(e.net) + ' a contract'">{{ money(e.fill.net_pnl) }}</td>
                   </tr>
                 }
               </tbody>
@@ -395,6 +416,10 @@ const ROWS = 200;
     .range { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
     .range button { padding: 0.25rem 0.75rem; border: 0; background: var(--surface); color: var(--muted); font: inherit; font-size: 0.75rem; font-weight: 600; cursor: pointer; }
     .range button[aria-checked='true'] { background: var(--accent); color: var(--bg); }
+    .dates { display: inline-flex; gap: 0.5rem; align-items: center; font-size: 0.75rem; color: var(--muted); }
+    .dates input { padding: 0.15rem 0.35rem; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--text); font: inherit; color-scheme: dark; }
+    .buckets.days { height: 10rem; overflow-x: auto; }
+    .buckets.days .bucket { min-width: 2.6rem; }
     .market-pick select { max-width: 22rem; padding: 0.25rem 0.5rem; border: 1px solid var(--line); border-radius: 6px; background: var(--surface);
                           color: var(--text); font: inherit; font-size: 0.75rem; }
     .market-pick select:disabled { opacity: 0.5; }
@@ -474,9 +499,66 @@ export class TradeAnalytics {
   /** Live fills and orders are on show (else paper ones). */
   readonly live = input(false);
 
-  protected readonly period = signal<'today' | 'all'>('today');
-  /** The fills in the period chosen. */
-  protected readonly periodFills = computed(() => this.fills().filter((f) => this.period() === 'all' || isToday(f.at)));
+  // --- The days looked at: a preset or any range of dates (days start at local midnight) ---
+  protected readonly presets = [
+    { id: 'today', label: 'Today' }, { id: 'yesterday', label: 'Yesterday' }, { id: 'week', label: '7 days' },
+    { id: 'month', label: '30 days' }, { id: 'all', label: 'All' },
+  ] as const;
+  protected readonly preset = signal<'today' | 'yesterday' | 'week' | 'month' | 'all' | 'custom'>('today');
+  protected readonly from = signal(presetDays('today')[0]);
+  protected readonly to = signal(presetDays('today')[1]);
+  protected readonly today = signal(dayKey(new Date()));
+
+  protected usePreset(id: 'today' | 'yesterday' | 'week' | 'month' | 'all'): void {
+    const [from, to] = presetDays(id);
+    this.preset.set(id);
+    this.from.set(from);
+    this.to.set(to);
+  }
+
+  protected setDays(from: string, to: string): void {
+    this.preset.set('custom');
+    this.from.set(from);
+    this.to.set(to);
+  }
+
+  private readonly inRange = (at: string) => inDays(at, this.from(), this.to());
+  protected readonly rangeText = computed(() => {
+    const [from, to] = [this.from(), this.to()];
+    if (!from && !to) {
+      return 'yet';
+    }
+    if (from === to) {
+      return from === this.today() ? 'today' : `on ${this.dayName(from)}`;
+    }
+    return `from ${from ? this.dayName(from) : 'the start'} to ${to ? this.dayName(to) : 'now'}`;
+  });
+
+  /** Every fill: those read from the database (see review) with any newer ones on show, live or
+   * paper as on show. */
+  private readonly allFills = computed(() => {
+    const review = this.review();
+    if (!review) {
+      return this.fills();
+    }
+    const seen = new Set(review.fills.map((f) => f.trade_id));
+    return [...review.fills.filter((f) => !!f.live === this.live()), ...this.fills().filter((f) => !f.trade_id || !seen.has(f.trade_id))]
+      .sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+  });
+  /** Every order the same way (the latest copy of each). */
+  private readonly allOrders = computed(() => {
+    const review = this.review();
+    if (!review) {
+      return this.orders();
+    }
+    const latest = new Map(review.orders.filter((o) => !!o.live === this.live()).map((o) => [o.id, o]));
+    for (const o of this.orders()) {
+      latest.set(o.id, o);
+    }
+    return [...latest.values()];
+  });
+  /** The fills in the days chosen. */
+  protected readonly periodFills = computed(() => this.allFills().filter((f) => this.inRange(f.at)));
   /** The markets with fills in the period, the most filled first: the market dropdown's choices. */
   protected readonly marketOptions = computed(() => {
     const counts = new Map<string, number>();
@@ -496,7 +578,7 @@ export class TradeAnalytics {
   });
   protected readonly summary = computed(() => summarize(this.executions()));
   protected readonly rate = computed(() =>
-    fillRate(this.orders().filter((o) => (this.period() === 'all' || isToday(o.placed)) && (!this.chosenMarket() || o.symbol === this.chosenMarket()))),
+    fillRate(this.allOrders().filter((o) => this.inRange(o.placed) && (!this.chosenMarket() || o.symbol === this.chosenMarket()))),
   );
   protected readonly markets = computed(() => groupBy(this.executions(), (e) => e.fill.symbol));
   protected readonly sides = computed(() => groupBy(this.executions(), (e) => e.side));
@@ -523,21 +605,26 @@ export class TradeAnalytics {
     })),
   );
   protected readonly marketNets = computed(() => netByMarket(this.executions()));
+  protected readonly days = computed(() => dailyPnl(this.executions()));
+  protected readonly maxDay = computed(() => Math.max(0.01, ...this.days().flatMap((d) => [Math.abs(d.net), d.fees])));
+  protected readonly dayLabel = computed(() =>
+    'Net P/L by day: ' + this.days().map((d) => `${this.dayName(d.day)} ${this.money(d.net)}`).join(', '));
+
+  /** A YYYY-MM-DD day as "Dec 8". */
+  protected dayName(day: string): string {
+    const [y, m, d] = day.split('-').map(Number);
+    return new Date(y, m - 1, d).toLocaleDateString([], { month: 'short', day: 'numeric' });
+  }
   protected readonly Math = Math;
   /** Every order and fill from the database (since the paper accounts' last reset): the screen
    * itself only keeps the latest, too few to review. Null until read, or if it can't be. */
   private readonly review = signal<{ orders: PaperOrder[]; fills: PaperFill[] } | null>(null);
   protected readonly reviewing = signal(false);
   private readonly reviewError = signal('');
-  private readonly picked = (live: boolean | undefined, at: string, symbol: string) =>
-    !!live === this.live() && (this.period() === 'all' || isToday(at)) && (!this.chosenMarket() || symbol === this.chosenMarket());
-  /** The fills reviewed: every one from the database for the period and market picked (the ones on show until it's read). */
-  private readonly reviewExecutions = computed(() => {
-    const all = this.review();
-    return all ? all.fills.filter((f) => this.picked(f.live, f.at, f.symbol)).map(execution) : this.executions();
-  });
+  /** The fills reviewed: the same as the rest of the page (every one from the database once it's read). */
+  private readonly reviewExecutions = computed(() => this.executions());
   private readonly periodOrders = computed(() =>
-    (this.review()?.orders ?? this.orders()).filter((o) => this.picked(o.live, o.placed, o.symbol)),
+    this.allOrders().filter((o) => this.inRange(o.placed) && (!this.chosenMarket() || o.symbol === this.chosenMarket())),
   );
   protected readonly reviewNote = computed(() =>
     this.reviewError() || (this.review() ? `every fill and order since the last reset: ${this.reviewExecutions().length} fills, ${this.periodOrders().length} orders` : 'the fills on show'));
@@ -587,7 +674,7 @@ export class TradeAnalytics {
   );
   protected readonly timeTick = (v: number): string => {
     const d = new Date(v);
-    return this.period() === 'today'
+    return this.from() && this.from() === this.to()
       ? d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
       : d.toLocaleDateString([], { month: 'short', day: 'numeric' });
   };
@@ -664,6 +751,17 @@ export class TradeAnalytics {
 
   constructor() {
     void this.loadReview();
+    // A new day at midnight: "Today" moves on to it.
+    const timer = setInterval(() => {
+      const day = dayKey(new Date());
+      if (day !== this.today()) {
+        this.today.set(day);
+        if (this.preset() !== 'custom') {
+          this.usePreset(this.preset() as 'today');
+        }
+      }
+    }, 30_000);
+    inject(DestroyRef).onDestroy(() => clearInterval(timer));
     // Load the price history of the contracts filled in the past two days (the most traded first).
     effect(() => {
       const twoDays = Date.now() - 2 * 86400_000;

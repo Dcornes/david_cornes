@@ -103,6 +103,28 @@ KALSHI_READ = TokenBucket("Kalshi reads", _kalshi_read * HEADROOM, _kalshi_read 
 KALSHI_BALANCE = TokenBucket("Kalshi balance", 1 * HEADROOM, 1)
 POLYMARKET = TokenBucket("Polymarket US", 25 * HEADROOM, 25 * HEADROOM)
 POLYMARKET_READ_RESERVE = 5  # requests a second a read leaves for orders
+# Kalshi's public market data (listing games' markets, prices, scores): no account, so its budget is
+# per IP address. Its docs give no number for it: 15 a second still drew 429s while every game was
+# listed after a restart, so this is set lower.
+KALSHI_PUBLIC = TokenBucket("Kalshi public", 6, 10)
+KALSHI_HOST = "api.elections.kalshi.com"
+
+
+async def _kalshi_public_request(request: httpx.Request) -> None:
+    if request.url.host == KALSHI_HOST and "KALSHI-ACCESS-KEY" not in request.headers:
+        await KALSHI_PUBLIC.acquire(1, reserve=0)
+
+
+async def _kalshi_public_response(response: httpx.Response) -> None:
+    if response.status_code == 429 and response.request.url.host == KALSHI_HOST:
+        KALSHI_PUBLIC.back_off(1.0)
+
+
+def public_client(**options) -> httpx.AsyncClient:
+    """An HTTP client whose unsigned requests to Kalshi keep within KALSHI_PUBLIC (and hold every
+    such request back a second when Kalshi says 429)."""
+    return httpx.AsyncClient(event_hooks={"request": [_kalshi_public_request], "response": [_kalshi_public_response]},
+                             **options)
 
 
 async def limited(client: httpx.AsyncClient, bucket: TokenBucket, method: str, url: str,

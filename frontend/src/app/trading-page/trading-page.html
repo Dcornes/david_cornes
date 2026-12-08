@@ -109,23 +109,37 @@
         </tbody>
       </table>
       <p class="totals">
-        <span title="Every leg's fees, on both platforms">Total fees</span>
+        <span class="day-note muted" title="The day's figures start again at midnight on this computer's clock">Today</span>
+        <span title="Contracts traded today (each fill trades its quantity on both platforms)">Contracts</span>
+        <strong>{{ a.contracts | number: '1.0-0' }}</strong>
+        <span class="muted">({{ a.fills }} fill{{ a.fills === 1 ? '' : 's' }})</span>
+        <span class="sep" aria-hidden="true">·</span>
+        <span title="Every leg's fees today, on both platforms">Fees</span>
         <strong>{{ '$' + (a.totalFees | number: '1.2-2') }}</strong>
         <span class="sep" aria-hidden="true">·</span>
-        <span title="Before fees. Hedges count as locked in: long on one platform and short the same on the other pays the same however it settles, so it only moves while something is unhedged. Each platform's P/L above still marks its side at today's prices.">Gross P/L</span>
+        <span title="Today's fills, before fees. Hedges count as locked in: long on one platform and short the same on the other pays the same however it settles, so it only moves while something is unhedged. Each platform's P/L above still marks its side at today's prices.">Gross P/L</span>
         <strong [class]="pnlClass(a.totalPnl)">{{ dollars(a.totalPnl) }}</strong>
         <span class="sep" aria-hidden="true">·</span>
-        <span title="Gross P/L less every leg's fees">Net P/L</span>
+        <span title="Today's gross P/L less every leg's fees">Net P/L</span>
         <strong [class]="pnlClass(a.netPnl)">{{ dollars(a.netPnl) }}</strong>
         @if (a.unpriced.length) {
           <span class="unpriced muted" [title]="'Unhedged with no price now (settled, or not streaming), so valued at cost: ' + a.unpriced.join(', ')">
             · {{ a.unpriced.length }} position{{ a.unpriced.length === 1 ? '' : 's' }} at cost
           </span>
         }
+        <button type="button" class="chart-toggle" [attr.aria-expanded]="showPnlChart()" (click)="showPnlChart.set(!showPnlChart())">
+          {{ showPnlChart() ? 'Hide' : 'Show' }} P/L chart
+        </button>
         @if (!liveTrading()?.on) {
           <button type="button" class="reset-paper" (click)="resetPaper()">Reset paper</button>
         }
       </p>
+      @if (showPnlChart()) {
+        <div class="pnl-chart">
+          <app-xy-chart [points]="pnlToday()" [line]="true" label="Today's running net P/L, each dot a fill" xLabel="Time today" yLabel="Net P/L ($)"
+                        [xFormat]="timeTick" [yFormat]="dollarTick" empty="No fills yet today." />
+        </div>
+      }
     } @else {
       <p class="muted note">Paper trading runs only on a local server.</p>
     }
@@ -135,6 +149,9 @@
     <button type="button" role="tab" [attr.aria-selected]="view() === 'trading'" (click)="view.set('trading')">Trading</button>
     <button type="button" role="tab" [attr.aria-selected]="view() === 'spray'" (click)="view.set('spray')">Spray table</button>
     <button type="button" role="tab" [attr.aria-selected]="view() === 'analytics'" (click)="view.set('analytics')">Analytics</button>
+    <button type="button" role="tab" [attr.aria-selected]="view() === 'auto'" (click)="view.set('auto')">
+      Auto trader@if (paper()?.auto?.on) { <span class="auto-on">on</span> }
+    </button>
   </nav>
 
   @if (view() === 'spray') {
@@ -142,6 +159,9 @@
                      [live]="!!liveTrading()?.on" (expand)="listExtras($event)" (open)="viewMarket($event)" />
   } @else if (view() === 'analytics') {
     <app-trade-analytics [fills]="shownFills()" [orders]="shownOrders()" [live]="isLive()" />
+  } @else if (view() === 'auto') {
+    <app-auto-trader [state]="paper()?.auto ?? null" [snapshots]="snapshots()" [funds]="exchangeFunds()" [live]="liveTrading()"
+                     (open)="viewMarket($event)" />
   }
 
   <div class="board" [hidden]="view() !== 'trading'" [class.dragging]="dragging()" (drop)="drop($event)" (dragover)="$event.preventDefault()">

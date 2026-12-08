@@ -311,3 +311,15 @@ def test_a_clip_must_fit_the_quantity() -> None:
     with pytest.raises(ValueError):
         paper_trading.check("Kalshi-Polymarket", "buy", -0.1, 10, clip=0)
     assert PaperTrader().place("Cowboys win", "Kalshi-Polymarket", "buy", -0.1, 10, clip=10).clip is None  # all at once
+
+
+def test_fills_are_whole_contracts_even_when_a_book_shows_part_ones() -> None:
+    trader = PaperTrader()
+    order = trader.place("Cowboys win", "Kalshi-Polymarket", "buy", -0.10, 10)
+    fills = trader.match(snapshot((0.20, 300, 0.22, 300), (0.33, 6.37, 0.34, 40)))  # 6.37 on Polymarket's bid
+    assert fills[0]["quantity"] == 6 and order.filled == 6
+
+
+def test_orders_are_whole_contracts() -> None:
+    with pytest.raises(ValueError, match="whole"):
+        PaperTrader().place("Cowboys win", "Kalshi-Polymarket", "buy", -0.10, 2.5)

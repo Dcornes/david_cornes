@@ -281,10 +281,14 @@ def load(keep: int = paper_trading.MAX_ORDERS) -> tuple[list[paper_trading.Order
 def review() -> dict | None:
     """Every order and fill since the paper accounts' last reset (and every live one), for the
     trading screen's review charts: the screen itself keeps only the latest (MAX_ORDERS, MAX_FILLS).
-    Fills come without their legs. None without a database. Raises if the database fails."""
+    Fills come with their legs. None without a database. Raises if the database fails."""
     if not enabled():
         return None
     with db.pooled_connection() as connection:
         orders = [asdict(to_order(row)) for row in connection.execute(REVIEW_ORDERS).fetchall()]
-        fills = [to_fill(row, {}) for row in connection.execute(LOAD_TRADES).fetchall()]
+        legs: dict[str, list[dict]] = {}
+        for platform in TABLES:
+            for row in connection.execute(load_legs(platform)).fetchall():
+                legs.setdefault(row[0], []).append(to_leg(platform, row))
+        fills = [to_fill(row, legs) for row in connection.execute(LOAD_TRADES).fetchall()]
     return {"orders": orders, "fills": fills}

@@ -1,6 +1,6 @@
 import { PaperFill } from '../predictions-page/paper';
 import {
-  busiestMinutes, byFillPrice, byWait, cumulative, execution, fillByDistance, fillRate, smallFills, hedgeOutcomes, hedges, histogram, legsByPlatform, markouts, markoutSummary, midAt, netByMarket, summarize,
+  busiestMinutes, byFillPrice, dailyPnl, dayKey, inDays, presetDays, byWait, cumulative, execution, fillByDistance, fillRate, smallFills, hedgeOutcomes, hedges, histogram, legsByPlatform, markouts, markoutSummary, midAt, netByMarket, summarize,
 } from './analytics-stats';
 import { logTicks, niceTicks } from './xy-chart';
 
@@ -54,8 +54,8 @@ describe('execution analytics', () => {
     const list = [execution(fill()), execution(fill({ arrival: 0.02 })), execution(fill({ arrival: 0.03 }))];
     expect(histogram(list)).toEqual([{ from: -1, contracts: 10 }, { from: -0.5, contracts: 0 }, { from: 0, contracts: 10 }, { from: 0.5, contracts: 10 }]);
     expect(legsByPlatform(list)).toEqual([
-      { platform: 'Kalshi', legs: 3, slippage: 1, worst: 1 },
-      { platform: 'Polymarket', legs: 3, slippage: 0, worst: 0 },
+      { platform: 'Kalshi', legs: 3, contracts: 30, slippage: 1, worst: 1 },
+      { platform: 'Polymarket', legs: 3, contracts: 30, slippage: 0, worst: 0 },
     ]);
   });
 
@@ -182,5 +182,25 @@ describe('what the trades say', () => {
   it('counts fills under a contract and their share of the fees', () => {
     expect(smallFills([execution(fill({ quantity: 0.5, fees: 0.1 })), execution(fill({ quantity: 10, fees: 0.3 }))]))
       .toEqual({ fills: 1, share: 0.5, feeShare: 0.25 });
+  });
+
+  describe('days', () => {
+    it('keys times by the local day and picks date ranges', () => {
+      const now = new Date(2026, 11, 8, 15, 0);
+      expect(dayKey(now)).toBe('2026-12-08');
+      expect(presetDays('today', now)).toEqual(['2026-12-08', '2026-12-08']);
+      expect(presetDays('yesterday', now)).toEqual(['2026-12-07', '2026-12-07']);
+      expect(presetDays('week', now)).toEqual(['2026-12-02', '2026-12-08']);
+      expect(presetDays('all', now)).toEqual(['', '']);
+      const at = new Date(2026, 11, 7, 23, 59).toISOString();
+      expect([inDays(at, '2026-12-07', '2026-12-07'), inDays(at, '2026-12-08', ''), inDays(at, '', '')]).toEqual([true, false, true]);
+    });
+
+    it('adds up P/L and contracts by day', () => {
+      const late = new Date(2026, 11, 7, 23, 0).toISOString();
+      const early = new Date(2026, 11, 8, 1, 0).toISOString();
+      const days = dailyPnl([execution(fill({ at: early })), execution(fill({ at: late })), execution(fill({ at: late, quantity: 5 }))]);
+      expect(days.map((d) => [d.day, d.fills, d.contracts])).toEqual([['2026-12-07', 2, 15], ['2026-12-08', 1, 10]]);
+    });
   });
 });

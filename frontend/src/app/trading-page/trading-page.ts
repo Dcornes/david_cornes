@@ -15,15 +15,19 @@ import { ExtraMarket, ExtraList, MarketPicker } from './market-picker';
 import { GridInstrument, OrdersGrid } from './orders-grid';
 import { Funds, SprayOrder, sprayPlan, SprayTable, SprayTicket, sidesOverlap, spreadMidCents } from './spray-table';
 import { TradeAnalytics } from './trade-analytics';
+import { AutoTraderView } from './auto-trader';
+import { dayKey } from './analytics-stats';
+import { XYChart, XYPoint } from './xy-chart';
 import { CandleSeries, ChartLevel, ChartOrder, LineSeries, TimeChart } from './time-chart';
 import {
   ColumnLayout, Layout, loadLayout, movePanel, PanelId, PANELS, resizeColumns, resizePanel, saveLayout, defaultLayout, toggleCollapsed,
 } from './trading-layout';
-import { asKalshiFirst, breakevenFee, estimate, exchangePnl, isToday, lockedPnl, working, mid, PricePoint, quoteOf, rangePrices, reserved, unsettled } from './trading-stats';
+import { asKalshiFirst, breakevenFee, estimate, exchangePnl, lockedPnl, working, mid, PricePoint, quoteOf, rangePrices, reserved, unsettled } from './trading-stats';
 
 const PLATFORMS = ['Kalshi', 'Polymarket'];
 const LEVELS = 50; // each platform's levels asked for: enough to fill the ladder's 40 cents
 const DEPTH_MS = 1000; // how often to ask for the order books
+const DEPTH_RETRY_MS = 15_000; // how long to wait after the server had none for a contract
 const LIVE_POINT_MS = 1000; // at most one live price point a second
 const BLUE = '#2a78d6'; // bids, and a rising candle
 const RED = '#e34948'; // asks, and a falling candle
@@ -111,7 +115,7 @@ interface Ticket {
  * platform's paper account. Nothing is sent to either platform.
  */
 @Component({
-  imports: [DatePipe, DecimalPipe, DepthLadder, FormsModule, MarketPicker, OrdersGrid, RouterLink, SiteNav, SprayTable, TimeChart, TimeZonePipe, TradeAnalytics],
+  imports: [AutoTraderView, DatePipe, DecimalPipe, DepthLadder, FormsModule, MarketPicker, OrdersGrid, RouterLink, SiteNav, SprayTable, TimeChart, TimeZonePipe, TradeAnalytics, XYChart],
   providers: [MarketStream],
   selector: 'app-trading-page',
   styleUrls: ['../shared/markets/markets.css', './trading-page.css'],
@@ -200,6 +204,11 @@ export class TradingPage implements OnInit, OnDestroy {
     return depth && depth.symbol === this.symbol() ? (depth.last ?? null) : null;
   });
   private depthTimer?: ReturnType<typeof setInterval>;
+  /** A contract whose order books the server didn't have (404): not asked again until `until`. */
+  private depthMissing: { symbol: string; until: number } | null = null;
+  /** Today on this computer's clock (YYYY-MM-DD): the day's P/L, fees and contracts start again at midnight. */
+  protected readonly today = signal(dayKey(new Date()));
+  private dayTimer?: ReturnType<typeof setInterval>;
 
   // --- Price history (the past two days, then live) ---
   private readonly history = signal<{ symbol: string; points: PricePoint[] } | null>(null);
@@ -270,10 +279,14 @@ export class TradingPage implements OnInit, OnDestroy {
   }
 
   /** The screen's view: the trading panels, the spray table, or the analytics of the fills. */
-  protected readonly view = signal<'trading' | 'spray' | 'analytics'>('trading');
+  protected readonly view = signal<'trading' | 'spray' | 'analytics' | 'auto'>('trading');
   /** Each account's money free for new orders, for the spray table. */
   protected readonly funds = computed<Funds[]>(() =>
     (this.accounts()?.rows ?? []).map((r) => ({ platform: r.platform, available: r.available })),
+  );
+  /** The real accounts' money free for new orders (the auto trader only trades live). */
+  protected readonly exchangeFunds = computed<Funds[]>(() =>
+    PLATFORMS.map((platform) => ({ platform, available: this.paper()?.exchange_balances?.[platform]?.available ?? null })),
   );
   /** The orders and fills on show (live or paper), oldest first, for the analytics. */
   protected readonly shownOrders = computed(() => (this.paper()?.orders ?? []).filter((o) => !!o.live === this.isLive()));
@@ -409,7 +422,9 @@ export class TradingPage implements OnInit, OnDestroy {
     }
     const live = !!paper.live?.on; // live: the real accounts' money and live fills only; off: paper's
     const fills = paper.fills.filter((f) => !!f.live === live);
-    const today = exchangePnl(fills.filter((f) => isToday(f.at)), this.snapshots(), PLATFORMS);
+    const day = this.today();
+    const todays = fills.filter((f) => dayKey(f.at) === day); // the day's figures start again at midnight
+    const today = exchangePnl(todays, this.snapshots(), PLATFORMS);
     const all = exchangePnl(fills, this.snapshots(), PLATFORMS);
     const held = reserved(paper.orders.filter((o) => !!o.live === live), PLATFORMS);
     const tied = unsettled(fills, PLATFORMS); // the live or paper fills on show
@@ -433,15 +448,37 @@ export class TradingPage implements OnInit, OnDestroy {
     });
     // The total counts hedges as locked (it only moves while something's unhedged); each platform's
     // own P/L and balance above still mark its side at today's prices.
-    const total = lockedPnl(fills, this.snapshots(), PLATFORMS);
+    const total = lockedPnl(todays, this.snapshots(), PLATFORMS);
     return {
       rows,
-      totalPnl: total.gross, // before fees
-      netPnl: total.net, // after fees
+      totalPnl: total.gross, // today's, before fees
+      netPnl: total.net, // today's, after fees
       unpriced: total.unpriced,
-      totalFees: PLATFORMS.reduce((sum, p) => sum + all[p].fees, 0),
+      totalFees: PLATFORMS.reduce((sum, p) => sum + today[p].fees, 0),
+      contracts: todays.reduce((sum, f) => sum + f.quantity, 0),
+      fills: todays.length,
     };
   });
+
+  /** Today's running net P/L, fill by fill (live or paper, as on show), for the chart by the accounts. */
+  protected readonly pnlToday = computed<XYPoint[]>(() => {
+    const day = this.today();
+    let total = 0;
+    return this.shownFills()
+      .filter((f) => dayKey(f.at) === day)
+      .map((f) => {
+        total += f.net_pnl;
+        return {
+          x: Date.parse(f.at),
+          y: Math.round(total * 1e6) / 1e6,
+          color: f.net_pnl < 0 ? RED : BLUE,
+          tip: [f.symbol, (f.side === 'buy' ? 'Buy ' : 'Sell ') + f.quantity + ' · net ' + signedDollars(f.net_pnl), 'Today ' + signedDollars(total)].join('\n'),
+        };
+      });
+  });
+  protected readonly showPnlChart = signal(true);
+  protected readonly timeTick = (v: number): string => new Date(v).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  protected readonly dollarTick = (v: number): string => (v < 0 ? '−' : '') + '$' + Math.abs(v).toFixed(Math.abs(v) < 10 ? 2 : 0);
 
   /** Live trading: on, available, and why not (from the server). */
   protected readonly liveTrading = computed(() => this.paper()?.live ?? null);
@@ -499,20 +536,28 @@ export class TradingPage implements OnInit, OnDestroy {
     });
     this.market.connect('/api/predictions/stream');
     this.depthTimer = setInterval(() => void this.loadDepth(), DEPTH_MS);
+    this.dayTimer = setInterval(() => this.today.set(dayKey(new Date())), 30_000);
   }
 
   ngOnDestroy(): void {
     document.documentElement.classList.remove('retro-green');
     clearInterval(this.depthTimer);
+    clearInterval(this.dayTimer);
   }
 
   private async loadDepth(): Promise<void> {
     const symbol = this.symbol();
-    if (!symbol || document.hidden) {
+    // A finished event has no order books to ask for (only its price history is shown).
+    if (!symbol || document.hidden || this.isExpired()) {
       return;
+    }
+    const missing = this.depthMissing;
+    if (missing?.symbol === symbol && Date.now() < missing.until) {
+      return; // the server had no books for it a moment ago: ask again less often
     }
     try {
       const response = await fetch(`/api/predictions/trading/depth?symbol=${encodeURIComponent(symbol)}&levels=${LEVELS}`);
+      this.depthMissing = response.status === 404 ? { symbol, until: Date.now() + DEPTH_RETRY_MS } : null;
       if (response.ok) {
         this.depth.set(await response.json());
         this.depthError.set('');

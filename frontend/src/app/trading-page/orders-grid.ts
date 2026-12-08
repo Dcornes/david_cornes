@@ -1,9 +1,22 @@
 import { DatePipe, DecimalPipe } from '@angular/common';
-import { Component, input, output, signal } from '@angular/core';
+import { Component, computed, input, output, signal } from '@angular/core';
 import { PaperFill, PaperOrder } from '../predictions-page/paper';
 import { Estimate } from './trading-stats';
 
 const LIMIT = 10; // working orders and fills shown per contract until "Show all"
+
+/** The grid's columns that sort, and what each sorts by. */
+const SORTS = {
+  symbol: (g: GridInstrument) => g.symbol,
+  working: (g: GridInstrument) => g.working.length,
+  filled: (g: GridInstrument) => g.fills.length,
+  kalshi: (g: GridInstrument) => g.positions['Kalshi'] ?? 0,
+  polymarket: (g: GridInstrument) => g.positions['Polymarket'] ?? 0,
+  gross: (g: GridInstrument) => g.gross,
+  fees: (g: GridInstrument) => g.fees,
+  net: (g: GridInstrument) => g.net,
+} as const;
+type SortKey = keyof typeof SORTS;
 
 /** A working order as the grid shows it: on the Kalshi − Polymarket book, with where that book
  * is now and what it would make if it filled. */
@@ -37,6 +50,8 @@ export interface GridInstrument {
   imports: [DatePipe, DecimalPipe],
   template: `
     <div class="toolbar">
+      <input type="search" class="search" placeholder="Search instruments or order ids" aria-label="Search the orders"
+             [value]="search()" (input)="search.set($any($event.target).value)" />
       <span class="muted">{{ totalWorking() }} working · {{ totalFills() }} filled</span>
       <button type="button" class="cancel-all" [disabled]="!totalWorking()" (click)="cancelAll.emit()">Cancel all</button>
     </div>
@@ -45,19 +60,18 @@ export interface GridInstrument {
         <thead>
           <tr>
             <th scope="col" class="arrow"><span class="visually-hidden">Open</span></th>
-            <th scope="col">Instrument</th>
-            <th scope="col" class="num">Working</th>
-            <th scope="col" class="num">Filled</th>
-            <th scope="col" class="num">Kalshi pos</th>
-            <th scope="col" class="num">Poly pos</th>
-            <th scope="col" class="num">Gross</th>
-            <th scope="col" class="num">Fees</th>
-            <th scope="col" class="num">Net</th>
+            @for (c of columns; track c.key) {
+              <th scope="col" [class.num]="c.key !== 'symbol'" [attr.aria-sort]="ariaSort(c.key)">
+                <button type="button" class="sort" (click)="sortBy(c.key)" [title]="'Sort by ' + c.label">
+                  {{ c.label }}<span class="arrowhead" aria-hidden="true">{{ sort()?.key === c.key ? (sort()!.up ? '▲' : '▼') : '' }}</span>
+                </button>
+              </th>
+            }
             <th scope="col"><span class="visually-hidden">Actions</span></th>
           </tr>
         </thead>
         <tbody>
-          @for (g of instruments(); track g.symbol) {
+          @for (g of rows(); track g.symbol) {
             @let open = isOpen(g.symbol);
             <tr class="instrument" [class.current]="g.symbol === current()">
               <td class="arrow">
@@ -201,6 +215,8 @@ export interface GridInstrument {
                 </td>
               </tr>
             }
+          } @empty {
+            <tr><td></td><td colspan="9" class="muted">Nothing matches "{{ search() }}".</td></tr>
           }
         </tbody>
       </table>
@@ -210,7 +226,13 @@ export interface GridInstrument {
   `,
   styles: `
     :host { display: block; font-size: 0.75rem; font-variant-numeric: tabular-nums; }
-    .toolbar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.35rem; }
+    .toolbar { display: flex; align-items: center; gap: 0.75rem; margin-bottom: 0.35rem; }
+    .toolbar .cancel-all { margin-left: auto; }
+    .search { min-width: 14rem; padding: 0.15rem 0.45rem; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); color: var(--text); font: inherit; }
+    .sort { padding: 0; border: 0; background: none; color: inherit; font: inherit; font-weight: 600; cursor: pointer; white-space: nowrap; }
+    .sort:hover { color: var(--text); }
+    .sort:focus-visible { outline: 2px solid var(--accent); }
+    .arrowhead { display: inline-block; min-width: 0.8em; margin-left: 0.2em; font-size: 0.6rem; }
     table { width: 100%; border-collapse: collapse; }
     th, td { padding: 0.25rem 0.4rem; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
     thead th { color: var(--muted); font-weight: 600; }
@@ -255,6 +277,56 @@ export class OrdersGrid {
   readonly cancel = output<number>();
   readonly cancelSymbol = output<string>();
   readonly cancelAll = output<void>();
+
+  protected readonly columns: { key: SortKey; label: string }[] = [
+    { key: 'symbol', label: 'Instrument' }, { key: 'working', label: 'Working' }, { key: 'filled', label: 'Filled' },
+    { key: 'kalshi', label: 'Kalshi pos' }, { key: 'polymarket', label: 'Poly pos' }, { key: 'gross', label: 'Gross' },
+    { key: 'fees', label: 'Fees' }, { key: 'net', label: 'Net' },
+  ];
+  /** Words to find in an instrument's name or title, or an order id. */
+  protected readonly search = signal('');
+  /** The column sorted by and which way (none: the contract on show first, then by name). */
+  protected readonly sort = signal<{ key: SortKey; up: boolean } | null>(null);
+
+  /** The instruments matching the search, sorted. */
+  protected readonly rows = computed(() => {
+    const words = this.search().trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const matches = (g: GridInstrument) => {
+      const ids = [...g.working.map((w) => w.order.id), ...g.fills.map((f) => f.order_id)].join(' ');
+      const text = (g.symbol + ' ' + g.title + ' ' + ids).toLowerCase();
+      return words.every((w) => text.includes(w));
+    };
+    const list = this.instruments().filter(matches);
+    const sort = this.sort();
+    if (!sort) {
+      return list;
+    }
+    const read = SORTS[sort.key];
+    return [...list].sort((a, b) => {
+      const x = read(a);
+      const y = read(b);
+      const order = typeof x === 'string' ? x.localeCompare(y as string) : (x as number) - (y as number);
+      return sort.up ? order : -order;
+    });
+  });
+
+  /** A header click: sort by it (names A to Z first, numbers biggest first), again to turn it round, a third time to stop. */
+  protected sortBy(key: SortKey): void {
+    const now = this.sort();
+    const first = key === 'symbol';
+    if (now?.key !== key) {
+      this.sort.set({ key, up: first });
+    } else if (now.up === first) {
+      this.sort.set({ key, up: !first });
+    } else {
+      this.sort.set(null);
+    }
+  }
+
+  protected ariaSort(key: SortKey): string | null {
+    const now = this.sort();
+    return now?.key === key ? (now.up ? 'ascending' : 'descending') : null;
+  }
 
   /** Rows opened or closed by hand (the rest: only the current contract's is open). */
   private readonly toggled = signal<Record<string, boolean>>({});

@@ -17,5 +17,5 @@ def unlimited_rate_limits(monkeypatch):
     """Each test gets fresh, unlimited exchange buckets (tests/test_rate_limits.py tests real ones)."""
     from app import rate_limits
 
-    for name in ("KALSHI_WRITE", "KALSHI_READ", "KALSHI_BALANCE", "POLYMARKET"):
+    for name in ("KALSHI_WRITE", "KALSHI_READ", "KALSHI_BALANCE", "KALSHI_PUBLIC", "POLYMARKET"):
         monkeypatch.setattr(rate_limits, name, rate_limits.TokenBucket(name, 1e9, 1e9))

@@ -250,8 +250,12 @@ def check(book: str, side: str, price: float, quantity: float, clip: float | Non
         raise ValueError("price must be between -1 and 1 dollars")
     if quantity <= 0:
         raise ValueError("quantity must be above 0")
+    if quantity != int(quantity):
+        raise ValueError("quantity must be a whole number of contracts")
     if clip is not None and not 0 < clip <= quantity:
         raise ValueError("clip must be above 0 and at most the quantity")
+    if clip is not None and clip != int(clip):
+        raise ValueError("clip must be a whole number of contracts")
 
 
 class PaperTrader:
@@ -439,7 +443,10 @@ class PaperTrader:
                 working = order.working()
                 if working <= 1e-9:
                     break  # a reload order between clips
-                quantity = min(working, offered)
+                # Whole contracts only: the platforms' books can show part-contracts (Polymarket US
+                # sizes like 12.37), but an order trades whole ones. (min with `working` lets an old
+                # order's part-contract remainder, from before this, still finish.)
+                quantity = min(working, math.floor(offered + 1e-9))
                 if quantity <= 1e-9:
                     continue
                 step[1] -= quantity  # what one order takes isn't there for the next
