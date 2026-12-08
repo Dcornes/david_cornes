@@ -1,6 +1,6 @@
 import { MarketSnapshot } from '../shared/markets/market-stream';
 import { PaperFill } from '../predictions-page/paper';
-import { candles, exchangePnl, isToday, lockedPnl, mid, rangePrices, reserved, unsettled, working } from './trading-stats';
+import { candles, exchangePnl, isToday, lockedPnl, mid, rangePrices, reserved, unsettled, withSettlements, working } from './trading-stats';
 
 function snapshot(kalshi: [string, string], polymarket: [string, string]): MarketSnapshot {
   const side = (exchange: string, [bid, ask]: [string, string]) => ({ exchange, bid, ask, bid_quantity: '100', ask_quantity: '100', timestamp: '' });
@@ -118,5 +118,40 @@ describe('the trading screen', () => {
     expect(rangePrices(5, 5, 1)).toEqual([5]);
     expect(rangePrices(null, 5, 1)).toEqual([]);
     expect(rangePrices(1, 5, 0)).toEqual([]);
+  });
+});
+
+describe('withSettlements', () => {
+  const fill = (platform: string, action: 'buy' | 'sell', price: number, quantity: number, at: string): PaperFill =>
+    ({ symbol: 'Cowboys win', quantity, at, legs: [{ platform, action, price, fee: 0 }] }) as unknown as PaperFill;
+  const settled = { symbol: 'Cowboys win', ticker: 'KX-DAL', value: 1, at: '2026-12-08T12:00:00Z' };
+
+  it('closes what each platform held at the result, so nothing is tied up and P/L is what it paid', () => {
+    const fills = [fill('Kalshi', 'buy', 0.3, 10, '2026-12-08T10:00:00Z'), fill('Polymarket', 'sell', 0.4, 10, '2026-12-08T10:00:00Z')];
+    const all = withSettlements(fills, [settled]);
+    expect(all.filter((f) => f.settlement).map((f) => [f.legs[0].platform, f.legs[0].action, f.quantity])).toEqual([
+      ['Kalshi', 'sell', 10],
+      ['Polymarket', 'buy', 10],
+    ]);
+    expect(unsettled(all, ['Kalshi', 'Polymarket'])).toEqual({ Kalshi: 0, Polymarket: 0 });
+    const pnl = exchangePnl(all, new Map(), ['Kalshi', 'Polymarket']);
+    expect(pnl['Kalshi'].gross).toBeCloseTo(7); // YES bought at 30¢ paid $1
+    expect(pnl['Polymarket'].gross).toBeCloseTo(-6); // NO bought at 60¢ paid nothing
+    expect(pnl['Kalshi'].unpriced).toEqual([]);
+  });
+
+  it('only settles what was held before it, and nothing without settlements', () => {
+    const later = fill('Kalshi', 'buy', 0.5, 4, '2026-12-08T13:00:00Z'); // the next game's, same name
+    const all = withSettlements([fill('Kalshi', 'buy', 0.3, 10, '2026-12-08T10:00:00Z'), later], [settled]);
+    expect(all.map((f) => (f.settlement ? 'settle ' : '') + f.quantity)).toEqual(['10', 'settle 10', '4']);
+    expect(unsettled(all, ['Kalshi'])['Kalshi']).toBeCloseTo(2);
+    expect(withSettlements([later], undefined)).toEqual([later]);
+  });
+});
+
+describe('unsettled, told what is really held', () => {
+  it('leaves out contracts the account no longer holds', () => {
+    const f = (symbol: string) => ({ symbol, quantity: 10, at: '', legs: [{ platform: 'Kalshi', action: 'buy', price: 0.3, fee: 0 }] }) as unknown as PaperFill;
+    expect(unsettled([f('A'), f('B')], ['Kalshi'], (_, symbol) => symbol === 'A')['Kalshi']).toBeCloseTo(3);
   });
 });

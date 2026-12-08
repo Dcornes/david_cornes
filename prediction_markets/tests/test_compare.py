@@ -141,7 +141,7 @@ def find(monkeypatch, count: int, **kwargs) -> tuple[list[str], list[str]]:
     async def open_games(client, series):
         return [g for g in (DECIDED, PANTHERS, CHIEFS, NUGGETS, NUGGETS_LATER, LAKERS) if g.series == series]
 
-    async def find_game(client, sport, day, away, home):
+    async def find_game(client, sport, day, away, home, names=None):
         sports.append(sport)
         return polymarket_us.PolymarketUSGame(f"{sport}-{away}-{home}", f"aec-{sport}-{away}-{home}", "", None,
                                               {away: away, home: home}, away)
@@ -238,3 +238,7 @@ def test_game_info_has_each_platforms_rate() -> None:
     assert fees(own, {"KXNFLGAME": 0.07})["Kalshi"] == 0.14
     flat = {**EVENT, "fee_type_override": "flat", "fee_multiplier_override": 1}
     assert fees(flat, {"KXNFLGAME": 0.07})["Kalshi"] is None
+
+
+def test_college_leagues_are_searched_too() -> None:
+    assert compare.LEAGUES[kalshi.NCAAF_GAMES] == "cfb" and compare.LEAGUES[kalshi.NCAAMB_GAMES] == "cbb"

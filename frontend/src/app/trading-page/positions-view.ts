@@ -2,9 +2,9 @@ import { DatePipe, DecimalPipe } from '@angular/common';
 import { Component, computed, effect, input, OnInit, output, signal, untracked } from '@angular/core';
 import { MarketSnapshot } from '../shared/markets/market-stream';
 import { GameInfo } from '../predictions-page/predictions-page';
-import { PaperFill } from '../predictions-page/paper';
+import { PaperFill, Settlement } from '../predictions-page/paper';
 import { ExtraMarket } from './market-picker';
-import { quoteOf } from './trading-stats';
+import { quoteOf, withSettlements } from './trading-stats';
 
 const PLATFORMS = ['Kalshi', 'Polymarket'] as const;
 type Platform = (typeof PLATFORMS)[number];
@@ -211,6 +211,8 @@ export class PositionsView implements OnInit {
   /** The fills on show (live or paper, as the screen is), newest first. */
   readonly fills = input<PaperFill[]>([]);
   readonly live = input(false);
+  /** Finished markets closed at their results: no longer held. */
+  readonly settlements = input<Settlement[]>([]);
   /** The markets still live: the games on show and the extra markets streamed that haven't finished. */
   readonly markets = input<Market[]>([]);
   readonly snapshots = input<Map<string, MarketSnapshot>>(new Map());
@@ -266,11 +268,11 @@ export class PositionsView implements OnInit {
     const review = this.review();
     const shown = [...this.fills()].reverse();
     if (!review) {
-      return shown;
+      return withSettlements(shown, this.settlements());
     }
     const seen = new Set(review.map((f) => f.trade_id));
-    return [...review.filter((f) => !!f.live === this.live()), ...shown.filter((f) => !f.trade_id || !seen.has(f.trade_id))]
-      .sort((a, b) => a.at.localeCompare(b.at));
+    const all = [...review.filter((f) => !!f.live === this.live()), ...shown.filter((f) => !f.trade_id || !seen.has(f.trade_id))];
+    return withSettlements(all.sort((a, b) => a.at.localeCompare(b.at)), this.settlements());
   });
 
   /** Every market held (contracts on either platform), live or finished. */

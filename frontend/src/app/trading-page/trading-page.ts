@@ -23,7 +23,7 @@ import { CandleSeries, ChartLevel, ChartOrder, LineSeries, TimeChart } from './t
 import {
   ColumnLayout, Layout, loadLayout, movePanel, PanelId, PANELS, resizeColumns, resizePanel, saveLayout, defaultLayout, toggleCollapsed,
 } from './trading-layout';
-import { asKalshiFirst, breakevenFee, estimate, exchangePnl, lockedPnl, working, mid, PricePoint, quoteOf, rangePrices, reserved, unsettled } from './trading-stats';
+import { asKalshiFirst, breakevenFee, estimate, exchangePnl, lockedPnl, working, mid, PricePoint, quoteOf, rangePrices, reserved, unsettled, withSettlements } from './trading-stats';
 
 const PLATFORMS = ['Kalshi', 'Polymarket'];
 const LEVELS = 50; // each platform's levels asked for: enough to fill the ladder's 40 cents
@@ -378,7 +378,8 @@ export class TradingPage implements OnInit, OnDestroy {
       const rates = game?.fees ?? undefined;
       const fills = this.fills().filter((f) => f.symbol === symbol);
       const positions: Record<string, number> = {};
-      for (const fill of fills) {
+      // what's still held: a finished market's holdings closed at its result
+      for (const fill of withSettlements(fills, paper.settlements?.filter((x) => x.symbol === symbol))) {
         for (const leg of fill.legs) {
           positions[leg.platform] = (positions[leg.platform] ?? 0) + (leg.action === 'buy' ? 1 : -1) * fill.quantity;
         }
@@ -442,13 +443,17 @@ export class TradingPage implements OnInit, OnDestroy {
       return null;
     }
     const live = !!paper.live?.on; // live: the real accounts' money and live fills only; off: paper's
-    const fills = paper.fills.filter((f) => !!f.live === live);
+    const traded = paper.fills.filter((f) => !!f.live === live);
     const day = this.today();
-    const todays = fills.filter((f) => dayKey(f.at) === day); // the day's figures start again at midnight
+    const tradedToday = traded.filter((f) => dayKey(f.at) === day); // the day's figures start again at midnight
+    // finished markets closed at their results (a day's: only what was bought that day)
+    const fills = withSettlements(traded, paper.settlements);
+    const todays = withSettlements(tradedToday, paper.settlements?.filter((s) => dayKey(s.at) === day));
     const today = exchangePnl(todays, this.snapshots(), PLATFORMS);
     const all = exchangePnl(fills, this.snapshots(), PLATFORMS);
     const held = reserved(paper.orders.filter((o) => !!o.live === live), PLATFORMS);
-    const tied = unsettled(fills, PLATFORMS); // the live or paper fills on show
+    // the live or paper fills on show; paper: only what the accounts still hold
+    const tied = unsettled(fills, PLATFORMS, live ? undefined : (platform, symbol) => !!paper.accounts[platform]?.positions[symbol]);
     const rows = PLATFORMS.map((platform) => {
       const exchange = paper.exchange_balances?.[platform] ?? null;
       const account = paper.accounts[platform];
@@ -476,8 +481,8 @@ export class TradingPage implements OnInit, OnDestroy {
       netPnl: total.net, // today's, after fees
       unpriced: total.unpriced,
       totalFees: PLATFORMS.reduce((sum, p) => sum + today[p].fees, 0),
-      contracts: todays.reduce((sum, f) => sum + f.quantity, 0),
-      fills: todays.length,
+      contracts: tradedToday.reduce((sum, f) => sum + f.quantity, 0),
+      fills: tradedToday.length,
     };
   });
 

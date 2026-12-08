@@ -75,6 +75,8 @@ export interface PaperFill {
   /** Net P/L of every fill up to this one. */
   total_pnl: number;
   at: string;
+  /** Not a trade: a finished market's holding closed at its result (see withSettlements). */
+  settlement?: boolean;
 }
 
 /** A platform's paper account: positions are YES contracts by symbol (below zero: NO). */
@@ -96,6 +98,16 @@ export interface PaperState {
   exchange_balances?: Record<string, ExchangeBalance>;
   /** The trading screen's auto trader (local server, see backend/app/auto_trader.py). */
   auto?: AutoState;
+  /** Finished markets the paper accounts were paid out on since their last reset (local server). */
+  settlements?: Settlement[];
+}
+
+/** A finished market: what was held of it closed at its result (value: what a YES paid, 1 or 0). */
+export interface Settlement {
+  symbol: string;
+  ticker: string;
+  value: number;
+  at: string;
 }
 
 /** The auto trader: on or off (paper or live, and why it stopped by itself), its settings, the

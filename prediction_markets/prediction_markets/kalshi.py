@@ -14,6 +14,9 @@ import httpx
 API = "https://api.elections.kalshi.com/trade-api/v2"
 NFL_GAMES = "KXNFLGAME"
 NBA_GAMES = "KXNBAGAME"
+NCAAF_GAMES = "KXNCAAFGAME"  # college football
+NCAAMB_GAMES = "KXNCAAMBGAME"  # men's college basketball
+MAX_PAGES = 5  # pages of 100 events read per series (college basketball lists hundreds of games)
 # Market states once trading has stopped for good (a pause mid-game isn't one of these).
 FINISHED = {"closed", "determined", "settled", "finalized"}
 # Taker fees are 0.07 x a multiplier x price x (1 - price) per contract for these fee types (they
@@ -117,11 +120,20 @@ def game_over(prices: dict[str, dict]) -> bool:
 
 
 async def open_games(client: httpx.AsyncClient, series: str = NFL_GAMES) -> list[KalshiGame]:
-    """The series' open games (up to 100, including upcoming ones), most traded first."""
-    response = await client.get(f"{API}/events", params={
-        "series_ticker": series, "status": "open", "with_nested_markets": "true", "limit": 100})
-    response.raise_for_status()
-    games = [g for g in map(parse_game, response.json().get("events", [])) if g]
+    """The series' open games (up to MAX_PAGES x 100, including upcoming ones), most traded first."""
+    events: list[dict] = []
+    cursor = None
+    for _ in range(MAX_PAGES):
+        params = {"series_ticker": series, "status": "open", "with_nested_markets": "true", "limit": 100}
+        response = await client.get(f"{API}/events", params=params | ({"cursor": cursor} if cursor else {}))
+        response.raise_for_status()
+        body = response.json()
+        page = body.get("events") or []
+        events += page
+        cursor = body.get("cursor")
+        if not cursor or len(page) < 100:
+            break
+    games = [g for g in map(parse_game, events) if g]
     return sorted(games, key=lambda g: g.volume, reverse=True)
 
 

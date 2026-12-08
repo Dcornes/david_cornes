@@ -16,6 +16,7 @@ gateway is public. Taker fees: 0.0695 x contracts x price x (1 - price) for API 
 import base64
 import json
 import os
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -34,6 +35,15 @@ MARKETS_PATH = "/v1/ws/markets"
 API_TAKER_RATE = 0.0695
 # Kalshi team codes Polymarket US might write differently (tried as well as the lower-case code).
 ALIASES = {"JAC": "jax", "LAR": "la", "LA": "lar", "GSW": "gs", "NOP": "no", "NYK": "ny", "SAS": "sa"}
+# College leagues: hundreds of teams whose codes mostly differ from Kalshi's ("MTST" is "monst"),
+# so teams are also matched by their display code or school name, and named by school ("Mercer"),
+# as their nicknames repeat ("Bears", "Tigers").
+COLLEGE = {"cfb", "cbb"}
+SOCCER = {"epl", "ucl", "mls"}  # also matched by display code or name ("Fulham" is "Fulham FC")
+MAX_PAGES = 10  # pages of 100 events read per league
+# (league, Kalshi code) -> Polymarket US's code, learned when a game matched by display code or
+# name, so the game's spreads match too (see codes).
+_learned: dict[tuple[str, str], str] = {}
 
 
 class PolymarketUSKey:
@@ -80,8 +90,32 @@ class PolymarketUSGame:
         return f"https://polymarket.us/event/{self.slug}"
 
 
-def codes(kalshi_code: str) -> set[str]:
-    return {kalshi_code.lower(), ALIASES.get(kalshi_code, kalshi_code.lower())}
+def codes(kalshi_code: str, sport: str | None = None) -> set[str]:
+    found = {kalshi_code.lower(), ALIASES.get(kalshi_code, kalshi_code.lower())}
+    learned = _learned.get((sport or "", kalshi_code))
+    return found | {learned} if learned else found
+
+
+def name_key(name: str | None) -> str:
+    """A school's name for matching: "Montana St." and "Montana State" alike."""
+    words = re.sub(r"[^a-z0-9 ]", " ", (name or "").lower().replace("&", " and ")).split()
+    spelled = {"st": "state", "univ": "university", "u": "university"}
+    return " ".join(spelled.get(w, w) for w in words if w not in {"the", "of", "at", "fc", "cf", "sc", "afc"})
+
+
+def find_team(teams: list[dict], code: str, name: str | None, sport: str | None) -> dict | None:
+    """The event's team for a Kalshi code: by code (or a known alias), or in college leagues by
+    its display code ("MER") or school name."""
+    for team in teams:
+        if team_code(team) in codes(code, sport):
+            return team
+    if sport not in COLLEGE | SOCCER:
+        return None
+    for team in teams:
+        if (team.get("displayAbbreviation") or "").upper() == code:
+            return team
+    key = name_key(name)
+    return next((t for t in teams if key and key in (name_key(t.get("name")), name_key(t.get("safeName")))), None)
 
 
 def team_code(team: dict | None) -> str | None:
@@ -100,24 +134,34 @@ def event_day(event: dict) -> date | None:
         return None
 
 
-def parse_game(event: dict, day: date, away: str, home: str) -> PolymarketUSGame | None:
+def parse_game(event: dict, day: date, away: str, home: str, names: dict[str, str] | None = None,
+               sport: str | None = None) -> PolymarketUSGame | None:
     """The game's winner market with its teams keyed by Kalshi's codes, or None if the event isn't
-    this game (other teams, or not on the day or the next: night games are dated in UTC)."""
-    teams = {team_code(t): t for t in event.get("teams") or []}
-    found = {code: next((teams[c] for c in codes(code) if c in teams), None) for code in (away, home)}
-    if None in found.values() or event_day(event) not in (day, day + timedelta(days=1)):
+    this game (other teams, or not on the day or the next: night games are dated in UTC). `names`
+    are Kalshi's team names, for college leagues (see find_team)."""
+    if event_day(event) not in (day, day + timedelta(days=1)):
         return None
+    teams = event.get("teams") or []
+    found = {code: find_team(teams, code, (names or {}).get(code), sport) for code in (away, home)}
+    if None in found.values() or found[away] is found[home]:
+        return None
+    poly_codes = {code: team_code(team) for code, team in found.items()}
     market = next((m for m in event.get("markets") or [] if is_winner_market(m)), None)
     if market is None or not market.get("slug"):
         return None
     long_side = next((s for s in market.get("marketSides") or [] if s.get("long")), None)
     long_team = team_code((long_side or {}).get("team"))
-    long_code = next((code for code in (away, home) if long_team in codes(code)), None)
+    long_code = next((code for code in (away, home) if long_team == poly_codes[code]), None)
     if long_code is None:
         return None
+    for code in (away, home):
+        if poly_codes[code] and poly_codes[code] not in codes(code):
+            _learned[(sport or "", code)] = poly_codes[code]
 
     def name(code: str) -> str:
-        side = next((s for s in market.get("marketSides") or [] if team_code(s.get("team")) in codes(code)), {})
+        if sport in COLLEGE and found[code].get("name"):
+            return found[code]["name"]
+        side = next((s for s in market.get("marketSides") or [] if team_code(s.get("team")) == poly_codes[code]), {})
         return side.get("description") or found[code].get("name") or code
 
     return PolymarketUSGame(slug=event.get("slug", ""), market=market["slug"], title=event.get("title", ""),
@@ -129,21 +173,27 @@ _listings: dict[str, tuple[float, list[dict]]] = {}
 
 
 async def league_events(client: httpx.AsyncClient, sport: str) -> list[dict]:
-    """A league's listed events (reused for LISTING_SECONDS)."""
+    """A league's listed events, up to MAX_PAGES x 100 (reused for LISTING_SECONDS)."""
     known = _listings.get(sport)
     if known and time.monotonic() - known[0] < LISTING_SECONDS:
         return known[1]
-    response = await client.get(f"{GATEWAY}/v2/leagues/{sport}/events", params={"limit": 100})
-    response.raise_for_status()
-    events = response.json().get("events") or []
+    events: list[dict] = []
+    for page in range(MAX_PAGES):
+        response = await client.get(f"{GATEWAY}/v2/leagues/{sport}/events", params={"limit": 100, "offset": page * 100})
+        response.raise_for_status()
+        listed = response.json().get("events") or []
+        events += listed
+        if len(listed) < 100:
+            break
     _listings[sport] = (time.monotonic(), events)
     return events
 
 
-async def find_game(client: httpx.AsyncClient, sport: str, day: date, away: str, home: str) -> PolymarketUSGame | None:
-    """The same game as a Kalshi one (by date and team codes), or None if Polymarket US hasn't listed it."""
+async def find_game(client: httpx.AsyncClient, sport: str, day: date, away: str, home: str,
+                    names: dict[str, str] | None = None) -> PolymarketUSGame | None:
+    """The same game as a Kalshi one (by date and teams), or None if Polymarket US hasn't listed it."""
     for event in await league_events(client, sport):
-        game = parse_game(event, day, away, home)
+        game = parse_game(event, day, away, home, names, sport)
         if game:
             return game
     return None

@@ -77,6 +77,11 @@ def leg_fee(platform: str, price: float, quantity: float, rate: float | None) ->
     return round(per_contract * quantity, 6)
 
 
+def when(iso: str) -> datetime:
+    """An ISO time (with Z or an offset) as a datetime, to put fills and settlements in order."""
+    return datetime.fromisoformat(iso.replace("Z", "+00:00"))
+
+
 @dataclass
 class Account:
     """A platform's paper account."""
@@ -104,6 +109,16 @@ class Account:
             self.positions.pop(symbol, None)
         else:
             self.positions[symbol] = held
+
+    def settle(self, symbol: str, value: float) -> float | None:
+        """The market has finished: close what's held of it at its result (value: what a YES pays,
+        1 or 0; a NO pays 1 - value). Returns the YES contracts that were held (below zero: NO), or
+        None if none were."""
+        held = self.positions.pop(symbol, None)
+        if held is None:
+            return None
+        self.cash = round(self.cash + (held * value if held > 0 else -held * (1 - value)), 6)
+        return held
 
 
 def platform_quotes(snapshot: dict) -> dict[str, dict]:
@@ -269,6 +284,9 @@ class PaperTrader:
         self.total_pnl = 0.0  # net P/L of every fill so far
         # Money added to (or taken from) the paper accounts since the last reset: {platform, amount}
         self.adjustments: list[dict] = []
+        # Finished markets' positions closed at their result: {symbol, ticker, value, at, contracts}
+        self.settlements: list[dict] = []
+        self.tickers: dict[str, str] = {}  # contract -> the Kalshi market of its latest fill
         self._ids = itertools.count(1)
 
     def place(self, symbol: str, book: str, side: str, price: float, quantity: float, order_id: int | None = None,
@@ -341,31 +359,70 @@ class PaperTrader:
                 markets[order.symbol] = order.ticker
         return list(markets.items())
 
-    def restore(self, orders: list[Order], fills: list[dict], adjustments: list[dict] | None = None) -> None:
-        """Start from saved orders and fills (oldest first; see order_store.load): the accounts and
-        total P/L are what every fill made of them. Orders placed since are kept too."""
+    def restore(self, orders: list[Order], fills: list[dict], adjustments: list[dict] | None = None,
+                settlements: list[dict] | None = None) -> None:
+        """Start from saved orders and fills (oldest first; see order_store.load) and settlements:
+        the accounts and total P/L are what every fill (and settlement) made of them. Orders
+        placed since are kept too."""
         known = {o.id for o in orders}
         self.orders = orders + [o for o in self.orders if o.id not in known]
         seen = {f["trade_id"] for f in fills}
         newer = [f for f in self.fills if f["trade_id"] not in seen]
         if adjustments is not None:
             self.adjustments = list(adjustments)
+        if settlements is not None:
+            self.settlements = list(settlements)
         self._replay(fills + newer)
         self._ids = itertools.count(max((o.id for o in self.orders), default=0) + 1)
         self._trim()
 
     def _replay(self, fills: list[dict]) -> None:
-        """Rebuild the accounts and total P/L from these fills (oldest first), and keep them."""
+        """Rebuild the accounts and total P/L from these fills (oldest first) and the settlements,
+        each in its turn, and keep them."""
         self.accounts = {name: Account() for name in BOOKS["Kalshi-Polymarket"]}
         for adjustment in self.adjustments:
             self._apply(adjustment["platform"], adjustment["amount"])
         self.total_pnl = 0.0
+        self.tickers = {}
+        settlements = sorted(self.settlements, key=lambda s: when(s["at"]))
         for fill in fills:
+            while settlements and when(settlements[0]["at"]) < when(fill["at"]):  # at the same time: after it
+                self._settle_accounts(settlements.pop(0))
+            if fill.get("ticker"):
+                self.tickers[fill["symbol"]] = fill["ticker"]
             for leg in fill["legs"]:
                 self.accounts[leg["platform"]].trade(fill["symbol"], leg["action"], leg["price"], fill["quantity"], leg["fee"] or 0.0)
             self.total_pnl = round(self.total_pnl + fill["net_pnl"], 6)
             fill["total_pnl"] = self.total_pnl
+        for settlement in settlements:
+            self._settle_accounts(settlement)
         self.fills = fills[-MAX_FILLS:]
+
+    def _settle_accounts(self, settlement: dict) -> dict[str, float]:
+        """Close every account's position in a settled contract at its result: the YES contracts
+        each held (below zero: NO)."""
+        held = {}
+        for name, account in self.accounts.items():
+            contracts = account.settle(settlement["symbol"], settlement["value"])
+            if contracts is not None:
+                held[name] = round(contracts, 6)
+        return held
+
+    def held_markets(self) -> dict[str, str]:
+        """Each contract still held, by the Kalshi market of its latest fill: ticker -> symbol."""
+        held = {symbol for account in self.accounts.values() for symbol in account.positions}
+        return {ticker: symbol for symbol, ticker in self.tickers.items() if symbol in held}
+
+    def settle(self, symbol: str, ticker: str, value: float) -> dict | None:
+        """A held contract's market has finished (value: what a YES paid, 1 or 0): close every
+        position in it at that, and note it. Returns the settlement, or None if nothing was held."""
+        if not self.holds(symbol):
+            return None
+        settlement = {"symbol": symbol, "ticker": ticker, "value": float(value),
+                      "at": datetime.now(timezone.utc).isoformat()}
+        settlement["contracts"] = self._settle_accounts(settlement)
+        self.settlements.append(settlement)
+        return settlement
 
     def reset(self) -> list[Order]:
         """Start paper trading afresh: cancel the open paper orders (reason "reset") and forget the
@@ -375,6 +432,7 @@ class PaperTrader:
         for order in cancelled:
             order.status, order.reason = "cancelled", "reset"
         self.adjustments = []
+        self.settlements = []  # anything still held that has finished is settled again
         self._replay([f for f in self.fills if f.get("live")])
         return cancelled
 
@@ -492,6 +550,8 @@ class PaperTrader:
             account = self.accounts[leg["platform"]]
             account.trade(order.symbol, leg["action"], leg["price"], quantity, leg["fee"] or 0.0)
             leg["position"] = round(account.positions.get(order.symbol, 0.0), 6)
+        if order.ticker:
+            self.tickers[order.symbol] = order.ticker
         bought = next(leg["price"] for leg in legs if leg["action"] == "buy")
         sold = next(leg["price"] for leg in legs if leg["action"] == "sell")
         fees = sum(leg["fee"] or 0.0 for leg in legs)
@@ -501,7 +561,7 @@ class PaperTrader:
         return {"order_id": order.id, "client_order_id": order.id, "trade_id": str(uuid.uuid4()), "live": order.live,
                 "symbol": order.symbol, "book": order.book, "side": order.side,
                 "price": price, "quantity": quantity, "limit": order.price, "arrival": order.arrival,
-                "placed": order.placed, "auto": order.auto, "legs": legs, "fees": round(fees, 6),
+                "placed": order.placed, "auto": order.auto, "ticker": order.ticker, "legs": legs, "fees": round(fees, 6),
                 "fees_known": all(leg["fee"] is not None for leg in legs),
                 "gross_pnl": gross, "net_pnl": net, "total_pnl": self.total_pnl,
                 "at": datetime.now(timezone.utc).isoformat()}
@@ -515,4 +575,5 @@ class PaperTrader:
 
     def state(self) -> dict:
         return {"orders": [asdict(o) for o in self.orders], "fills": self.fills,
-                "accounts": {name: asdict(a) for name, a in self.accounts.items()}, "total_pnl": self.total_pnl}
+                "accounts": {name: asdict(a) for name, a in self.accounts.items()}, "total_pnl": self.total_pnl,
+                "settlements": self.settlements}

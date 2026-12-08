@@ -32,3 +32,31 @@ def test_totals_and_props_match_by_line():
 def test_names_match_without_punctuation_or_suffixes():
     assert extras.name_key("Michael Pittman Jr.") == extras.name_key("Michael Pittman")
     assert extras.name_key("Amon-Ra St. Brown") == "amon ra st brown"
+
+
+def test_college_spreads_match_by_the_code_learned_for_the_game() -> None:
+    from prediction_markets import polymarket_us
+    polymarket_us._learned[("cfb", "MTST")] = "monst"
+    polys = [{"slug": "s", "line": -3.5, "marketSides": [{"long": True, "team": {"abbreviation": "monst"}}]}]
+    assert extras.match_spread({"ticker": "X-MTST4", "floor_strike": 3.5}, polys, "MER", "MTST", "cfb") == (polys[0], True)
+    assert extras.match_spread({"ticker": "X-MTST4", "floor_strike": 3.5}, polys, "MER", "MTST", "nfl") is None
+
+
+def test_a_soccer_match_pairs_each_team_and_the_draw() -> None:
+    def k(code, name):
+        return {"ticker": f"KXEPLGAME-26DEC12LFCLEE-{code}", "yes_sub_title": name}
+
+    event = {"event_ticker": "KXEPLGAME-26DEC12LFCLEE", "markets": [k("LFC", "Liverpool"), k("LEE", "Leeds United"), k("TIE", "Tie")]}
+
+    def p(suffix, team):
+        return {"slug": f"atc-epl-liv-lee-2026-12-12-{suffix}", "sportsMarketType": "soccer_team_full_time_winner",
+                "marketSides": [{"description": "Yes", "long": True, "team": team and {"abbreviation": team}}]}
+
+    poly = {"slug": "epl-liv-lee-2026-12-12", "startDate": "2026-12-12T15:00:00Z",
+            "teams": [{"abbreviation": "liv", "displayAbbreviation": "LIV", "name": "Liverpool FC"},
+                      {"abbreviation": "lee", "displayAbbreviation": "LEE", "name": "Leeds United FC"}],
+            "markets": [p("liv", "liv"), p("draw", None), p("lee", "lee")]}
+    matched = extras.soccer_match(event, [poly], "epl")
+    assert [(m["ticker"][-3:], q["slug"][-4:]) for m, q in matched] == [("LFC", "-liv"), ("LEE", "-lee"), ("TIE", "draw")]
+    assert extras.soccer_match(event, [{**poly, "startDate": "2026-12-20T15:00:00Z"}], "epl") == []  # another day
+    assert extras.soccer_match(event, [{**poly, "markets": poly["markets"][:2]}], "epl") == []  # no draw market: not all three

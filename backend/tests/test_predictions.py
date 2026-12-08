@@ -409,7 +409,7 @@ def test_the_key_isnt_used_if_it_cant_be_read(monkeypatch) -> None:
 def test_fee_rates_are_sent_with_the_games(monkeypatch) -> None:
     stand_ins(monkeypatch)
     source = run_until(predictions.GameBroadcaster(), lambda s: len(s.sent) == 3 and s.kalshi_rates)
-    assert source.kalshi_rates == {"KXNFLGAME": 0.07, "KXNBAGAME": 0.07}
+    assert source.kalshi_rates == {series: 0.07 for series in compare.LEAGUES}  # every league, college too
     games = dict(messages(source))["games"]
     assert [g["fees"] for g in games] == [{"Kalshi": 0.07, "Polymarket": 0.0695}] * 3  # Polymarket US: its API taker rate
 
@@ -592,3 +592,21 @@ def test_suggestions_add_the_most_traded_beside_the_ones_that_moved(monkeypatch)
     picked = asyncio.run(predictions.find_suggestions(12, traded=2))
     assert [(p["symbol"], p["why"]) for p in picked] == [("moved", "moved"), ("big", "traded"), ("mid", "traded")]
     assert picked[1]["deviation"] is None  # too little history to tell
+
+
+def test_soccer_is_one_group_listed_by_its_own_listing(monkeypatch) -> None:
+    import asyncio
+    from prediction_markets import extras
+    source = predictions.GameBroadcaster()
+    assert source.group_of("FUL-BRE Draw", "KXEPLGAME-26DEC12FULBRE-TIE") == extras.SOCCER_GROUP
+    pair = extras.Pair(symbol="FUL-BRE Draw", group=extras.SOCCER_GROUP, kind="Premier League · Fulham vs Brentford",
+                       title="Fulham vs Brentford: a draw", kalshi_series="KXEPLGAME", kalshi_ticker="KXEPLGAME-26DEC12FULBRE-TIE",
+                       polymarket_market="atc-epl-ful-bre-2026-12-12-draw", polymarket_is_yes=True, volume=84,
+                       start="2026-12-12T15:00:00Z", links=())
+
+    async def listed(client):
+        return [pair]
+
+    monkeypatch.setattr(extras, "soccer_pairs", listed)
+    assert asyncio.run(source.list_pairs(None, extras.SOCCER_GROUP)) == [pair]  # not marked expired: no game to be on show
+    assert source.known_pairs["FUL-BRE Draw"] is pair

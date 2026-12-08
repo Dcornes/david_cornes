@@ -18,7 +18,7 @@ from market_compare import Side
 from . import kalshi, polymarket_us
 
 # The leagues games are picked from: Kalshi's series -> Polymarket US's league.
-LEAGUES = {kalshi.NFL_GAMES: "nfl", kalshi.NBA_GAMES: "nba"}
+LEAGUES = {kalshi.NFL_GAMES: "nfl", kalshi.NBA_GAMES: "nba", kalshi.NCAAF_GAMES: "cfb", kalshi.NCAAMB_GAMES: "cbb"}
 DECIDED_PRICE = 0.95  # a game whose favourite trades this high is all but over; pick another
 MAX_LOOKUPS = 12  # Polymarket US lookups per search, most traded Kalshi games first
 
@@ -108,7 +108,7 @@ async def find_matchups(client: httpx.AsyncClient, count: int, skip: frozenset[s
     for game in games[:lookups]:
         if len(found) >= count and not is_wanted(game):
             break
-        poly = await polymarket_us.find_game(client, LEAGUES[game.series], game.day, game.away, game.home)
+        poly = await polymarket_us.find_game(client, LEAGUES[game.series], game.day, game.away, game.home, game.names)
         if poly:
             matchup = Matchup(game, poly)
             if symbol(matchup) not in symbols:

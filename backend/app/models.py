@@ -223,3 +223,15 @@ class AutoTradingSettings(Base):
     min_volume: Mapped[float] = mapped_column(Numeric(16, 2), nullable=False, server_default="0")  # Kalshi contracts traded
     top: Mapped[int] = mapped_column(Integer, nullable=False, server_default="25")  # the most traded markets, at most
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class TradingSettlement(Base):
+    """A finished market's paper positions closed at its result (migration 0019, app/paper_trading.py)."""
+
+    __tablename__ = "trading_settlements"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    symbol: Mapped[str] = mapped_column(Text, nullable=False)
+    ticker: Mapped[str] = mapped_column(Text, nullable=False)  # the Kalshi market whose result it was
+    value: Mapped[float] = mapped_column(Numeric(6, 4), nullable=False)  # what a YES paid: 1 or 0
+    settled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())

@@ -37,3 +37,24 @@ def test_the_other_team_sees_the_book_mirrored() -> None:
 def test_prices_go_into_yes_terms() -> None:
     game = polymarket_us.parse_game(EVENT, date(2026, 12, 7), "DAL", "SEA")
     assert polymarket_us.yes_price(game, "DAL", 0.30) == 0.30 and polymarket_us.yes_price(game, "SEA", 0.69) == 0.31
+
+
+COLLEGE = {
+    "slug": "cfb-merc-monst-2026-12-11", "title": "Mercer vs. Mont. State", "startDate": "2026-12-12T02:00:00Z",
+    "teams": [{"abbreviation": "merc", "displayAbbreviation": "MER", "name": "Mercer", "alias": "Bears"},
+              {"abbreviation": "monst", "displayAbbreviation": "MTST", "name": "Montana State", "alias": "Bobcats"}],
+    "markets": [{"slug": "aec-cfb-merc-monst-2026-12-11", "sportsMarketType": "football_team_full_game_winner", "marketSides": [
+        {"description": "Bears", "long": True, "team": {"abbreviation": "merc"}},
+        {"description": "Bobcats", "long": False, "team": {"abbreviation": "monst"}}]}],
+}
+
+
+def test_college_teams_match_by_display_code_or_school_and_are_named_by_school() -> None:
+    game = polymarket_us.parse_game(COLLEGE, date(2026, 12, 11), "MER", "MTST", {"MER": "Mercer", "MTST": "Montana St."}, "cfb")
+    assert (game.market, game.long, game.names) == ("aec-cfb-merc-monst-2026-12-11", "MER", {"MER": "Mercer", "MTST": "Montana State"})
+    assert "monst" in polymarket_us.codes("MTST", "cfb")  # learned, for the game's spreads
+    # no display codes: by the school's name alone ("Montana St." is "Montana State")
+    plain = {**COLLEGE, "teams": [{**t, "displayAbbreviation": None} for t in COLLEGE["teams"]]}
+    assert polymarket_us.parse_game(plain, date(2026, 12, 11), "MERC2", "MSU", {"MERC2": "Mercer", "MSU": "Montana St."}, "cbb").long == "MERC2"
+    # outside college leagues, codes only
+    assert polymarket_us.parse_game(COLLEGE, date(2026, 12, 11), "MER", "MTST", {"MER": "Mercer", "MTST": "Montana St."}, "nfl") is None

@@ -440,6 +440,8 @@ class GameBroadcaster(QuoteBroadcaster):
     async def _list_pairs(self, client: httpx.AsyncClient, group: str) -> list[extras.Pair]:
         if group == extras.BTC_GROUP:
             pairs = await extras.btc_pairs(client)
+        elif group == extras.SOCCER_GROUP:
+            pairs = await extras.soccer_pairs(client)
         else:
             matchup = next((m for m in self.matchups if m.kalshi.event_ticker == group), None)
             expired = matchup is None and self.expired_matchup(group)
@@ -450,7 +452,7 @@ class GameBroadcaster(QuoteBroadcaster):
             league = next((name for name in extras.SERIES if k.series == f"KX{name}GAME"), "")
             pairs = await extras.game_pairs(client, league, k.event_ticker, k.away, k.home, p.slug, p.url, p.start,
                                             closed=bool(expired))
-        if group != extras.BTC_GROUP and matchup not in self.matchups:
+        if group not in (extras.BTC_GROUP, extras.SOCCER_GROUP) and matchup not in self.matchups:
             pairs = [dataclasses.replace(pair, kind=pair.kind, expired=True) for pair in pairs]
         self.pair_lists[group] = (time.monotonic(), pairs)
         self.known_pairs.update({pair.symbol: pair for pair in pairs})
@@ -464,7 +466,7 @@ class GameBroadcaster(QuoteBroadcaster):
         try:
             while True:
                 groups = [m.kalshi.event_ticker for m in sorted(self.matchups, key=lambda m: m.kalshi.volume, reverse=True)]
-                for group in [extras.BTC_GROUP, *groups]:
+                for group in [extras.BTC_GROUP, extras.SOCCER_GROUP, *groups]:
                     if group in self._refreshing:
                         continue
                     before = self.pair_lists.get(group, (None,))[0]
@@ -556,6 +558,8 @@ class GameBroadcaster(QuoteBroadcaster):
         from its Kalshi market, or else from its name ("DAL@SEA SEA -6.5" is a DAL@SEA market)."""
         if (ticker or "").startswith(extras.BTC_SERIES) or symbol.startswith("BTC "):
             return extras.BTC_GROUP
+        if (ticker or "").split("-")[0] in extras.SOCCER_LEAGUES:
+            return extras.SOCCER_GROUP
         if ticker and "-" in ticker:
             game = ticker.split("-")[1]
             found = next((m.kalshi.event_ticker for m in self.matchups if m.kalshi.event_ticker.endswith("-" + game)), None)
@@ -739,11 +743,12 @@ class GameBroadcaster(QuoteBroadcaster):
         fills and the accounts carry on from before a restart."""
         try:
             loaded = await asyncio.to_thread(order_store.load)
+            settlements = await asyncio.to_thread(order_store.load_settlements)
         except Exception:
             log.exception("Couldn't read back the saved orders; starting without them")
             return
         if loaded:
-            self.paper.restore(*loaded)
+            self.paper.restore(*loaded, settlements)
             log.info("Read back %d open orders and %d fills", len(self.paper.open_orders()), len(loaded[1]))
             self.publish_paper()
             order_store.warm_order_ids()  # ids ready, so the first order needn't wait on the database
@@ -812,6 +817,37 @@ class GameBroadcaster(QuoteBroadcaster):
                 for pair in [p for p in self.extras.values() if p.kalshi_ticker == market.get("ticker")]:
                     self.unwatch(pair.symbol)
                     self.publish_extras()
+
+    async def settle_finished(self, client: httpx.AsyncClient) -> None:
+        """Pay out the paper accounts' positions in markets that have finished: each held
+        contract's Kalshi market (that of its latest fill), once Kalshi has its result, closes at
+        it on both platforms (YES pays $1, NO nothing). Live positions the exchanges settle."""
+        held = self.paper.held_markets()  # ticker -> symbol
+        tickers = sorted(held)
+        markets: list[dict] = []
+        for start in range(0, len(tickers), 100):
+            chunk = tickers[start:start + 100]
+            try:
+                response = await client.get(f"{kalshi.API}/markets", params={"tickers": ",".join(chunk), "limit": len(chunk)})
+                response.raise_for_status()
+                markets += response.json().get("markets", [])
+            except (httpx.HTTPError, ValueError) as error:
+                log.warning("Couldn't check whether held markets have settled (%s)", describe(error))
+                return
+        settled = []
+        for market in markets:
+            ticker, result = market.get("ticker"), market.get("result")
+            if ticker in held and market.get("status") in kalshi.FINISHED and result in ("yes", "no"):
+                settlement = self.paper.settle(held[ticker], ticker, 1.0 if result == "yes" else 0.0)
+                if settlement:
+                    settled.append(settlement)
+        if settled:
+            log.info("Settled the paper positions in %d finished markets", len(settled))
+            try:
+                await asyncio.to_thread(order_store.record_settlements, settled)
+            except Exception:
+                log.exception("Couldn't save the settlements")
+            self.publish_paper()
 
 
 broadcaster = GameBroadcaster()
@@ -1137,6 +1173,7 @@ async def keep_orders(source: GameBroadcaster = broadcaster, every: float = CHEC
             while True:
                 await source.watch_order_extras(client)
                 await source.cancel_finished_orders(client)
+                await source.settle_finished(client)
                 await asyncio.sleep(every)
     finally:
         tasks = [t for t in (balance, scores, extra, listings, lag, suggesting) if t]

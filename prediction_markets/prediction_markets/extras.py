@@ -22,7 +22,7 @@ import asyncio
 import re
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import httpx
 
@@ -48,7 +48,22 @@ SERIES = {
         "KXNBAAST": ("basketball_player_assists", "ast"),
         "KXNBA3PT": ("basketball_player_threes", "3PM"),
     },
+    "NCAAF": {
+        "KXNCAAFSPREAD": ("football_team_full_game_spread", "spread"),
+        "KXNCAAFTOTAL": ("football_team_full_game_total", "total"),
+    },
+    "NCAAMB": {
+        "KXNCAAMBSPREAD": ("basketball_team_full_game_spread", "spread"),
+        "KXNCAAMBTOTAL": ("basketball_team_full_game_total", "total"),
+    },
 }
+# Each league's Polymarket US name, so a spread's teams match by the codes learned for its games.
+SPORTS = {"NFL": "nfl", "NBA": "nba", "NCAAF": "cfb", "NCAAMB": "cbb"}
+# Soccer: a match is three markets on both platforms (each team to win, and a draw), all listed
+# under one group, by match. Kalshi's series -> (Polymarket US league, name shown).
+SOCCER_GROUP = "SOCCER"
+SOCCER_LEAGUES = {"KXEPLGAME": ("epl", "Premier League"), "KXUCLGAME": ("ucl", "Champions League"),
+                  "KXMLSGAME": ("mls", "MLS")}
 BTC_SERIES = "KXBTCD"
 BTC_GROUP = "BTC"
 BTC_HOURS = 24  # Bitcoin's next events looked at (each exchange lists only a few ahead)
@@ -143,7 +158,7 @@ def tradable(market: dict) -> bool:
     return bool(market.get("slug")) and market.get("active", True) and not market.get("closed")
 
 
-def match_spread(market: dict, polys: list[dict], away: str, home: str) -> tuple[dict, bool] | None:
+def match_spread(market: dict, polys: list[dict], away: str, home: str, sport: str | None = None) -> tuple[dict, bool] | None:
     """Polymarket US's market for Kalshi's "<team> wins by over F", and whether it's the same way round."""
     team = re.sub(r"\d+$", "", market["ticker"].rsplit("-", 1)[-1])  # SEA28 -> SEA
     floor = number(market.get("floor_strike"))
@@ -152,10 +167,10 @@ def match_spread(market: dict, polys: list[dict], away: str, home: str) -> tuple
     for poly in polys:
         poly_team = polymarket_us.team_code(long_side(poly).get("team"))
         line = number(poly.get("line"))
-        if poly_team in polymarket_us.codes(team) and same(line, -floor):
+        if poly_team in polymarket_us.codes(team, sport) and same(line, -floor):
             return poly, True  # team -F: YES when it wins by over F
         other = home if team == away else away
-        if poly_team in polymarket_us.codes(other) and same(line, floor):
+        if poly_team in polymarket_us.codes(other, sport) and same(line, floor):
             return poly, False  # the other team +F: YES when the team doesn't win by over F
     return None
 
@@ -213,7 +228,7 @@ async def game_pairs(client: httpx.AsyncClient, league: str, event_ticker: str, 
         polys = by_type.get(poly_type, [])
         for market in listed:
             if label == "spread":
-                found, kind = match_spread(market, polys, away, home), "Spreads"
+                found, kind = match_spread(market, polys, away, home, SPORTS.get(league)), "Spreads"
                 team = re.sub(r"\d+$", "", market["ticker"].rsplit("-", 1)[-1])
                 symbol = f"{game} {team} -{short_line(number(market.get('floor_strike')) or 0)}"
             elif label == "total":
@@ -233,6 +248,85 @@ async def game_pairs(client: httpx.AsyncClient, league: str, event_ticker: str, 
                 links=(("Kalshi", f"https://kalshi.com/markets/{name.lower()}/m/{market['event_ticker'].lower()}"),
                        ("Polymarket", poly_url)),
                 kalshi_rate=rate))
+    return pairs
+
+
+def soccer_day(event_ticker: str):
+    """The match's date in Kalshi's ticker (KXEPLGAME-26DEC12FULBRE: Dec 12), or None."""
+    try:
+        return datetime.strptime(event_ticker.split("-")[1][:7], "%y%b%d").date()
+    except (IndexError, ValueError):
+        return None
+
+
+def soccer_match(event: dict, polys: list[dict], sport: str) -> list[tuple[dict, dict]]:
+    """A Kalshi match's markets paired with Polymarket US's: (Kalshi market, Polymarket market) for
+    each team to win and the draw, or none if Polymarket US doesn't list the match."""
+    day = soccer_day(event.get("event_ticker", ""))
+    markets = event.get("markets") or []
+    teams = {m["ticker"].rsplit("-", 1)[-1]: m for m in markets}
+    if day is None or len(teams) != 3 or "TIE" not in teams:
+        return []
+    codes = [c for c in teams if c != "TIE"]
+    for poly_event in polys:
+        if polymarket_us.event_day(poly_event) not in (day - timedelta(days=1), day, day + timedelta(days=1)):
+            continue
+        listed = poly_event.get("teams") or []
+        found = {c: polymarket_us.find_team(listed, c, teams[c].get("yes_sub_title"), sport) for c in codes}
+        if None in found.values() or found[codes[0]] is found[codes[1]]:
+            continue
+        winners = [m for m in poly_event.get("markets") or []
+                   if str(m.get("sportsMarketType")).endswith("full_time_winner") and tradable(m)]
+        pairs = []
+        for code in codes:
+            abbreviation = polymarket_us.team_code(found[code])
+            poly = next((m for m in winners if polymarket_us.team_code(long_side(m).get("team")) == abbreviation
+                         or str(m.get("slug", "")).endswith(f"-{abbreviation}")), None)
+            if poly:
+                pairs.append((teams[code], poly))
+        draw = next((m for m in winners if str(m.get("slug", "")).endswith("-draw")), None)
+        if draw:
+            pairs.append((teams["TIE"], draw))
+        return pairs if len(pairs) == 3 else []
+    return []
+
+
+async def soccer_pairs(client: httpx.AsyncClient) -> list[Pair]:
+    """Every soccer match listed on both platforms, as its three markets (each team to win, and a
+    draw), grouped by match: kind is "<league> · <home> vs <away>"."""
+    pairs: list[Pair] = []
+    for series, (sport, league) in SOCCER_LEAGUES.items():  # one at a time: Kalshi limits bursts
+        response = await client.get(f"{kalshi.API}/events", params={
+            "series_ticker": series, "status": "open", "with_nested_markets": "true", "limit": 100})
+        response.raise_for_status()
+        events = response.json().get("events") or []
+        if not events:
+            continue
+        polys = await polymarket_us.league_events(client, sport)
+        rate = await taker_rate(client, series)
+        for event in events:
+            matched = soccer_match(event, polys, sport)
+            if not matched:
+                continue
+            ticker = event["event_ticker"]
+            codes = ticker.split("-")[1][7:]  # FULBRE
+            title = event.get("title") or codes
+            poly_event = next(p for p in polys if any(m.get("slug") == matched[0][1]["slug"] for m in p.get("markets") or []))
+            start = poly_event.get("startDate")
+            home = next((m["ticker"].rsplit("-", 1)[-1] for m, _ in matched if codes.startswith(m["ticker"].rsplit("-", 1)[-1])), "")
+            game = f"{home}-{codes[len(home):]}" if home else codes
+            for market, poly in matched:
+                code = market["ticker"].rsplit("-", 1)[-1]
+                outcome = "Draw" if code == "TIE" else f"{market.get('yes_sub_title') or code} win"
+                pairs.append(Pair(
+                    symbol=f"{game} {outcome}", group=SOCCER_GROUP, kind=f"{league} · {title}",
+                    title=f"{title}: {'a draw' if code == 'TIE' else (market.get('yes_sub_title') or code) + ' wins'}",
+                    kalshi_series=series, kalshi_ticker=market["ticker"], polymarket_market=poly["slug"],
+                    polymarket_is_yes=str(long_side(poly).get("description", "Yes")).lower() == "yes",
+                    volume=number(market.get("volume_fp")) or 0, start=start,
+                    links=(("Kalshi", f"https://kalshi.com/markets/{series.lower()}/m/{ticker.lower()}"),
+                           ("Polymarket", f"https://polymarket.us/event/{poly_event.get('slug', '')}")),
+                    kalshi_rate=rate))
     return pairs
 
 

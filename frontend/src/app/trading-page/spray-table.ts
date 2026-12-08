@@ -3,7 +3,7 @@ import { Component, computed, effect, input, output, signal, untracked } from '@
 import { FormsModule } from '@angular/forms';
 import { MarketSnapshot } from '../shared/markets/market-stream';
 import { spreadBook } from '../predictions-page/paper';
-import { BTC, byKind, ExtraList, ExtraMarket, groupGames, shortCount, TradedGame } from './market-picker';
+import { BTC, SOCCER, byKind, ExtraList, ExtraMarket, groupGames, shortCount, TradedGame } from './market-picker';
 import { quoteOf, rangePrices } from './trading-stats';
 
 /** A contract's Kalshi − Polymarket spread over its past two days of prices (cents). */
@@ -802,7 +802,7 @@ export class SprayTable {
   /** A market's name within its game: without the game's teams in front. */
   private shortName(market: ExtraMarket): string {
     const space = market.symbol.indexOf(' ');
-    return market.group === BTC || space < 0 ? market.symbol : market.symbol.slice(space + 1);
+    return market.group === BTC || market.group === SOCCER || space < 0 ? market.symbol : market.symbol.slice(space + 1);
   }
 
   private async loadDeviations(symbols: string[]): Promise<void> {

@@ -165,7 +165,7 @@
     <app-auto-trader [state]="paper()?.auto ?? null" [snapshots]="snapshots()" [paperFunds]="paperFunds()" [liveFunds]="exchangeFunds()" [live]="liveTrading()"
                      (open)="viewMarket($event)" />
   } @else if (view() === 'positions') {
-    <app-positions-view [fills]="fills()" [live]="isLive()" [markets]="liveMarkets()" [snapshots]="snapshots()" (open)="viewMarket($event)" />
+    <app-positions-view [fills]="fills()" [settlements]="paper()?.settlements ?? []" [live]="isLive()" [markets]="liveMarkets()" [snapshots]="snapshots()" (open)="viewMarket($event)" />
   }
 
   <div class="board" [hidden]="view() !== 'trading'" [class.dragging]="dragging()" (drop)="drop($event)" (dragover)="$event.preventDefault()">

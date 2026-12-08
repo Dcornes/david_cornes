@@ -86,6 +86,8 @@ type SortKey = keyof typeof SORTS;
         </label>
         @if (state()?.reason; as why) {
           <span class="stopped" role="alert">Stopped: {{ why }}</span>
+        } @else if (state()?.on && state()?.mode === 'paper' && live()?.on) {
+          <span class="note" role="status">Still paper trading: it was switched on while Live was off. Switch it off and on again to trade live.</span>
         } @else if (!state()?.on) {
           <span class="muted">{{ offWhy() || 'Turned on now, it trades ' + (live()?.on ? 'live (real orders)' : 'paper') + ', as the Live switch is.' }}</span>
         }
@@ -95,6 +97,14 @@ type SortKey = keyof typeof SORTS;
             <span>{{ f.platform }} {{ f.available == null ? '–' : (f.available | number: '1.2-2') }}</span>
           }
         </span>
+        @if (mode() === 'paper' && live()?.on) {
+          <span class="funds muted" title="The real accounts: what the auto trader would use once switched on live">
+            <span>Live</span>
+            @for (f of liveFunds(); track f.platform) {
+              <span>{{ f.platform }} {{ f.available == null ? '–' : (f.available | number: '1.2-2') }}</span>
+            }
+          </span>
+        }
       </div>
 
       <form class="settings" (submit)="$event.preventDefault(); saveSettings()">
@@ -214,6 +224,8 @@ type SortKey = keyof typeof SORTS;
     .toggle.on.live strong, .toggle.on.live small { color: #e34948; }
     .stopped { color: #e34948; font-weight: 600; }
     .funds { display: inline-flex; gap: 0.9rem; margin-left: auto; font-variant-numeric: tabular-nums; }
+    .funds + .funds { margin-left: 0; }
+    .note { color: var(--warning, #c90); font-size: 0.8rem; }
     .settings label { display: inline-flex; gap: 0.35rem; align-items: center; }
     .settings button { padding: 0.2rem 0.8rem; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--text); font: inherit; cursor: pointer; }
     .settings button:disabled { opacity: 0.5; cursor: default; }

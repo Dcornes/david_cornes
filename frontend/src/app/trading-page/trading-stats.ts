@@ -1,5 +1,5 @@
 import { MarketSnapshot } from '../shared/markets/market-stream';
-import { PaperFill } from '../predictions-page/paper';
+import { PaperFill, Settlement } from '../predictions-page/paper';
 
 /** A moment's prices (dollars): time (ms), Kalshi's mid price, Polymarket's, then each one's bid and ask. */
 export type PricePoint = [
@@ -261,11 +261,54 @@ export function breakevenFee(kalshi: Quote, polymarket: Quote, rates: Record<str
 }
 
 /**
+ * The fills with each settled market's holdings closed at its result, as if sold there: per
+ * settlement, what each platform held of the contract from these fills up to then becomes a
+ * fee-free fill at the settlement's value (marked `settlement`), so cash, P/L and money tied up
+ * come out as paid. Oldest first.
+ */
+export function withSettlements(fills: PaperFill[], settlements: Settlement[] | undefined): PaperFill[] {
+  if (!settlements?.length) {
+    return fills;
+  }
+  const ordered = [...fills].sort((a, b) => a.at.localeCompare(b.at));
+  const pending = [...settlements].sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+  const held = new Map<string, Record<string, number>>(); // symbol -> platform -> YES held
+  const out: PaperFill[] = [];
+  const settle = (s: Settlement) => {
+    for (const [platform, contracts] of Object.entries(held.get(s.symbol) ?? {})) {
+      if (Math.abs(contracts) > 1e-9) {
+        out.push({
+          order_id: 0, live: false, symbol: s.symbol, book: 'Kalshi-Polymarket', side: contracts > 0 ? 'sell' : 'buy',
+          price: s.value, quantity: Math.abs(contracts), fees: 0, fees_known: true, gross_pnl: 0, net_pnl: 0, total_pnl: 0,
+          at: s.at, settlement: true, legs: [{ platform, action: contracts > 0 ? 'sell' : 'buy', price: s.value, fee: 0 }],
+        });
+      }
+    }
+    held.delete(s.symbol);
+  };
+  for (const fill of ordered) {
+    while (pending.length && Date.parse(pending[0].at) < Date.parse(fill.at)) {
+      settle(pending.shift()!);
+    }
+    out.push(fill);
+    const entry = held.get(fill.symbol) ?? {};
+    for (const leg of fill.legs) {
+      entry[leg.platform] = (entry[leg.platform] ?? 0) + (leg.action === 'buy' ? 1 : -1) * fill.quantity;
+    }
+    held.set(fill.symbol, entry);
+  }
+  pending.forEach(settle);
+  return out;
+}
+
+/**
  * Money each platform has tied up in filled contracts that haven't settled yet, from the fills:
  * what was paid for the contracts still held (YES at its price, NO, i.e. YES sold short, at 1 − its
  * price), at their average cost. Closing part of a position frees that share of its cost.
+ * `holds`, if given, says which contracts a platform really still holds (the fills may be only
+ * the latest few, missing how a position was opened or that it was closed): only those count.
  */
-export function unsettled(fills: PaperFill[], platforms: string[]): Record<string, number> {
+export function unsettled(fills: PaperFill[], platforms: string[], holds?: (platform: string, symbol: string) => boolean): Record<string, number> {
   const result: Record<string, number> = {};
   for (const platform of platforms) {
     const bySymbol = new Map<string, { held: number; cost: number }>();
@@ -294,7 +337,7 @@ export function unsettled(fills: PaperFill[], platforms: string[]): Record<strin
         bySymbol.set(fill.symbol, entry);
       }
     }
-    result[platform] = [...bySymbol.values()].reduce((sum, e) => sum + e.cost, 0);
+    result[platform] = [...bySymbol].filter(([symbol]) => !holds || holds(platform, symbol)).reduce((sum, [, e]) => sum + e.cost, 0);
   }
   return result;
 }

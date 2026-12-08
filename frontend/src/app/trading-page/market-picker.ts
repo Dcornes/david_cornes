@@ -16,6 +16,8 @@ export type ExtraList = ExtraMarket[] | 'loading' | { error: string };
 
 /** The Bitcoin group's id (its markets' group). */
 export const BTC = 'BTC';
+/** Soccer's group: every match listed on both platforms, by match (each team to win, and a draw). */
+export const SOCCER = 'SOCCER';
 
 function soonest(markets: ExtraMarket[]): string {
   return markets.map((m) => m.start ?? '').sort()[0] ?? '';
@@ -150,9 +152,12 @@ export function dayName(date: Date | null, now = new Date()): string {
   return localDay(date) === localDay(tomorrow) ? `Tomorrow · ${label}` : label;
 }
 
+/** Leagues by their Kalshi series' code, in the order listed, with the names shown. */
+const LEAGUE_NAMES: Record<string, string> = { NFL: 'NFL', NBA: 'NBA', NCAAF: 'College football', NCAAMB: 'College basketball' };
+
 /** Games grouped by league, most traded first within each, leagues in a fixed order. */
 export function groupGames(games: TradedGame[]): Group[] {
-  const order = ['NFL', 'NBA'];
+  const order = Object.keys(LEAGUE_NAMES);
   const groups = new Map<string, TradedGame[]>();
   for (const game of games) {
     const key = league(game);
@@ -162,7 +167,7 @@ export function groupGames(games: TradedGame[]): Group[] {
     .sort(([a], [b]) => (order.indexOf(a) + 1 || 99) - (order.indexOf(b) + 1 || 99) || a.localeCompare(b))
     .map(([key, list]) => ({
       key,
-      label: key,
+      label: LEAGUE_NAMES[key] ?? key,
       games: [...list].sort((a, b) => (b.volume ?? 0) - (a.volume ?? 0) || (a.start ?? '').localeCompare(b.start ?? '')),
     }));
 }
@@ -224,6 +229,16 @@ export function groupGames(games: TradedGame[]): Group[] {
             }
           </div>
         }
+        @let soccerOpen = isExpanded('group|' + soccer, false);
+        <div class="group">
+          <button type="button" class="group-head" [attr.aria-expanded]="soccerOpen" (click)="openExtras('group|' + soccer, soccer)">
+            <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true" [class.open]="soccerOpen"><path d="M3 1.5 7 5l-4 3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>
+            Soccer <span class="muted">(Premier League, Champions League, MLS · win or draw)</span>
+          </button>
+          @if (soccerOpen) {
+            <ng-container *ngTemplateOutlet="extraRows; context: { group: soccer }" />
+          }
+        </div>
         @let btcOpen = isExpanded('group|' + btc, false);
         <div class="group">
           <button type="button" class="group-head" [attr.aria-expanded]="btcOpen" (click)="openExtras('group|' + btc, btc)">
@@ -462,6 +477,7 @@ export class MarketPicker {
   protected readonly days = byDay;
   protected readonly dayName = dayName;
   protected readonly btc = BTC;
+  protected readonly soccer = SOCCER;
   protected readonly kinds = byKind;
   /** Live scores by symbol: shown instead of the start time once a game has begun. */
   readonly scores = input<Record<string, GameScore>>({});

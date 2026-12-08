@@ -17,6 +17,15 @@ describe('the market picker', () => {
     ]);
   });
 
+  it('names the college leagues and lists them after the pros', () => {
+    const groups = groupGames([
+      game('KXNCAAMBGAME-26DEC08HOUALA', 'Houston win', 9_000),
+      game('KXNCAAFGAME-26DEC12NAVYARMY', 'Navy win', 50_000),
+      game('KXNBAGAME-26DEC07MIAIND', 'Heat win', 500),
+    ]);
+    expect(groups.map((g) => g.label)).toEqual(['NBA', 'College football', 'College basketball']);
+  });
+
   it('colours games from cold to hot by how much they trade, on a log scale', () => {
     const all = [100, 10_000, 1_000_000];
     expect(heat(1_000_000, all)).toBe(1);

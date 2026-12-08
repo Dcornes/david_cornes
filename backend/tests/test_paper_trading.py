@@ -323,3 +323,68 @@ def test_fills_are_whole_contracts_even_when_a_book_shows_part_ones() -> None:
 def test_orders_are_whole_contracts() -> None:
     with pytest.raises(ValueError, match="whole"):
         PaperTrader().place("Cowboys win", "Kalshi-Polymarket", "buy", -0.10, 2.5)
+
+
+def test_a_finished_market_pays_yes_a_dollar_and_no_nothing() -> None:
+    long, short = paper_trading.Account(cash=0), paper_trading.Account(cash=0)
+    long.positions["Cowboys win"], short.positions["Cowboys win"] = 10, -10
+    assert long.settle("Cowboys win", 1.0) == 10 and long.cash == 10 and long.positions == {}
+    assert short.settle("Cowboys win", 1.0) == -10 and short.cash == 0  # NO pays nothing when YES wins
+    short.positions["Cowboys win"] = -10
+    assert short.settle("Cowboys win", 0.0) == -10 and short.cash == 10
+    assert long.settle("Cowboys win", 1.0) is None  # nothing held
+
+
+def test_settling_closes_both_platforms_positions_and_is_replayed_after_a_restart() -> None:
+    trader = PaperTrader()
+    trader.place("Cowboys win", "Kalshi-Polymarket", "buy", -0.10, 100, ticker="KX-DAL")
+    fills = trader.match(snapshot((0.20, 300, 0.22, 60), (0.33, 25, 0.34, 40)))  # 25 YES on Kalshi, 25 NO on Polymarket
+    assert fills[0]["ticker"] == "KX-DAL" and trader.held_markets() == {"KX-DAL": "Cowboys win"}
+    cash = {name: a.cash for name, a in trader.accounts.items()}
+    settlement = trader.settle("Cowboys win", "KX-DAL", 1.0)
+    assert settlement["contracts"] == {"Kalshi": 25, "Polymarket": -25}
+    assert trader.accounts["Kalshi"].cash == pytest.approx(cash["Kalshi"] + 25)  # YES paid out
+    assert trader.accounts["Polymarket"].cash == pytest.approx(cash["Polymarket"])  # NO lost
+    assert not trader.holds("Cowboys win") and trader.held_markets() == {}
+    assert trader.settle("Cowboys win", "KX-DAL", 1.0) is None  # only once
+    settled = {name: a.cash for name, a in trader.accounts.items()}
+
+    restarted = PaperTrader()
+    restarted.restore([], fills, [], [{k: settlement[k] for k in ("symbol", "ticker", "value", "at")}])
+    assert {name: a.cash for name, a in restarted.accounts.items()} == pytest.approx(settled)
+    assert not restarted.holds("Cowboys win") and restarted.state()["settlements"][0]["value"] == 1.0
+
+
+def test_a_reset_forgets_the_settlements() -> None:
+    trader = PaperTrader()
+    trader.place("Cowboys win", "Kalshi-Polymarket", "buy", -0.10, 100, ticker="KX-DAL")
+    trader.match(snapshot((0.20, 300, 0.22, 60), (0.33, 25, 0.34, 40)))
+    trader.settle("Cowboys win", "KX-DAL", 0.0)
+    trader.reset()
+    assert trader.settlements == [] and trader.accounts["Kalshi"].cash == paper_trading.STARTING_BALANCE
+
+
+def test_held_markets_that_kalshi_has_finalized_are_settled(monkeypatch) -> None:
+    import asyncio
+    import httpx
+    from app import order_store
+    trader = PaperTrader()
+    for symbol, ticker in (("Cowboys win", "KX-DAL"), ("Lakers win", "KX-LAL"), ("Bears win", "KX-CHI")):
+        trader.place(symbol, "Kalshi-Polymarket", "buy", -0.10, 100, ticker=ticker)
+        trader.match(snapshot((0.20, 300, 0.22, 60), (0.33, 25, 0.34, 40), symbol))
+    source = predictions.GameBroadcaster()
+    source.paper = trader
+    monkeypatch.setattr(source, "publish_paper", lambda: None)
+    saved: list = []
+    monkeypatch.setattr(order_store, "record_settlements", lambda s: saved.extend(s))
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert set(request.url.params["tickers"].split(",")) == {"KX-DAL", "KX-LAL", "KX-CHI"}
+        return httpx.Response(200, json={"markets": [
+            {"ticker": "KX-DAL", "status": "finalized", "result": "no"},
+            {"ticker": "KX-LAL", "status": "active", "result": ""},  # still trading
+            {"ticker": "KX-CHI", "status": "closed", "result": ""}]})  # over, result not out yet
+
+    asyncio.run(source.settle_finished(httpx.AsyncClient(transport=httpx.MockTransport(handle))))
+    assert [(s["symbol"], s["value"]) for s in saved] == [("Cowboys win", 0.0)]
+    assert not trader.holds("Cowboys win") and trader.holds("Lakers win") and trader.holds("Bears win")

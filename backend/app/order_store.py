@@ -55,7 +55,8 @@ LOAD_ORDERS = """
 
 LOAD_TRADES = """
     SELECT t.trade_id, t.client_order_id, t.live, t.symbol, t.book, t.side, t.price, t.quantity, t.fees,
-           t.fees_known, t.gross_pnl, t.net_pnl, t.traded_at, o.limit_price, o.arrival_price, o.placed_at, o.auto
+           t.fees_known, t.gross_pnl, t.net_pnl, t.traded_at, o.limit_price, o.arrival_price, o.placed_at, o.auto,
+           o.ticker
     FROM trades t JOIN orders o USING (client_order_id)
     WHERE t.live OR traded_at > coalesce((SELECT max(reset_at) FROM trading_resets), '-infinity')
     ORDER BY t.traded_at, t.trade_id
@@ -76,6 +77,15 @@ LOAD_ADJUSTMENTS = """
     WHERE adjusted_at > coalesce((SELECT max(reset_at) FROM trading_resets), '-infinity')
     ORDER BY adjusted_at, id
 """  # money added to or taken from the paper accounts since their latest reset
+RECORD_SETTLEMENT = """
+    INSERT INTO trading_settlements (symbol, ticker, value, settled_at)
+    VALUES (%(symbol)s, %(ticker)s, %(value)s, %(at)s)
+"""
+LOAD_SETTLEMENTS = """
+    SELECT symbol, ticker, value, settled_at FROM trading_settlements
+    WHERE settled_at > coalesce((SELECT max(reset_at) FROM trading_resets), '-infinity')
+    ORDER BY settled_at, id
+"""  # finished markets the paper accounts were paid out on since their latest reset
 
 
 def record_adjustment(platform: str, amount: float) -> None:
@@ -83,6 +93,24 @@ def record_adjustment(platform: str, amount: float) -> None:
     if enabled():
         with db.pooled_connection() as connection:
             connection.execute(RECORD_ADJUSTMENT, {"platform": platform, "amount": amount})
+
+
+def record_settlements(settlements: list[dict]) -> None:
+    """Note finished markets' paper positions closed at their results (see load_settlements)."""
+    if enabled() and settlements:
+        with db.pooled_connection() as connection:
+            for settlement in settlements:
+                connection.execute(RECORD_SETTLEMENT, {k: settlement[k] for k in ("symbol", "ticker", "value", "at")})
+
+
+def load_settlements() -> list[dict] | None:
+    """The settlements since the paper accounts' latest reset, oldest first (see
+    PaperTrader.restore); None without a database."""
+    if not enabled():
+        return None
+    with db.pooled_connection() as connection:
+        return [{"symbol": symbol, "ticker": ticker, "value": float(value), "at": iso(at)}
+                for symbol, ticker, value, at in connection.execute(LOAD_SETTLEMENTS).fetchall()]
 
 
 def record_reset() -> None:
@@ -253,12 +281,12 @@ def to_leg(platform: str, row: tuple) -> dict:
 def to_fill(row: tuple, legs: dict[str, list[dict]]) -> dict:
     trade_id, order_id, live, symbol, book, side, price, quantity, fees, fees_known, gross, net, at, *order_row = row
     # the fill's order: its limit, arrival price, when placed, and whether the auto trader placed it
-    limit, arrival, placed, auto = (order_row + [None] * 4)[:4]
+    limit, arrival, placed, auto, ticker = (order_row + [None] * 5)[:5]
     order = {platform: i for i, platform in enumerate(paper_trading.BOOKS.get(book, ()))}
     return {"order_id": order_id, "client_order_id": order_id, "trade_id": trade_id, "live": bool(live),
             "symbol": symbol, "book": book, "side": side, "price": float(price), "quantity": float(quantity),
             "limit": number(limit), "arrival": number(arrival), "placed": iso(placed) if placed else None, "auto": bool(auto),
-            "legs": sorted(legs.get(trade_id, []), key=lambda leg: order.get(leg["platform"], 9)),
+            "ticker": ticker, "legs": sorted(legs.get(trade_id, []), key=lambda leg: order.get(leg["platform"], 9)),
             "fees": float(fees), "fees_known": bool(fees_known), "gross_pnl": float(gross), "net_pnl": float(net),
             "at": iso(at)}
 

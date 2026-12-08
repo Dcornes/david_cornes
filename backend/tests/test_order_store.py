@@ -80,7 +80,7 @@ def test_saved_orders_and_fills_read_back_as_they_were() -> None:
             r["position"], r["latency_ms"])))
     back = [order_store.to_fill((t["trade_id"], t["client_order_id"], t["live"], t["symbol"], t["book"], t["side"],
                                  t["price"], t["quantity"], t["fees"], t["fees_known"], t["gross_pnl"], t["net_pnl"], t["at"],
-                                 t["limit"], t["arrival"], t["placed"]),
+                                 t["limit"], t["arrival"], t["placed"], False, "KX-DAL"),
                                 legs) for t in trade_rows]
     assert [vars(o) for o in orders] == [vars(o) for o in trader.orders] and orders[1].id == rest.id
     assert back == [{k: v for k, v in f.items() if k != "total_pnl"} for f in fills]  # legs in the book's order too
