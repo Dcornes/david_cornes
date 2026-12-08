@@ -1,26 +1,32 @@
-"""The auto trader: trades a market's Kalshi − Polymarket spread by itself once it's far enough past
+"""The auto trader: trades the Kalshi − Polymarket spread by itself once it's far enough past
 breakeven, instead of resting orders like the rest of the trading screen.
 
-Each market has a rule (saved in auto_trading_rules, migration 0017): whether it's on, how many
-contracts to trade, and the edge (cents) wanted beyond both platforms' fees. Breakeven is the two
-legs' taker fees for a contract at each platform's mid (as on the price ladder's gold lines), so
-with a 3¢ breakeven and a 2¢ edge it buys the spread once its ask is at −5¢ or lower, and sells it
-once its bid is at +5¢ or higher.
+Its settings are global (saved in auto_trading_settings, migration 0018): how many contracts a
+trade, the edge (dollars) wanted beyond both platforms' fees, and which markets: the `top` most
+traded of the market picker's markets (games, their extra markets and Bitcoin's) whose Kalshi
+volume is at least `min_volume`. Breakeven is the two legs' taker fees for a contract at each
+platform's mid (as on the price ladder's gold lines), so with a 0.03 breakeven and a 0.02 edge it
+buys the spread once its ask is at −0.05 or lower, and sells it once its bid is at +0.05 or higher.
 
-When that happens (checked on every new price, see decide) it places a live order for the rule's
-quantity at that −5¢ / +5¢ limit, which fills against the books at once as far as they reach and
-sends both legs (app/live_orders.py, through the order sender's thread); whatever didn't fill is
-cancelled at once, so nothing rests. Then that market waits for both platforms' answers before it
-can trade again, and trades again straight away if the prices are still there.
+When that happens (checked on every new price, see decide) it places an order for the quantity at
+that −0.05 / +0.05 limit, which fills against the books at once as far as they reach, and cancels
+whatever didn't fill, so nothing rests. It trades paper or live, whichever the trading screen's
+Live switch was on when it was switched on, and stays that way:
 
-It only trades live, with the trading screen's Live switch on, and each trade has to fit both
-accounts' available balances ($1 a contract on each). It stops by itself (switched off, with the
-reason shown) if live trading goes off, or if a leg doesn't fill in full, so it never keeps trading
-on a broken hedge. It's off whenever the server starts.
+- Live: each fill sends both legs (app/live_orders.py, through the order sender's thread), and the
+  market waits for both platforms' answers before it can trade again (straight away, if the prices
+  are still there). Each trade has to fit both real accounts' available balances ($1 a contract
+  on each): short of that it doesn't trade (it never falls back to paper). It stops by itself if
+  live trading goes off, or if a leg doesn't fill in full, so it never trades on a broken hedge.
+- Paper: fills are the paper accounts', within their balances. A paper fill takes nothing from
+  the real books, so a market trades again at most every PAPER_GAP_SECONDS while its prices last.
+
+Its trades' P/L is kept by market, paper and live apart. It's off whenever the server starts.
 """
 
 import logging
 import math
+import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 
@@ -30,48 +36,93 @@ log = logging.getLogger(__name__)
 
 BOOK = "Kalshi-Polymarket"
 MAX_QUANTITY = 10_000
-MAX_EDGE_CENTS = 50
+MAX_EDGE = 0.5  # dollars
+MAX_TOP = 100  # markets traded (and streamed) at once, at most
+PAPER_GAP_SECONDS = 1.0  # a paper market's next trade, at the soonest (about a live trade's round trip)
 
 
 @dataclass
-class Rule:
-    symbol: str
-    enabled: bool = False
+class Settings:
     quantity: int = 0  # contracts a trade
-    edge_cents: float = 0.0  # wanted beyond breakeven
-    # Not saved: what it last did or why it didn't, how many trades since the server started
+    edge: float = 0.01  # dollars wanted beyond breakeven
+    min_volume: float = 0.0  # a market's Kalshi volume (contracts traded), at least
+    top: int = 25  # the most traded markets above min_volume, at most
+
+
+@dataclass
+class Activity:
+    """What it last did in a market, or why it didn't trade (not saved)."""
+
     note: str | None = None
     trades: int = 0
     last_at: str | None = None
 
 
 @dataclass
+class Tally:
+    """A market's auto trades' fills, added up."""
+
+    fills: int = 0
+    contracts: float = 0.0
+    gross: float = 0.0
+    fees: float = 0.0
+    net: float = 0.0
+
+    def add(self, fill: dict) -> None:
+        self.fills += 1
+        self.contracts = round(self.contracts + fill["quantity"], 6)
+        self.gross = round(self.gross + fill["gross_pnl"], 6)
+        self.fees = round(self.fees + fill["fees"], 6)
+        self.net = round(self.net + fill["net_pnl"], 6)
+
+
+@dataclass
 class AutoTrader:
     on: bool = False
+    mode: str = "paper"  # paper or live: the Live switch when it was switched on
     reason: str | None = None  # why it stopped by itself
-    rules: dict[str, Rule] = field(default_factory=dict)
-    pending: dict[str, int] = field(default_factory=dict)  # symbol -> its order waiting for the platforms
+    settings: Settings = field(default_factory=Settings)
+    selected: list[str] = field(default_factory=list)  # the markets it trades, most traded first
+    activity: dict[str, Activity] = field(default_factory=dict)
+    tallies: dict[str, dict[str, Tally]] = field(default_factory=lambda: {"paper": {}, "live": {}})
+    pending: dict[str, int] = field(default_factory=dict)  # symbol -> its live order waiting for the platforms
     unanswered: dict[int, int] = field(default_factory=dict)  # order id -> its fills not answered yet
+    paper_at: dict[str, float] = field(default_factory=dict)  # symbol -> its last paper trade (monotonic)
 
     def state(self) -> dict:
-        return {"on": self.on, "reason": self.reason,
-                "rules": [asdict(r) | {"pending": r.symbol in self.pending} for r in self.rules.values()]}
+        return {"on": self.on, "mode": self.mode, "reason": self.reason, "settings": asdict(self.settings),
+                "selected": self.selected,
+                "activity": {s: asdict(a) | {"pending": s in self.pending} for s, a in self.activity.items()},
+                "pnl": {mode: {s: asdict(t) for s, t in tallies.items()} for mode, tallies in self.tallies.items()}}
 
     def stop(self, reason: str) -> None:
         if self.on:
             log.warning("Auto trader stopped: %s", reason)
         self.on, self.reason = False, reason
 
-    def armed(self, symbol: str) -> Rule | None:
-        """The market's rule, if it may trade now: the auto trader on, the rule on with a quantity,
-        and nothing of it still waiting for the platforms."""
-        rule = self.rules.get(symbol)
-        if not self.on or rule is None or not rule.enabled or rule.quantity < 1 or symbol in self.pending:
-            return None
-        return rule
+    def armed(self, symbol: str) -> bool:
+        """Whether it may trade the market now: on, with a quantity, the market one it trades, and
+        nothing of it still waiting (a live trade's answers, or the gap after a paper trade)."""
+        if not self.on or self.settings.quantity < 1 or symbol not in self.selected or symbol in self.pending:
+            return False
+        return self.mode == "live" or time.monotonic() - self.paper_at.get(symbol, -math.inf) >= PAPER_GAP_SECONDS
 
-    def enabled_symbols(self) -> list[str]:
-        return [r.symbol for r in self.rules.values() if r.enabled and r.quantity >= 1]
+    def note(self, symbol: str) -> Activity:
+        return self.activity.setdefault(symbol, Activity())
+
+    def tally(self, fill: dict) -> None:
+        mode = "live" if fill.get("live") else "paper"
+        self.tallies[mode].setdefault(fill["symbol"], Tally()).add(fill)
+
+    def select(self, markets: list[dict]) -> list[str]:
+        """The markets to trade: the `top` most traded with a volume of at least `min_volume` and
+        both fee rates known (so breakeven is). Sets and returns them."""
+        s = self.settings
+        able = [m for m in markets if (m.get("volume") or 0) >= s.min_volume
+                and all((m.get("fees") or {}).get(p) is not None for p in ("Kalshi", "Polymarket"))]
+        able.sort(key=lambda m: m.get("volume") or 0, reverse=True)
+        self.selected = [m["symbol"] for m in able[:s.top]]
+        return self.selected
 
 
 def breakeven(snapshot: dict, rates: dict[str, float | None]) -> float | None:
@@ -93,12 +144,12 @@ def breakeven(snapshot: dict, rates: dict[str, float | None]) -> float | None:
     return total
 
 
-def decide(rule: Rule, snapshot: dict, depth: dict, rates: dict[str, float | None]) -> tuple[str, float] | None:
-    """("buy" or "sell", the limit) if the K − P book is past breakeven plus the rule's edge now."""
+def decide(settings: Settings, snapshot: dict, depth: dict, rates: dict[str, float | None]) -> tuple[str, float] | None:
+    """("buy" or "sell", the limit) if the K − P book is past breakeven plus the edge now."""
     fee = breakeven(snapshot, rates)
     if fee is None:
         return None
-    threshold = round(fee + rule.edge_cents / 100, 4)
+    threshold = round(fee + settings.edge, 4)
     steps = paper_trading.book_steps(depth, BOOK)
     ask = steps["ask"][0][0] if steps["ask"] else None
     bid = steps["bid"][0][0] if steps["bid"] else None
@@ -109,44 +160,60 @@ def decide(rule: Rule, snapshot: dict, depth: dict, rates: dict[str, float | Non
     return None
 
 
-def check_rule(quantity, edge_cents) -> tuple[int, float]:
-    """A rule's quantity and edge, checked (raises ValueError)."""
+def check_settings(quantity, edge, min_volume, top) -> Settings:
+    """Settings, checked (raises ValueError)."""
     if quantity != int(quantity) or not 0 <= quantity <= MAX_QUANTITY:
         raise ValueError(f"quantity must be a whole number of contracts, 0 to {MAX_QUANTITY}")
-    if not 0 <= edge_cents <= MAX_EDGE_CENTS:
-        raise ValueError(f"the edge must be 0 to {MAX_EDGE_CENTS}¢")
-    return int(quantity), round(float(edge_cents), 2)
+    if not 0 <= edge <= MAX_EDGE:
+        raise ValueError(f"the edge must be 0 to {MAX_EDGE}")
+    if not min_volume >= 0:
+        raise ValueError("the minimum volume can't be below 0")
+    if top != int(top) or not 1 <= top <= MAX_TOP:
+        raise ValueError(f"the number of markets must be 1 to {MAX_TOP}")
+    return Settings(int(quantity), round(float(edge), 4), float(min_volume), int(top))
 
 
 def now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-# --- Saved rules (auto_trading_rules) ---
+# --- Saved settings (auto_trading_settings) and its trades' P/L (orders.auto) ---
 
-LOAD_RULES = "SELECT symbol, enabled, quantity, edge_cents FROM auto_trading_rules ORDER BY symbol"
-SAVE_RULE = """
-    INSERT INTO auto_trading_rules (symbol, enabled, quantity, edge_cents, updated_at)
-    VALUES (%(symbol)s, %(enabled)s, %(quantity)s, %(edge_cents)s, now())
-    ON CONFLICT (symbol) DO UPDATE
-    SET enabled = EXCLUDED.enabled, quantity = EXCLUDED.quantity, edge_cents = EXCLUDED.edge_cents, updated_at = now()
+LOAD_SETTINGS = "SELECT quantity, edge, min_volume, top FROM auto_trading_settings WHERE id = 1"
+SAVE_SETTINGS = """
+    INSERT INTO auto_trading_settings (id, quantity, edge, min_volume, top, updated_at)
+    VALUES (1, %(quantity)s, %(edge)s, %(min_volume)s, %(top)s, now())
+    ON CONFLICT (id) DO UPDATE
+    SET quantity = EXCLUDED.quantity, edge = EXCLUDED.edge, min_volume = EXCLUDED.min_volume, top = EXCLUDED.top,
+        updated_at = now()
 """
+LOAD_TALLIES = """
+    SELECT t.live, t.symbol, count(*), sum(t.quantity), sum(t.gross_pnl), sum(t.fees), sum(t.net_pnl)
+    FROM trades t JOIN orders o USING (client_order_id)
+    WHERE o.auto AND (t.live OR t.traded_at > coalesce((SELECT max(reset_at) FROM trading_resets), '-infinity'))
+    GROUP BY t.live, t.symbol
+"""  # like order_store.LOAD_TRADES: paper fills from before the latest reset are left out
 
 
 def stored() -> bool:
     return paper_trading.enabled() and db.engine() is not None
 
 
-def load_rules() -> list[Rule]:
+def load() -> tuple[Settings | None, dict[str, dict[str, Tally]]]:
+    """The saved settings (None if never saved), and its trades' P/L by market."""
+    tallies: dict[str, dict[str, Tally]] = {"paper": {}, "live": {}}
     if not stored():
-        return []
+        return None, tallies
     with db.pooled_connection() as connection:
-        rows = connection.execute(LOAD_RULES).fetchall()
-    return [Rule(symbol, bool(enabled), int(quantity), float(edge)) for symbol, enabled, quantity, edge in rows]
+        row = connection.execute(LOAD_SETTINGS).fetchone()
+        for live, symbol, fills, contracts, gross, fees, net in connection.execute(LOAD_TALLIES).fetchall():
+            tallies["live" if live else "paper"][symbol] = Tally(
+                int(fills), float(contracts), float(gross), float(fees), float(net))
+    settings = Settings(int(row[0]), float(row[1]), float(row[2]), int(row[3])) if row else None
+    return settings, tallies
 
 
-def save_rule(rule: Rule) -> None:
+def save(settings: Settings) -> None:
     if stored():
         with db.pooled_connection() as connection:
-            connection.execute(SAVE_RULE, {"symbol": rule.symbol, "enabled": rule.enabled,
-                                           "quantity": rule.quantity, "edge_cents": rule.edge_cents})
+            connection.execute(SAVE_SETTINGS, asdict(settings))

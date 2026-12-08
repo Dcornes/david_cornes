@@ -118,6 +118,7 @@ class Order(Base):
     arrival_price: Mapped[Decimal | None] = mapped_column(Numeric(10, 4))
     # a reload order's clip (migration 0016): this many work at a time; null: all of it at once
     clip_quantity: Mapped[Decimal | None] = mapped_column(Numeric(16, 2))
+    auto: Mapped[bool] = mapped_column(Boolean, server_default=false())  # placed by the auto trader (migration 0018)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -211,13 +212,14 @@ class TradingAdjustment(Base):
     adjusted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 
-class AutoTradingRule(Base):
-    """The trading screen's auto trader: a rule per market (migration 0017, app/auto_trader.py)."""
+class AutoTradingSettings(Base):
+    """The trading screen's auto trader: its one row of settings (migration 0018, app/auto_trader.py)."""
 
-    __tablename__ = "auto_trading_rules"
+    __tablename__ = "auto_trading_settings"
 
-    symbol: Mapped[str] = mapped_column(Text, primary_key=True)
-    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=false())
-    quantity: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
-    edge_cents: Mapped[float] = mapped_column(Numeric(6, 2), nullable=False, server_default="0")
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)  # always 1
+    quantity: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")  # contracts a trade
+    edge: Mapped[float] = mapped_column(Numeric(6, 4), nullable=False, server_default="0.01")  # dollars beyond breakeven
+    min_volume: Mapped[float] = mapped_column(Numeric(16, 2), nullable=False, server_default="0")  # Kalshi contracts traded
+    top: Mapped[int] = mapped_column(Integer, nullable=False, server_default="25")  # the most traded markets, at most
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())

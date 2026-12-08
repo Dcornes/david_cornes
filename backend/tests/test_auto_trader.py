@@ -6,7 +6,7 @@ import concurrent.futures
 import pytest
 
 from app import auto_trader, order_sender, order_store, predictions
-from app.auto_trader import Rule
+from app.auto_trader import Settings
 from tests.test_paper_trading import snapshot
 
 RATES = {"Kalshi": 0.07, "Polymarket": 0.0}  # Kalshi at a 50¢ mid: 1.75¢ a contract
@@ -19,7 +19,7 @@ def test_breakeven_is_both_fees_at_the_mids() -> None:
 
 
 def test_it_trades_only_past_breakeven_plus_the_edge() -> None:
-    rule = Rule("Cowboys win", True, 10, 2.0)  # 1.75¢ + 2¢: buy at −3.75¢ or lower, sell at +3.75¢ or higher
+    rule = Settings(10, 0.02)  # 0.0175 + 0.02: buy at −0.0375 or lower, sell at +0.0375 or higher
     near = snapshot((0.49, 100, 0.51, 100), (0.53, 100, 0.55, 100))  # ask 51 − 53 = −2¢
     assert auto_trader.decide(rule, near, paper_depth(near), RATES) is None
     far = snapshot((0.49, 100, 0.51, 100), (0.55, 100, 0.56, 100))  # ask 51 − 55 = −4¢
@@ -28,11 +28,21 @@ def test_it_trades_only_past_breakeven_plus_the_edge() -> None:
     assert auto_trader.decide(rule, high, paper_depth(high), RATES) == ("sell", 0.0375)
 
 
-def test_rules_take_whole_contracts_and_a_sane_edge() -> None:
-    assert auto_trader.check_rule(5, 1.234) == (5, 1.23)
-    for quantity, edge in ((2.5, 1), (-1, 1), (5, -1), (5, 99)):
+def test_settings_take_whole_contracts_a_sane_edge_and_up_to_100_markets() -> None:
+    assert auto_trader.check_settings(5, 0.01234, 1000, 10) == Settings(5, 0.0123, 1000.0, 10)
+    for args in ((2.5, 0.01, 0, 10), (-1, 0.01, 0, 10), (5, -0.01, 0, 10), (5, 0.99, 0, 10), (5, 0.01, -1, 10),
+                 (5, 0.01, 0, 0), (5, 0.01, 0, 101)):
         with pytest.raises(ValueError):
-            auto_trader.check_rule(quantity, edge)
+            auto_trader.check_settings(*args)
+
+
+def test_it_trades_the_most_traded_markets_above_the_volume() -> None:
+    trader = auto_trader.AutoTrader(settings=Settings(10, 0.01, min_volume=500, top=2))
+    fees = {"Kalshi": 0.07, "Polymarket": 0.0}
+    markets = [{"symbol": "A", "volume": 400, "fees": fees}, {"symbol": "B", "volume": 900, "fees": fees},
+               {"symbol": "C", "volume": 5000, "fees": {"Kalshi": None, "Polymarket": 0.0}},  # no breakeven
+               {"symbol": "D", "volume": 700, "fees": fees}, {"symbol": "E", "volume": 600, "fees": fees}]
+    assert trader.select(markets) == ["B", "D"]
 
 
 def paper_depth(s: dict) -> dict:
@@ -65,8 +75,9 @@ def source(monkeypatch):
         return done
 
     monkeypatch.setattr(order_sender.SENDER, "send_fill", send_fill)
-    source.auto.on = True
-    source.auto.rules["Cowboys win"] = Rule("Cowboys win", True, 10, 2.0)
+    source.auto.on, source.auto.mode = True, "live"
+    source.auto.settings = Settings(10, 0.02)
+    source.auto.selected = ["Cowboys win"]
     return source
 
 
@@ -105,13 +116,44 @@ def test_a_leg_that_doesnt_fill_stops_it(source) -> None:
 def test_it_wont_trade_more_than_both_accounts_hold(source) -> None:
     source.exchange_balances["Polymarket"]["available"] = 5.0
     asyncio.run(asyncio.sleep(0, source.publish(far())))
-    assert source.sent == [] and "Not enough on Polymarket" in source.auto.rules["Cowboys win"].note
+    assert source.sent == [] and "Not enough on Polymarket" in source.auto.activity["Cowboys win"].note
 
 
-def test_it_stops_if_live_trading_is_off(source, monkeypatch) -> None:
+def test_live_stops_if_live_trading_is_off_and_never_goes_on_as_paper(source, monkeypatch) -> None:
     monkeypatch.setattr(source, "live_status", lambda: {"on": False, "available": True, "reasons": []})
     asyncio.run(asyncio.sleep(0, source.publish(far())))
     assert source.sent == [] and source.auto.on is False and source.auto.reason == "Live trading is off"
+    assert source.paper.orders == []  # no paper order either
+
+
+def test_live_without_the_money_doesnt_fall_back_to_paper(source) -> None:
+    source.exchange_balances["Kalshi"]["available"] = 0.0
+    asyncio.run(asyncio.sleep(0, source.publish(far())))
+    assert source.paper.orders == [] and source.auto.on is True
+
+
+def test_paper_trades_paper_orders_and_keeps_their_pnl(source, monkeypatch) -> None:
+    source.auto.mode = "paper"
+    monkeypatch.setattr(source, "live_status", lambda: {"on": False, "available": True, "reasons": []})
+    source.exchange_balances = {}  # the real accounts don't matter to paper
+
+    async def run():
+        source.publish(far())
+        source.publish(far())  # within PAPER_GAP_SECONDS of the first: not again yet
+
+    asyncio.run(run())
+    assert source.sent == [] and source.auto.on is True
+    orders = source.paper.orders
+    assert len(orders) == 1 and orders[0].auto and not orders[0].live and orders[0].filled == 10
+    tally = source.auto.tallies["paper"]["Cowboys win"]
+    assert tally.contracts == 10 and tally.gross == pytest.approx(0.4)  # 4¢ a contract
+    assert tally.net == pytest.approx(tally.gross - tally.fees) and source.auto.tallies["live"] == {}
+
+
+def test_a_market_it_doesnt_trade_is_left_alone(source) -> None:
+    source.auto.selected = []
+    asyncio.run(asyncio.sleep(0, source.publish(far())))
+    assert source.sent == [] and source.paper.orders == []
 
 
 def test_nothing_rests_after_an_auto_trade(source) -> None:
@@ -126,28 +168,32 @@ def test_nothing_rests_after_an_auto_trade(source) -> None:
     assert first.filled == 4 and first.status == "cancelled" and first.reason == "auto: rest not there"
 
 
-def test_the_auto_trader_needs_live_trading_on(monkeypatch) -> None:
+def test_switched_on_it_trades_paper_or_live_as_the_live_switch_is(monkeypatch) -> None:
     from tests.test_order_store import local_client
     from app.paper_trading import PaperTrader
 
     monkeypatch.setattr(predictions.broadcaster, "auto", auto_trader.AutoTrader())
-    monkeypatch.setattr(predictions.broadcaster, "live_status", lambda: {"on": False, "available": False, "reasons": []})
+    live = {"on": False}
+    monkeypatch.setattr(predictions.broadcaster, "live_status", lambda: {**live, "available": True, "reasons": []})
     client = local_client(monkeypatch, PaperTrader())
-    response = client.post("/api/predictions/trading/auto", json={"on": True})
-    assert response.status_code == 409 and "live trading" in response.json()["detail"]
-    assert client.get("/api/predictions/trading/auto").json()["on"] is False
+    on = client.post("/api/predictions/trading/auto", json={"on": True}).json()
+    assert on["on"] is True and on["mode"] == "paper"
+    client.post("/api/predictions/trading/auto", json={"on": False})
+    live["on"] = True
+    assert client.post("/api/predictions/trading/auto", json={"on": True}).json()["mode"] == "live"
 
 
-def test_a_rule_is_saved_for_a_market_in_the_picker(monkeypatch) -> None:
+def test_the_settings_are_saved_and_checked(monkeypatch) -> None:
     from tests.test_order_store import local_client
     from app.paper_trading import PaperTrader
 
     saved: list = []
     monkeypatch.setattr(predictions.broadcaster, "auto", auto_trader.AutoTrader())
-    monkeypatch.setattr(predictions.broadcaster, "games", lambda: [{"symbol": "Cowboys win", "id": "G", "title": "DAL@SEA"}])
-    monkeypatch.setattr(auto_trader, "save_rule", lambda rule: saved.append((rule.symbol, rule.enabled, rule.quantity, rule.edge_cents)))
+    monkeypatch.setattr(predictions.broadcaster, "games", lambda: [
+        {"symbol": "Cowboys win", "id": "G", "title": "DAL@SEA", "volume": 900, "fees": {"Kalshi": 0.07, "Polymarket": 0.0}}])
+    monkeypatch.setattr(auto_trader, "save", saved.append)
     client = local_client(monkeypatch, PaperTrader())
-    ok = client.put("/api/predictions/trading/auto/rules/Cowboys win", json={"enabled": True, "quantity": 10, "edge_cents": 2})
-    assert ok.status_code == 200 and saved == [("Cowboys win", True, 10, 2.0)]
-    assert client.put("/api/predictions/trading/auto/rules/Nobody win", json={"enabled": True, "quantity": 10, "edge_cents": 2}).status_code == 404
-    assert client.put("/api/predictions/trading/auto/rules/Cowboys win", json={"enabled": True, "quantity": 1.5, "edge_cents": 2}).status_code == 422
+    ok = client.put("/api/predictions/trading/auto/settings", json={"quantity": 10, "edge": 0.02, "min_volume": 500, "top": 5})
+    assert ok.status_code == 200 and saved == [Settings(10, 0.02, 500.0, 5)] and ok.json()["selected"] == ["Cowboys win"]
+    bad = client.put("/api/predictions/trading/auto/settings", json={"quantity": 1.5, "edge": 0.02})
+    assert bad.status_code == 422

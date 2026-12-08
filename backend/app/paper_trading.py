@@ -226,6 +226,7 @@ class Order:
     clip: float | None = None
     waiting: bool = False  # a live clip has filled: the next waits for its legs to be confirmed
     unconfirmed: int = 0  # live fills of it whose legs haven't been answered yet
+    auto: bool = False  # placed by the auto trader (app/auto_trader.py)
 
     def working(self) -> float:
         """How much of it is working now (what can fill, and what holds money)."""
@@ -272,13 +273,13 @@ class PaperTrader:
 
     def place(self, symbol: str, book: str, side: str, price: float, quantity: float, order_id: int | None = None,
               live: bool = False, ticker: str | None = None, arrival: float | None = None,
-              clip: float | None = None) -> Order:
+              clip: float | None = None, auto: bool = False) -> Order:
         """A new open order, numbered `order_id` (see order_store.order_ids) or else the next
         number this trader counts itself. With `clip`, a reload order (see Order.clip)."""
         clip = None if clip is None or clip >= quantity else clip
         check(book, side, price, quantity, clip)
         order = Order(order_id if order_id is not None else next(self._ids), symbol, book, side, round(price, 4), quantity,
-                      live=live, ticker=ticker, arrival=None if arrival is None else round(arrival, 4), clip=clip)
+                      live=live, ticker=ticker, arrival=None if arrival is None else round(arrival, 4), clip=clip, auto=auto)
         self.orders.append(order)
         self._trim()
         return order
@@ -492,7 +493,7 @@ class PaperTrader:
         return {"order_id": order.id, "client_order_id": order.id, "trade_id": str(uuid.uuid4()), "live": order.live,
                 "symbol": order.symbol, "book": order.book, "side": order.side,
                 "price": price, "quantity": quantity, "limit": order.price, "arrival": order.arrival,
-                "placed": order.placed, "legs": legs, "fees": round(fees, 6),
+                "placed": order.placed, "auto": order.auto, "legs": legs, "fees": round(fees, 6),
                 "fees_known": all(leg["fee"] is not None for leg in legs),
                 "gross_pnl": gross, "net_pnl": net, "total_pnl": self.total_pnl,
                 "at": datetime.now(timezone.utc).isoformat()}

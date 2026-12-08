@@ -284,7 +284,16 @@ export class TradingPage implements OnInit, OnDestroy {
   protected readonly funds = computed<Funds[]>(() =>
     (this.accounts()?.rows ?? []).map((r) => ({ platform: r.platform, available: r.available })),
   );
-  /** The real accounts' money free for new orders (the auto trader only trades live). */
+  /** The paper accounts' money free for new orders (the auto trader's, paper), whichever is on show. */
+  protected readonly paperFunds = computed<Funds[]>(() => {
+    const paper = this.paper();
+    const held = reserved((paper?.orders ?? []).filter((o) => !o.live), PLATFORMS);
+    return PLATFORMS.map((platform) => {
+      const account = paper?.accounts[platform];
+      return { platform, available: account ? account.cash - held[platform] : null };
+    });
+  });
+  /** The real accounts' money free for new orders (the auto trader's, live). */
   protected readonly exchangeFunds = computed<Funds[]>(() =>
     PLATFORMS.map((platform) => ({ platform, available: this.paper()?.exchange_balances?.[platform]?.available ?? null })),
   );

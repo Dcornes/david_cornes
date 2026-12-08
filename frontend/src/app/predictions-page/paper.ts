@@ -98,24 +98,48 @@ export interface PaperState {
   auto?: AutoState;
 }
 
-/** The auto trader: on or off (and why it stopped by itself), and each market's rule. */
+/** The auto trader: on or off (paper or live, and why it stopped by itself), its settings, the
+ * markets it trades, what it last did in each, and its trades' P/L by market (paper and live apart). */
 export interface AutoState {
   on: boolean;
+  /** Paper or live: the Live switch when it was switched on. */
+  mode: 'paper' | 'live';
   reason: string | null;
-  rules: AutoRule[];
+  settings: AutoSettings;
+  /** The markets it trades, most traded first. */
+  selected: string[];
+  activity: Record<string, AutoActivity>;
+  pnl: Record<'paper' | 'live', Record<string, AutoTally>>;
 }
 
-export interface AutoRule {
-  symbol: string;
-  enabled: boolean;
+/** Global: the same for every market it trades. */
+export interface AutoSettings {
+  /** Contracts a trade. */
   quantity: number;
-  edge_cents: number;
+  /** Dollars wanted beyond breakeven. */
+  edge: number;
+  /** A market's Kalshi volume (contracts traded), at least. */
+  min_volume: number;
+  /** The most traded markets above min_volume, at most. */
+  top: number;
+}
+
+export interface AutoActivity {
   /** What it last did, or why it didn't trade. */
   note: string | null;
   trades: number;
   last_at: string | null;
-  /** A trade of it is waiting for both platforms' answers. */
+  /** A live trade of it is waiting for both platforms' answers. */
   pending: boolean;
+}
+
+/** A market's auto trades' fills, added up (dollars). */
+export interface AutoTally {
+  fills: number;
+  contracts: number;
+  gross: number;
+  fees: number;
+  net: number;
 }
 
 export interface ExchangeBalance {
