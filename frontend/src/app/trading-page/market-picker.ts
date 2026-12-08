@@ -243,7 +243,7 @@ export function groupGames(games: TradedGame[]): Group[] {
         <div class="group">
           <button type="button" class="group-head" [attr.aria-expanded]="btcOpen" (click)="openExtras('group|' + btc, btc)">
             <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true" [class.open]="btcOpen"><path d="M3 1.5 7 5l-4 3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>
-            Bitcoin <span class="muted">(hourly, daily, weekly · at or above)</span>
+            Bitcoin <span class="muted">(hourly, daily, weekly · at or above; 15 min · up or down)</span>
           </button>
           @if (btcOpen) {
             <ng-container *ngTemplateOutlet="extraRows; context: { group: btc }" />

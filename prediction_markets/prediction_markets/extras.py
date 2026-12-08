@@ -65,6 +65,9 @@ SOCCER_GROUP = "SOCCER"
 SOCCER_LEAGUES = {"KXEPLGAME": ("epl", "Premier League"), "KXUCLGAME": ("ucl", "Champions League"),
                   "KXMLSGAME": ("mls", "MLS")}
 BTC_SERIES = "KXBTCD"
+# Bitcoin up or down over 15 minutes: YES (Up) if CF Benchmarks' BRTI at the end is at or above
+# where it started, on both platforms (each the average of the 60 readings in the minute before).
+BTC_15M_SERIES = "KXBTC15M"
 BTC_GROUP = "BTC"
 BTC_HOURS = 24  # Bitcoin's next events looked at (each exchange lists only a few ahead)
 RATES_SECONDS = 6 * 60 * 60
@@ -367,8 +370,51 @@ def hour_label(close: datetime) -> str:
     return f"{local:%I%p}".lstrip("0") + f" ET {local:%b} {local.day}"
 
 
+def minute_label(close: datetime) -> str:
+    """"6:15PM ET Dec 8" from the UTC close time."""
+    try:
+        from zoneinfo import ZoneInfo
+        local = close.astimezone(ZoneInfo("America/New_York"))
+    except Exception:
+        return f"{close:%H:%M} UTC {close:%b} {close.day}"
+    return f"{local:%I:%M%p}".lstrip("0") + f" ET {local:%b} {local.day}"
+
+
+async def btc_15m_pairs(client: httpx.AsyncClient) -> list[Pair]:
+    """Bitcoin's 15-minute up-or-down markets listed on both platforms (Kalshi lists the window
+    trading now). Polymarket US names its event by the window's start: btc-updown-15m-...-2300z."""
+    response = await client.get(f"{kalshi.API}/events", params={
+        "series_ticker": BTC_15M_SERIES, "status": "open", "with_nested_markets": "true", "limit": 10})
+    response.raise_for_status()
+    rate = None
+    pairs: list[Pair] = []
+    for event in response.json().get("events") or []:
+        for market in event.get("markets") or []:
+            if market.get("status") not in (None, "open", "active") or not market.get("close_time") or not market.get("open_time"):
+                continue
+            close = datetime.fromisoformat(market["close_time"].replace("Z", "+00:00")).astimezone(timezone.utc)
+            opened = datetime.fromisoformat(market["open_time"].replace("Z", "+00:00")).astimezone(timezone.utc)
+            poly_event = await polymarket_event(client, f"btc-updown-15m-{opened:%Y-%m-%d-%H%M}z")
+            poly = next((m for m in (poly_event or {}).get("markets") or [] if tradable(m)), None)
+            if not poly:
+                continue
+            rate = rate if rate is not None else await taker_rate(client, BTC_15M_SERIES)
+            label = minute_label(close)
+            pairs.append(Pair(
+                symbol=f"BTC up 15m {label}", group=BTC_GROUP, kind=f"15 min · {label}",
+                title=f"Bitcoin up (or level) over the 15 minutes to {label}", kalshi_series=BTC_15M_SERIES,
+                kalshi_ticker=market["ticker"], polymarket_market=poly["slug"],
+                polymarket_is_yes=str(long_side(poly).get("description", "Yes")).lower() in ("yes", "up"),
+                volume=number(market.get("volume_fp")) or 0, start=close.isoformat(),
+                links=(("Kalshi", f"https://kalshi.com/markets/{BTC_15M_SERIES.lower()}/m/{event['event_ticker'].lower()}"),
+                       ("Polymarket", f"https://polymarket.us/event/{poly_event.get('slug', '')}")),
+                kalshi_rate=rate))
+    return pairs
+
+
 async def btc_pairs(client: httpx.AsyncClient, hours: int = BTC_HOURS) -> list[Pair]:
-    """Bitcoin's hourly "at or above $X" markets listed on both platforms, for the next few hours."""
+    """Bitcoin's hourly "at or above $X" markets listed on both platforms, for the next few hours,
+    and its 15-minute up-or-down market (left out if it can't be listed)."""
     response = await client.get(f"{kalshi.API}/events", params={
         "series_ticker": BTC_SERIES, "status": "open", "with_nested_markets": "true", "limit": 50})
     response.raise_for_status()
@@ -409,4 +455,8 @@ async def btc_pairs(client: httpx.AsyncClient, hours: int = BTC_HOURS) -> list[P
                 links=(("Kalshi", f"https://kalshi.com/markets/{BTC_SERIES.lower()}/m/{event['event_ticker'].lower()}"),
                        ("Polymarket", f"https://polymarket.us/event/{poly_event.get('slug', '')}")),
                 kalshi_rate=rate))
+    try:
+        pairs += await btc_15m_pairs(client)
+    except (httpx.HTTPError, KeyError, ValueError):
+        pass  # the hourly ones still
     return pairs

@@ -60,3 +60,28 @@ def test_a_soccer_match_pairs_each_team_and_the_draw() -> None:
     assert [(m["ticker"][-3:], q["slug"][-4:]) for m, q in matched] == [("LFC", "-liv"), ("LEE", "-lee"), ("TIE", "draw")]
     assert extras.soccer_match(event, [{**poly, "startDate": "2026-12-20T15:00:00Z"}], "epl") == []  # another day
     assert extras.soccer_match(event, [{**poly, "markets": poly["markets"][:2]}], "epl") == []  # no draw market: not all three
+
+
+def test_bitcoins_15_minute_market_pairs_with_polymarkets_window_by_its_start() -> None:
+    import asyncio
+    import httpx
+    seen = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        if request.url.path.endswith("/events"):
+            return httpx.Response(200, json={"events": [{"event_ticker": "KXBTC15M-26DEC081815", "markets": [{
+                "ticker": "KXBTC15M-26DEC081815-15", "status": "active", "volume_fp": "120",
+                "open_time": "2026-12-08T23:00:00Z", "close_time": "2026-12-08T23:15:00Z"}]}]})
+        if request.url.path.endswith("/series/KXBTC15M"):
+            return httpx.Response(200, json={"series": {"fee_type": "quadratic", "fee_multiplier": 1}})
+        if request.url.path.endswith("/btc-updown-15m-2026-12-08-2300z"):
+            return httpx.Response(200, json={"event": {"slug": "btc-updown-15m-2026-12-08-2300z", "markets": [
+                {"slug": "cpc-btc-updown-15m-2026-12-08-2300z", "active": True, "closed": False,
+                 "marketSides": [{"description": "Yes", "long": True}]}]}})
+        return httpx.Response(404)
+
+    pairs = asyncio.run(extras.btc_15m_pairs(httpx.AsyncClient(transport=httpx.MockTransport(handle))))
+    assert [(p.kalshi_ticker, p.polymarket_market, p.polymarket_is_yes, p.group, p.start) for p in pairs] == [
+        ("KXBTC15M-26DEC081815-15", "cpc-btc-updown-15m-2026-12-08-2300z", True, extras.BTC_GROUP, "2026-12-08T23:15:00+00:00")]
+    assert pairs[0].symbol.startswith("BTC up 15m ")

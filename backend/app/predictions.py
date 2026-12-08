@@ -556,7 +556,7 @@ class GameBroadcaster(QuoteBroadcaster):
     def group_of(self, symbol: str, ticker: str | None) -> str | None:
         """The game on show (its Kalshi event ticker) an extra market belongs to, or Bitcoin's group:
         from its Kalshi market, or else from its name ("DAL@SEA SEA -6.5" is a DAL@SEA market)."""
-        if (ticker or "").startswith(extras.BTC_SERIES) or symbol.startswith("BTC "):
+        if (ticker or "").startswith((extras.BTC_SERIES, extras.BTC_15M_SERIES)) or symbol.startswith("BTC "):
             return extras.BTC_GROUP
         if (ticker or "").split("-")[0] in extras.SOCCER_LEAGUES:
             return extras.SOCCER_GROUP
