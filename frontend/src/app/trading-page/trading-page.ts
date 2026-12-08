@@ -13,7 +13,7 @@ import { BookDepth, DepthLadder, LadderOrder, LastTrade } from './depth-ladder';
 import { GameScore, scoreLine, timeLine } from './game-score';
 import { ExtraMarket, ExtraList, MarketPicker } from './market-picker';
 import { GridInstrument, OrdersGrid } from './orders-grid';
-import { Funds, SprayOrder, sprayPlan, SprayTable, SprayTicket, sidesOverlap, spreadMidCents } from './spray-table';
+import { Funds, SprayOrder, sprayPlan, SprayTable, SprayTicket, sidesOverlap } from './spray-table';
 import { TradeAnalytics } from './trade-analytics';
 import { AutoTraderView } from './auto-trader';
 import { dayKey } from './analytics-stats';
@@ -308,10 +308,9 @@ export class TradingPage implements OnInit, OnDestroy {
   /** Which end of the range a click on the ladder fills in next. */
   private rangeEnd: 'from' | 'to' = 'from';
   protected readonly maxRange = MAX_RANGE;
-  /** The range tab's "Both" prices: buys and sells, as offsets from the K − P mid or as fixed prices. */
-  protected readonly both: Pick<SprayTicket, 'mode' | 'bids' | 'offers'> = {
-    mode: 'mid',
-    bids: { on: true, fromCents: -10, toCents: null },
+  /** The range tab's "Both" prices, in cents from 0: the buys that far below it, the sells that far above (both 3: buy at −3¢, sell at +3¢). */
+  protected readonly both: Pick<SprayTicket, 'bids' | 'offers'> = {
+    bids: { on: true, fromCents: 10, toCents: null },
     offers: { on: true, fromCents: 10, toCents: null },
   };
   protected readonly busy = signal(false);
@@ -829,7 +828,7 @@ export class TradingPage implements OnInit, OnDestroy {
 
   protected readonly isBuy = (order: SprayOrder): boolean => order.side === 'buy';
 
-  /** The "Both" ticket, with the range tab's step and quantity. */
+  /** The "Both" ticket, with the range tab's step and quantity (prices from 0, as the spray table's). */
   private bothTicket(): SprayTicket {
     return { ...this.both, stepCents: this.range.stepCents, quantity: Number(this.range.quantity) || 0 };
   }
@@ -837,17 +836,12 @@ export class TradingPage implements OnInit, OnDestroy {
   /** The "Both" orders for the market on show (none without its prices, when they're from the mid). */
   protected bothPlan(): SprayOrder[] {
     const symbol = this.symbol();
-    return symbol ? sprayPlan(this.bothTicket(), [symbol], this.snapshots()).orders : [];
+    return symbol ? sprayPlan(this.bothTicket(), [symbol]).orders : [];
   }
 
   /** Whether the "Both" buys reach its sells (they'd trade with each other). */
   protected bothOverlap(): boolean {
     return sidesOverlap(this.bothTicket());
-  }
-
-  /** The market on show's K − P mid (cents), for the "Both" prices. */
-  protected midNow(): number | null {
-    return spreadMidCents(this.snapshot());
   }
 
   /** Place the range's orders, all at once (all or none). */
@@ -904,10 +898,6 @@ export class TradingPage implements OnInit, OnDestroy {
   private async placeBoth(quantity: number): Promise<void> {
     if (!(quantity > 0)) {
       this.error.set('Enter a quantity first.');
-      return;
-    }
-    if (this.both.mode === 'mid' && this.midNow() == null) {
-      this.error.set('This market has no K − P mid right now: use fixed prices instead.');
       return;
     }
     const orders = this.bothPlan();

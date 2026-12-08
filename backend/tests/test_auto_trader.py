@@ -19,13 +19,19 @@ def test_breakeven_is_both_fees_at_the_mids() -> None:
 
 
 def test_it_trades_only_past_breakeven_plus_the_edge() -> None:
-    rule = Settings(10, 0.02)  # 0.0175 + 0.02: buy at −0.0375 or lower, sell at +0.0375 or higher
-    near = snapshot((0.49, 100, 0.51, 100), (0.53, 100, 0.55, 100))  # ask 51 − 53 = −2¢
+    rule = Settings(10, 0.02)  # 0.0175, adjusted 0.02, + 0.02: buy at −0.04 or lower, sell at +0.04 or higher
+    near = snapshot((0.49, 100, 0.51, 100), (0.54, 100, 0.545, 100))  # ask 51 − 54.5 = −3.5¢: past −3.75¢, not −4¢
     assert auto_trader.decide(rule, near, paper_depth(near), RATES) is None
     far = snapshot((0.49, 100, 0.51, 100), (0.55, 100, 0.56, 100))  # ask 51 − 55 = −4¢
-    assert auto_trader.decide(rule, far, paper_depth(far), RATES) == ("buy", -0.0375)
+    assert auto_trader.decide(rule, far, paper_depth(far), RATES) == ("buy", -0.04)
     high = snapshot((0.49, 100, 0.51, 100), (0.44, 100, 0.45, 100))  # bid 49 − 45 = +4¢
-    assert auto_trader.decide(rule, high, paper_depth(high), RATES) == ("sell", 0.0375)
+    assert auto_trader.decide(rule, high, paper_depth(high), RATES) == ("sell", 0.04)
+
+
+def test_the_adjusted_breakeven_rounds_out_to_a_whole_cent() -> None:
+    assert auto_trader.adjusted_breakeven(0.0322) == 0.04
+    assert auto_trader.adjusted_breakeven(0.03) == 0.03  # already whole: stays
+    assert auto_trader.adjusted_breakeven(0.0001) == 0.01 and auto_trader.adjusted_breakeven(0.0) == 0.0
 
 
 def test_settings_take_whole_contracts_a_sane_edge_and_up_to_100_markets() -> None:
@@ -82,7 +88,7 @@ def source(monkeypatch):
 
 
 def far() -> dict:
-    return snapshot((0.49, 100, 0.51, 100), (0.55, 100, 0.56, 100))  # ask −4¢: past −3.75¢
+    return snapshot((0.49, 100, 0.51, 100), (0.55, 100, 0.56, 100))  # ask −4¢: at −(0.02 + 0.02)
 
 
 async def settle(source) -> None:

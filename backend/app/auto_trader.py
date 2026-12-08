@@ -5,8 +5,10 @@ Its settings are global (saved in auto_trading_settings, migration 0018): how ma
 trade, the edge (dollars) wanted beyond both platforms' fees, and which markets: the `top` most
 traded of the market picker's markets (games, their extra markets and Bitcoin's) whose Kalshi
 volume is at least `min_volume`. Breakeven is the two legs' taker fees for a contract at each
-platform's mid (as on the price ladder's gold lines), so with a 0.03 breakeven and a 0.02 edge it
-buys the spread once its ask is at −0.05 or lower, and sells it once its bid is at +0.05 or higher.
+platform's mid (as on the price ladder's gold lines), rounded out to a whole cent (adjusted_breakeven:
+up for selling at a positive price, down for buying at a negative one), and the edge goes on top. So
+with a 0.0322 breakeven (adjusted: 0.04) and a 0.02 edge it buys the spread once its ask is at −0.06
+or lower, and sells it once its bid is at +0.06 or higher.
 
 When that happens (checked on every new price, see decide) it places an order for the quantity at
 that −0.05 / +0.05 limit, which fills against the books at once as far as they reach, and cancels
@@ -144,12 +146,18 @@ def breakeven(snapshot: dict, rates: dict[str, float | None]) -> float | None:
     return total
 
 
+def adjusted_breakeven(fee: float) -> float:
+    """Breakeven rounded out to a whole cent: +0.0322 to sell at becomes +0.04, and −0.0322 to buy at
+    −0.04 (up for positive prices, down for negative ones), so a trade clears the fees by a cent's tick."""
+    return math.ceil(round(fee * 100, 6)) / 100
+
+
 def decide(settings: Settings, snapshot: dict, depth: dict, rates: dict[str, float | None]) -> tuple[str, float] | None:
-    """("buy" or "sell", the limit) if the K − P book is past breakeven plus the edge now."""
+    """("buy" or "sell", the limit) if the K − P book is past the adjusted breakeven plus the edge now."""
     fee = breakeven(snapshot, rates)
     if fee is None:
         return None
-    threshold = round(fee + settings.edge, 4)
+    threshold = round(adjusted_breakeven(fee) + settings.edge, 4)
     steps = paper_trading.book_steps(depth, BOOK)
     ask = steps["ask"][0][0] if steps["ask"] else None
     bid = steps["bid"][0][0] if steps["bid"] else None

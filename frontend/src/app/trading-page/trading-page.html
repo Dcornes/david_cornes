@@ -265,27 +265,21 @@
                           <button type="button" role="radio" class="both" [attr.aria-checked]="range.side === 'both'" (click)="range.side = 'both'">Both</button>
                         </div>
                         @if (range.side === 'both') {
-                          <label class="both-mode">
-                            Prices
-                            <select name="bothMode" [(ngModel)]="both.mode">
-                              <option value="mid">± ¢ from the K − P mid{{ midNow() != null ? ' (' + (midNow()! | number: '1.1-1') + '¢ now)' : '' }}</option>
-                              <option value="fixed">Fixed (¢)</option>
-                            </select>
-                          </label>
-                          <label>
-                            Buys from
+                          <p class="both-note muted">Cents from 0: buys go below it, sells above (3 and 3: buy at −3¢, sell at +3¢).</p>
+                          <label title="Cents below 0 the buys start at">
+                            Buys from (−¢)
                             <input name="bothBidFrom" type="number" step="0.1" [(ngModel)]="both.bids.fromCents" />
                           </label>
-                          <label>
-                            Buys to
+                          <label title="Cents below 0 the buys go down to (optional)">
+                            Buys to (−¢)
                             <input name="bothBidTo" placeholder="optional" type="number" step="0.1" [(ngModel)]="both.bids.toCents" />
                           </label>
-                          <label>
-                            Sells from
+                          <label title="Cents above 0 the sells start at">
+                            Sells from (+¢)
                             <input name="bothOfferFrom" type="number" step="0.1" [(ngModel)]="both.offers.fromCents" />
                           </label>
-                          <label>
-                            Sells to
+                          <label title="Cents above 0 the sells go up to (optional)">
+                            Sells to (+¢)
                             <input name="bothOfferTo" placeholder="optional" type="number" step="0.1" [(ngModel)]="both.offers.toCents" />
                           </label>
                         } @else {
@@ -323,8 +317,6 @@
                               @if (bothOverlap()) {
                                 <strong class="loss">(the buys reach the sells)</strong>
                               }
-                            } @else if (both.mode === 'mid' && midNow() == null) {
-                              No K − P mid right now: use fixed prices.
                             } @else {
                               Enter where the buys and sells start, a step and a quantity.
                             }

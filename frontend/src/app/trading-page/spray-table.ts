@@ -39,7 +39,8 @@ export interface SprayOrder {
   clip: number | null;
 }
 
-/** One side of a spray: whether it's sent, and its range of prices (cents; `to` empty for one price). */
+/** One side of a spray: whether it's sent, and its range of prices in cents from 0 (`to` empty for one price):
+ * bids that far below 0, offers that far above (bids 3, offers 3: buy at −3¢, sell at +3¢). */
 export interface SprayLeg {
   on: boolean;
   fromCents: number | null;
@@ -48,8 +49,6 @@ export interface SprayLeg {
 
 /** A spray: bids (buying K − P) and offers (selling it), both sent unless one is unticked. */
 export interface SprayTicket {
-  /** fixed: the same prices for every market; mid: offsets from each market's K − P mid now. */
-  mode: 'fixed' | 'mid';
   bids: SprayLeg;
   offers: SprayLeg;
   stepCents: number | null;
@@ -58,14 +57,19 @@ export interface SprayTicket {
   clip?: number | null;
 }
 
-/** A side's prices (cents, or offsets from the mid), each end turned into a range. */
-function legPrices(leg: SprayLeg, step: number | null): number[] {
-  return leg.on ? rangePrices(leg.fromCents, leg.toCents ?? leg.fromCents, step || 1) : [];
+/** A side's prices (cents), each end turned into a range: a bid's cents are below 0, an offer's above. */
+function legPrices(leg: SprayLeg, step: number | null, below = false): number[] {
+  if (!leg.on) {
+    return [];
+  }
+  const signed = (cents: number | null): number | null => (cents == null || (cents as unknown) === '' ? null : below ? -Number(cents) : Number(cents));
+  const from = signed(leg.fromCents);
+  return rangePrices(from, signed(leg.toCents) ?? from, step || 1);
 }
 
 /** Whether the highest bid reaches the lowest offer (they'd trade with each other). */
 export function sidesOverlap(ticket: SprayTicket): boolean {
-  const bids = legPrices(ticket.bids, ticket.stepCents);
+  const bids = legPrices(ticket.bids, ticket.stepCents, true);
   const offers = legPrices(ticket.offers, ticket.stepCents);
   return bids.length > 0 && offers.length > 0 && Math.max(...bids) >= Math.min(...offers);
 }
@@ -90,38 +94,28 @@ export function spreadMidCents(snapshot: MarketSnapshot | undefined): number | n
   return Math.round(((k.bid + k.ask) / 2 - (p.bid + p.ask) / 2) * 1000) / 10;
 }
 
-/** Each market's order prices (cents) for a spray, and the markets left out (no prices for a mid spray). */
-export function sprayPlan(
-  ticket: SprayTicket,
-  symbols: string[],
-  snapshots: Map<string, MarketSnapshot>,
-): { orders: SprayOrder[]; skipped: string[] } {
+/** Each market's orders for a spray: the same prices, from 0, for every market. */
+export function sprayPlan(ticket: SprayTicket, symbols: string[]): { orders: SprayOrder[] } {
   const sides: [SprayOrder['side'], number[]][] = [
-    ['buy', legPrices(ticket.bids, ticket.stepCents)],
+    ['buy', legPrices(ticket.bids, ticket.stepCents, true)],
     ['sell', legPrices(ticket.offers, ticket.stepCents)],
   ];
   const quantity = Number(ticket.quantity);
   const clipped = Number(ticket.clip);
   const clip = ticket.clip != null && clipped > 0 && clipped < quantity ? clipped : null;
   const orders: SprayOrder[] = [];
-  const skipped: string[] = [];
   if (!sides.some(([, prices]) => prices.length) || !(quantity > 0)) {
-    return { orders, skipped };
+    return { orders };
   }
   for (const symbol of symbols) {
-    const base = ticket.mode === 'mid' ? spreadMidCents(snapshots.get(symbol)) : 0;
-    if (base == null) {
-      skipped.push(symbol);
-      continue;
-    }
-    for (const [side, offsets] of sides) {
-      for (const offset of offsets) {
-        const cents = Math.round((base + offset) * 10) / 10;
+    for (const [side, prices] of sides) {
+      for (const price of prices) {
+        const cents = Math.round(price * 10) / 10;
         orders.push({ symbol, book: 'Kalshi-Polymarket', side, price: Math.round(cents * 10) / 1000, quantity, clip });
       }
     }
   }
-  return { orders, skipped };
+  return { orders };
 }
 
 /** How far the spread now is from its two-day mean, in standard deviations. */
@@ -245,15 +239,10 @@ interface Row {
       <aside class="side">
         <section class="spray-ticket" aria-label="Spray orders">
           <h3>Spray / range orders</h3>
-          <label class="wide">Prices
-            <select [(ngModel)]="ticket.mode" name="mode" (ngModelChange)="refreshPlan()">
-              <option value="fixed">The same prices for every market</option>
-              <option value="mid">Offsets from each market's K−P mid</option>
-            </select>
-          </label>
+          <p class="wide muted zero-note">Cents from 0, the same for every market: bids go below it, offers above (3 and 3: buy at −3¢, sell at +3¢).</p>
           <table class="legs wide" aria-label="Bids and offers">
             <thead>
-              <tr><th scope="col">Send</th><th scope="col">{{ ticket.mode === 'mid' ? 'From (± ¢ from mid)' : 'From (¢)' }}</th><th scope="col">To (¢, optional)</th></tr>
+              <tr><th scope="col">Send</th><th scope="col">From (¢ from 0)</th><th scope="col">To (¢, optional)</th></tr>
             </thead>
             <tbody>
               <tr class="bid-row" [class.off]="!ticket.bids.on">
@@ -277,18 +266,6 @@ interface Row {
             <strong>{{ plan.contracts | number: '1.0-0' }}</strong> contracts
             @if (plan.held < plan.contracts) {
               · in clips: <strong>{{ plan.held | number: '1.0-0' }}</strong> working at a time
-            }
-            @if (plan.skipped.length) {
-              <br /><span class="warn" [title]="plan.skipped.join(', ')">
-                {{ plan.skipped.length }} left out, as they have no K − P mid now:
-                @if (plan.oneSided) {
-                  {{ plan.oneSided }} with a side missing on Kalshi or Polymarket (no bid or no ask){{ plan.unstreamed ? ';' : '.' }}
-                }
-                @if (plan.unstreamed) {
-                  {{ plan.unstreamed }} not streaming yet (the server streams up to 120 extra markets at once).
-                }
-                Fixed prices send to all of them.
-              </span>
             }
           </p>
           <table class="impact wide" aria-label="What the spray holds of each account">
@@ -360,7 +337,7 @@ interface Row {
             <button type="button" class="add-all apply" (click)="useReach()" [disabled]="!reachPicks().length">
               Spray ±{{ reachFound }}¢ to the {{ reachPicks().length }} at {{ reachMin }}% or more
             </button>
-            <p class="muted small">Ticks them and sets the order form to bids at mid − {{ reachFound }}¢ and offers at mid + {{ reachFound }}¢. Then check it and press Send.</p>
+            <p class="muted small">Ticks them and sets the order form to bids at −{{ reachFound }}¢ and offers at +{{ reachFound }}¢ (from 0, as all spray prices are). Then check it and press Send.</p>
           } @else if (reachDone() && !reaching() && !reachError()) {
             <p class="muted">None moved that far in the past two days.</p>
           }
@@ -520,8 +497,7 @@ export class SprayTable {
   protected readonly sortKey = signal<SortKey | null>(null);
   protected readonly sortDir = signal<1 | -1>(-1);
   protected readonly ticket: SprayTicket = {
-    mode: 'mid',
-    bids: { on: true, fromCents: -10, toCents: null },
+    bids: { on: true, fromCents: 10, toCents: null },
     offers: { on: true, fromCents: 10, toCents: null },
     stepCents: 1,
     quantity: 10,
@@ -600,7 +576,7 @@ export class SprayTable {
 
   protected readonly planNow = computed(() => {
     this.edits();
-    const plan = sprayPlan(this.ticket, [...this.selected()], this.snapshots());
+    const plan = sprayPlan(this.ticket, [...this.selected()]);
     return {
       ...plan,
       markets: new Set(plan.orders.map((o) => o.symbol)).size,
@@ -608,9 +584,6 @@ export class SprayTable {
       offers: plan.orders.filter((o) => o.side === 'sell').length,
       contracts: plan.orders.reduce((sum, o) => sum + o.quantity, 0),
       held: plan.orders.reduce((sum, o) => sum + Math.min(o.quantity, o.clip ?? o.quantity), 0), // a clip each
-      // why markets were left out: no prices at all yet, or a platform with no bid or no ask
-      unstreamed: plan.skipped.filter((symbol) => !this.snapshots().has(symbol)).length,
-      oneSided: plan.skipped.filter((symbol) => this.snapshots().has(symbol)).length,
     };
   });
 
@@ -908,11 +881,10 @@ export class SprayTable {
     }
   }
 
-  /** Tick the likely markets and set the ticket to bids and offers the spread either side of each mid. */
+  /** Tick the likely markets and set the ticket to bids and offers that many cents either side of 0. */
   protected useReach(): void {
     const cents = this.reachFound;
-    this.ticket.mode = 'mid';
-    this.ticket.bids = { on: true, fromCents: -cents, toCents: null };
+    this.ticket.bids = { on: true, fromCents: cents, toCents: null };
     this.ticket.offers = { on: true, fromCents: cents, toCents: null };
     this.tickAll(this.reachPicks().map((r) => r.symbol), true);
     this.refreshPlan();

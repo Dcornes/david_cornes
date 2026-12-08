@@ -708,7 +708,9 @@
   text-shadow: 0 0 3px var(--on-bid);
 }
 
-.ticket.range .both-mode {
+.ticket.range .both-note {
+  margin: 0;
+  font-size: 0.75rem;
   grid-column: 1 / -1;
 }
 

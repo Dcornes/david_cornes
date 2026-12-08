@@ -16,6 +16,12 @@ export interface AutoMarket {
   volume: number;
 }
 
+/** Breakeven rounded out to a whole cent: 0.0322 to sell at becomes 0.04, and −0.0322 to buy at −0.04
+ * (up for positive prices, down for negative ones), as the server trades (auto_trader.adjusted_breakeven). */
+export function adjustedBreakeven(fee: number): number {
+  return Math.ceil(Math.round(fee * 100 * 1e6) / 1e6) / 100;
+}
+
 /** Rows listed at most (search to find the rest). */
 const ROWS = 150;
 /** The market list is read again this often (games and their markets get listed as they load). */
@@ -29,8 +35,10 @@ interface Row {
   bid: number | null;
   ask: number | null;
   breakeven: number | null;
+  /** Breakeven rounded out to a whole cent (see adjustedBreakeven). */
+  adjusted: number | null;
   tally: AutoTally | null;
-  /** Breakeven plus the edge: it buys at minus this and sells at plus this. */
+  /** The adjusted breakeven plus the edge: it buys at minus this and sells at plus this. */
   threshold: number | null;
   status: string;
 }
@@ -41,6 +49,7 @@ const SORTS = {
   volume: (r: Row) => r.market.volume,
   now: (r: Row) => (r.bid != null && r.ask != null ? (r.bid + r.ask) / 2 : (r.bid ?? r.ask)),
   breakeven: (r: Row) => r.breakeven,
+  adjusted: (r: Row) => r.adjusted,
   buys: (r: Row) => (r.threshold == null ? null : -r.threshold),
   sells: (r: Row) => r.threshold,
   fills: (r: Row) => r.tally?.fills ?? null,
@@ -65,10 +74,15 @@ type SortKey = keyof typeof SORTS;
   template: `
     <div class="auto">
       <div class="head">
-        <label class="switch" [class.on]="state()?.on" [class.live]="state()?.on && state()?.mode === 'live'" [title]="offWhy() || 'Trade the markets below by themselves'">
+        <label class="toggle" [class.on]="state()?.on" [class.live]="state()?.on && state()?.mode === 'live'"
+               [title]="state()?.on ? 'Click to stop trading' : offWhy() || 'Click to start trading the markets below by themselves'">
           <input #box type="checkbox" role="switch" [checked]="!!state()?.on" [disabled]="busy() || (!state()?.on && !!offWhy())"
-                 (change)="setOn(box.checked, box)" />
-          Auto trader {{ state()?.on ? 'on · ' + (state()?.mode === 'live' ? 'live' : 'paper') : 'off' }}
+                 (change)="setOn(box.checked, box)" aria-label="Auto trading" />
+          <span class="track" aria-hidden="true"><span class="knob"></span></span>
+          <span class="toggle-text">
+            <strong>Auto trading {{ state()?.on ? 'ON' : 'OFF' }}</strong>
+            <small>{{ state()?.on ? (state()?.mode === 'live' ? 'Live: sending real orders' : 'Paper trading') : 'Not trading' }}</small>
+          </span>
         </label>
         @if (state()?.reason; as why) {
           <span class="stopped" role="alert">Stopped: {{ why }}</span>
@@ -95,8 +109,9 @@ type SortKey = keyof typeof SORTS;
         }
       </form>
       <p class="muted note">
-        It buys the Kalshi − Polymarket spread once its ask is at or below −(breakeven + edge), and sells it once its bid is at or above
-        +(breakeven + edge), for the quantity, taking what's there and cancelling the rest. Breakeven is both fees at the mids (the ladder's
+        It buys the Kalshi − Polymarket spread once its ask is at or below −(adjusted breakeven + edge), and sells it once its bid is at or above
+        +(adjusted breakeven + edge), for the quantity, taking what's there and cancelling the rest. The adjusted breakeven is breakeven rounded
+        out to a whole cent (0.0322 becomes 0.04 to sell at, −0.04 to buy at). Breakeven is both fees at the mids (the ladder's
         gold lines). Live, it waits for both platforms before trading a market again, needs 1 a contract free on both accounts (it never
         switches to paper), and stops if a leg doesn't fill or live trading goes off. Paper, a market trades at most once a second.
       </p>
@@ -141,6 +156,7 @@ type SortKey = keyof typeof SORTS;
                   <td>{{ r.market.volume | number: '1.0-0' }}</td>
                   <td>{{ r.bid == null && r.ask == null ? (r.traded ? 'waiting for prices' : 'not streaming') : price(r.bid) + ' / ' + price(r.ask) }}</td>
                   <td>{{ r.breakeven == null ? '–' : price(r.breakeven, false) }}</td>
+                  <td>{{ r.adjusted == null ? '–' : price(r.adjusted, false) }}</td>
                   <td [class.hit]="threshold != null && r.ask != null && r.ask <= -threshold + 1e-9">{{ threshold == null ? '–' : price(-threshold) }}</td>
                   <td [class.hit]="threshold != null && r.bid != null && r.bid >= threshold - 1e-9">{{ threshold == null ? '–' : price(threshold) }}</td>
                   <td>{{ r.tally?.fills ?? '' }}</td>
@@ -155,13 +171,13 @@ type SortKey = keyof typeof SORTS;
                   </td>
                 </tr>
               } @empty {
-                <tr><td colspan="12" class="muted">{{ search() || onlyTraded() ? 'No markets match.' : 'No markets yet: the market picker lists them once the games load.' }}</td></tr>
+                <tr><td colspan="13" class="muted">{{ search() || onlyTraded() ? 'No markets match.' : 'No markets yet: the market picker lists them once the games load.' }}</td></tr>
               }
             </tbody>
             @if (totals(); as t) {
               <tfoot>
                 <tr>
-                  <th scope="row" class="name" colspan="6">All markets ({{ pnlMode() }})</th>
+                  <th scope="row" class="name" colspan="7">All markets ({{ pnlMode() }})</th>
                   <td>{{ t.fills }}</td>
                   <td>{{ t.contracts | number: '1.0-0' }}</td>
                   <td [class.pos]="t.gross > 0" [class.neg]="t.gross < 0">{{ t.gross | number: '1.2-2' }}</td>
@@ -179,9 +195,23 @@ type SortKey = keyof typeof SORTS;
   styles: `
     .auto { display: grid; gap: 0.6rem; margin-top: 1rem; font-size: 0.8125rem; }
     .head, .settings { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1rem; }
-    .switch { display: inline-flex; gap: 0.4rem; align-items: center; padding: 0.25rem 0.7rem; border: 1px solid var(--line); border-radius: 6px; font-weight: 700; }
-    .switch.on { border-color: var(--accent); color: var(--accent); }
-    .switch.live { border-color: #e34948; color: #e34948; }
+    .toggle { position: relative; display: inline-flex; gap: 0.6rem; align-items: center; padding: 0.35rem 0.8rem 0.35rem 0.5rem; border: 1px solid var(--line); border-radius: 999px; cursor: pointer; user-select: none; }
+    .toggle input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+    .toggle input:disabled { cursor: not-allowed; }
+    .toggle:has(input:disabled) { opacity: 0.55; }
+    .track { position: relative; flex: none; width: 2.9rem; height: 1.5rem; border-radius: 999px; background: color-mix(in srgb, var(--muted) 45%, transparent); transition: background 0.15s; }
+    .knob { position: absolute; top: 0.15rem; left: 0.15rem; width: 1.2rem; height: 1.2rem; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgb(0 0 0 / 40%); transition: transform 0.15s; }
+    .toggle.on .track { background: #2e9e5b; }
+    .toggle.on.live .track { background: #e34948; }
+    .toggle.on .knob { transform: translateX(1.4rem); }
+    .toggle:has(input:focus-visible) .track { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .toggle-text { display: grid; line-height: 1.15; }
+    .toggle-text strong { font-size: 0.85rem; letter-spacing: 0.02em; }
+    .toggle-text small { color: var(--muted); font-size: 0.7rem; }
+    .toggle.on { border-color: #2e9e5b; }
+    .toggle.on strong { color: #2e9e5b; }
+    .toggle.on.live { border-color: #e34948; }
+    .toggle.on.live strong, .toggle.on.live small { color: #e34948; }
     .stopped { color: #e34948; font-weight: 600; }
     .funds { display: inline-flex; gap: 0.9rem; margin-left: auto; font-variant-numeric: tabular-nums; }
     .settings label { display: inline-flex; gap: 0.35rem; align-items: center; }
@@ -289,8 +319,9 @@ export class AutoTraderView implements OnInit {
           bid: book?.bid.price ?? null,
           ask: book?.ask.price ?? null,
           breakeven,
+          adjusted: breakeven == null ? null : adjustedBreakeven(breakeven),
           tally: tallies[market.symbol] ?? null,
-          threshold: breakeven == null ? null : breakeven + edge,
+          threshold: breakeven == null ? null : Math.round((adjustedBreakeven(breakeven) + edge) * 10_000) / 10_000,
           status: act?.pending ? 'waiting for both platforms' : (act?.note ?? ''),
         };
       });
@@ -316,6 +347,7 @@ export class AutoTraderView implements OnInit {
     { key: 'volume', label: 'Volume', title: "Kalshi's volume (contracts traded)" },
     { key: 'now', label: 'K − P now', title: 'The Kalshi − Polymarket book now: bid / ask (sorts by the middle)' },
     { key: 'breakeven', label: 'Breakeven', title: "Both platforms' fees for a contract at the mids" },
+    { key: 'adjusted', label: 'Adj. breakeven', title: 'Breakeven rounded out to a whole cent: up when selling at a positive price, down when buying at a negative one' },
     { key: 'buys', label: 'Buys at', title: 'It buys once the ask is at or below this' },
     { key: 'sells', label: 'Sells at', title: 'It sells once the bid is at or above this' },
     { key: 'fills', label: 'Fills', title: "Its auto trades' fills" },
@@ -413,7 +445,7 @@ export class AutoTraderView implements OnInit {
     if (on && this.mode() === 'live') {
       const s = this.current();
       const count = this.selected().size;
-      if (!confirm(`Turn the auto trader on, live? It will send real orders to Kalshi and Polymarket by itself on ${count} market${count === 1 ? '' : 's'}, ${s.quantity} contracts a trade, again and again while their prices are past breakeven + ${s.edge}.`)) {
+      if (!confirm(`Turn the auto trader on, live? It will send real orders to Kalshi and Polymarket by itself on ${count} market${count === 1 ? '' : 's'}, ${s.quantity} contracts a trade, again and again while their prices are past the adjusted breakeven + ${s.edge}.`)) {
         box.checked = false;
         return;
       }

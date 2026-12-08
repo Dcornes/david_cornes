@@ -140,6 +140,9 @@ export function ordersByCent(orders: LadderOrder[]): Map<string, LadderOrder[]> 
               {{ dollars(row.cents) }}
             </th>
             <td class="num qty right" [class.ask]="row.isAsk">
+              @if (row.cents === buyEdge()) {
+                <span class="be-tag above" aria-hidden="true">Breakeven −{{ feeCents() }}¢</span>
+              }
               <button type="button" [attr.aria-label]="(trading() ? 'Sell at ' : 'Use ') + dollars(row.cents)" (click)="clicked('sell', row.cents)">
                 @if (row.ask) {
                   <span class="bar" [style.width.%]="share(row.ask)"></span>
@@ -260,7 +263,7 @@ export function ordersByCent(orders: LadderOrder[]): Map<string, LadderOrder[]> 
     }
 
     /* Where buying (below the line) or selling (above it) breaks even after fees. */
-    /* A label on the lower breakeven line, at the left end of the row (the upper one has none: it would cover the row's numbers). */
+    /* A label on each line, on the side whose numbers it can't cover: the sell line's (above zero) over the bids' column, the buy line's (below zero) over the asks'. */
     .be-tag {
       position: absolute;
       z-index: 2;
@@ -277,6 +280,7 @@ export function ordersByCent(orders: LadderOrder[]): Map<string, LadderOrder[]> 
     }
 
     .be-tag.below { bottom: -0.45rem; }
+    .be-tag.above { top: -0.45rem; }
 
     .key {
       display: flex;
@@ -292,15 +296,21 @@ export function ordersByCent(orders: LadderOrder[]): Map<string, LadderOrder[]> 
     .swatch.line { height: 0; border-top: 2px solid #d4a017; }
     .swatch.last { height: 0.65rem; border-radius: 2px; background: #8b5cf6; }
 
-    tr.be-above td,
-    tr.be-above th {
-      border-top: 2px solid #d4a017;
+    /* Drawn over the row (not as its border, which the rows' bars and buttons can paint over). */
+    tr.be-above > *::after,
+    tr.be-below > *::after {
+      content: '';
+      position: absolute;
+      z-index: 1;
+      left: 0;
+      right: 0;
+      height: 2px;
+      background: #d4a017;
+      pointer-events: none;
     }
 
-    tr.be-below td,
-    tr.be-below th {
-      border-bottom: 2px solid #d4a017;
-    }
+    tr.be-above > *::after { top: -1px; }
+    tr.be-below > *::after { bottom: -1px; }
 
     .ask {
       background: color-mix(in srgb, var(--sell) 16%, var(--surface));
