@@ -163,3 +163,31 @@ def test_a_reply_without_executions_is_unknown() -> None:
     leg = {"platform": "Polymarket", "action": "buy", "price": 0.30, "fee": 0.0}
     result = asyncio.run(live_orders.send_polymarket(polymarket_mock([], None), pm_signer(), "m", True, leg, 1.0, 0.02))
     assert result["status"] == "unknown" and "check" in result["message"]
+
+
+def test_every_kalshi_position_is_read_page_by_page() -> None:
+    seen: list = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.params.get("cursor") is None:
+            return httpx.Response(200, json={"cursor": "page-2", "market_positions": [
+                {"ticker": "KX-DAL", "position_fp": "25.00"}, {"ticker": "KX-FLAT", "position_fp": "0"}]})
+        return httpx.Response(200, json={"cursor": "", "market_positions": [{"ticker": "KX-SEA", "position_fp": "-10"}]})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    held = asyncio.run(live_orders.kalshi_positions(client, key()))
+    assert held == {"KX-DAL": 25.0, "KX-SEA": -10.0}  # a flat market isn't held
+    assert len(seen) == 2 and seen[0].method == "GET" and "KALSHI-ACCESS-SIGNATURE" in seen[0].headers
+    assert seen[0].url.params["count_filter"] == "position"
+
+
+def test_every_polymarket_us_position_is_read_as_its_markets_yes() -> None:
+    held = asyncio.run(live_orders.polymarket_positions(polymarket_mock([], None), pm_signer()))
+    assert held == {"aec-nfl-dal-sea": -10.0}
+
+    def as_list(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"positions": [{"marketSlug": "m-1", "netPosition": {"value": "4"}}, {"marketSlug": "m-2", "netPosition": "0"}]})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(as_list))
+    assert asyncio.run(live_orders.polymarket_positions(client, pm_signer())) == {"m-1": 4.0}

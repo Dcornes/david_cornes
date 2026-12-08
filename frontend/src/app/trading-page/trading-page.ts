@@ -16,6 +16,7 @@ import { GridInstrument, OrdersGrid } from './orders-grid';
 import { Funds, SprayOrder, sprayPlan, SprayTable, SprayTicket, sidesOverlap } from './spray-table';
 import { TradeAnalytics } from './trade-analytics';
 import { AutoTraderView } from './auto-trader';
+import { PositionsView } from './positions-view';
 import { dayKey } from './analytics-stats';
 import { XYChart, XYPoint } from './xy-chart';
 import { CandleSeries, ChartLevel, ChartOrder, LineSeries, TimeChart } from './time-chart';
@@ -115,7 +116,7 @@ interface Ticket {
  * platform's paper account. Nothing is sent to either platform.
  */
 @Component({
-  imports: [AutoTraderView, DatePipe, DecimalPipe, DepthLadder, FormsModule, MarketPicker, OrdersGrid, RouterLink, SiteNav, SprayTable, TimeChart, TimeZonePipe, TradeAnalytics, XYChart],
+  imports: [AutoTraderView, DatePipe, DecimalPipe, DepthLadder, FormsModule, MarketPicker, OrdersGrid, PositionsView, RouterLink, SiteNav, SprayTable, TimeChart, TimeZonePipe, TradeAnalytics, XYChart],
   providers: [MarketStream],
   selector: 'app-trading-page',
   styleUrls: ['../shared/markets/markets.css', './trading-page.css'],
@@ -279,7 +280,19 @@ export class TradingPage implements OnInit, OnDestroy {
   }
 
   /** The screen's view: the trading panels, the spray table, or the analytics of the fills. */
-  protected readonly view = signal<'trading' | 'spray' | 'analytics' | 'auto'>('trading');
+  protected readonly view = signal<'trading' | 'spray' | 'analytics' | 'auto' | 'positions'>('trading');
+  /** The markets still trading, for the positions tab: the games on show and every extra market listed in the market
+   * picker or streamed (not the expired ones). */
+  protected readonly liveMarkets = computed(() => {
+    const listed = Object.values(this.extraLists()).flatMap((list) => (Array.isArray(list) ? list : []));
+    const byName = new Map<string, GameInfo | ExtraMarket>();
+    for (const m of [...(this.games() ?? []), ...listed, ...this.extras()]) {
+      if (!(m as ExtraMarket).expired && !byName.has(m.symbol)) {
+        byName.set(m.symbol, m);
+      }
+    }
+    return [...byName.values()];
+  });
   /** Each account's money free for new orders, for the spray table. */
   protected readonly funds = computed<Funds[]>(() =>
     (this.accounts()?.rows ?? []).map((r) => ({ platform: r.platform, available: r.available })),
@@ -486,6 +499,8 @@ export class TradingPage implements OnInit, OnDestroy {
   });
   protected readonly showPnlChart = signal(true);
   protected readonly timeTick = (v: number): string => new Date(v).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  protected readonly crossTime = (v: number): string =>
+    new Date(v).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' });
   protected readonly dollarTick = (v: number): string => (v < 0 ? '−' : '') + '$' + Math.abs(v).toFixed(Math.abs(v) < 10 ? 2 : 0);
 
   /** Live trading: on, available, and why not (from the server). */
@@ -1008,16 +1023,18 @@ export class TradingPage implements OnInit, OnDestroy {
     return this.cancelMany(orders, `Cancel ${orders.length} working ${symbol} order${orders.length === 1 ? '' : 's'}?`);
   }
 
-  /** Only the orders on show (live or paper), one at a time: the server's cancel-all would take both. */
+  /** Only the orders on show (live or paper; the server's cancel-all would take both), in one request. */
   private async cancelMany(orders: PaperOrder[], question: string): Promise<void> {
     this.error.set('');
     if (!orders.length || !confirm(question)) {
       return;
     }
-    const responses = await Promise.all(
-      orders.map((o) => fetch(`/api/predictions/paper/orders/${o.id}`, { method: 'DELETE' }).catch(() => null)),
-    );
-    if (responses.some((r) => !r?.ok)) {
+    const response = await fetch('/api/predictions/paper/orders/cancel', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids: orders.map((o) => o.id) }),
+    }).catch(() => null);
+    if (!response?.ok) {
       this.error.set("Couldn't cancel all the orders");
     }
   }

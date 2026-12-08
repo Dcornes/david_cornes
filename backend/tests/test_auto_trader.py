@@ -203,3 +203,31 @@ def test_the_settings_are_saved_and_checked(monkeypatch) -> None:
     assert ok.status_code == 200 and saved == [Settings(10, 0.02, 500.0, 5)] and ok.json()["selected"] == ["Cowboys win"]
     bad = client.put("/api/predictions/trading/auto/settings", json={"quantity": 1.5, "edge": 0.02})
     assert bad.status_code == 422
+
+
+def test_the_platforms_positions_are_matched_to_the_markets(monkeypatch) -> None:
+    source = predictions.GameBroadcaster()
+    monkeypatch.setattr(predictions, "kalshi_key", lambda: object())
+    monkeypatch.setattr(predictions.polymarket_us, "key", lambda: object())
+    reads = {"Kalshi": {"KX-COWBOYS": 10.0, "KX-OTHER": 3.0}, "Polymarket": {"pm-dal-sea": -10.0}}
+    calls = iter(["Kalshi", "Polymarket"])
+
+    async def run(read):
+        return reads[next(calls)]
+
+    monkeypatch.setattr(order_sender.SENDER, "run", run)
+    # a game's two "wins" contracts share the Polymarket US market, from either side
+    monkeypatch.setattr(source, "market_ids", lambda: (
+        {"KX-COWBOYS": "Cowboys win", "KX-SEAHAWKS": "Seahawks win"},
+        {"pm-dal-sea": [("Cowboys win", True), ("Seahawks win", False)]}))
+    result = asyncio.run(source.exchange_positions())
+    assert result["positions"] == {"Cowboys win": {"Kalshi": 10.0, "Polymarket": -10.0}, "Seahawks win": {"Polymarket": 10.0}}
+    assert result["unmatched"] == {"Kalshi": {"KX-OTHER": 3.0}, "Polymarket": {}} and result["errors"] == {}
+
+
+def test_a_platform_without_a_key_says_so(monkeypatch) -> None:
+    source = predictions.GameBroadcaster()
+    monkeypatch.setattr(predictions, "kalshi_key", lambda: None)
+    monkeypatch.setattr(predictions.polymarket_us, "key", lambda: None)
+    result = asyncio.run(source.exchange_positions())
+    assert result["errors"] == {"Kalshi": "No API key set up", "Polymarket": "No API key set up"} and result["positions"] == {}

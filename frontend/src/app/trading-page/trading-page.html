@@ -137,7 +137,8 @@
       @if (showPnlChart()) {
         <div class="pnl-chart">
           <app-xy-chart [points]="pnlToday()" [line]="true" label="Today's running net P/L, each dot a fill" xLabel="Time today" yLabel="Net P/L ($)"
-                        [xFormat]="timeTick" [yFormat]="dollarTick" empty="No fills yet today." />
+                        [xFormat]="timeTick" [yFormat]="dollarTick" empty="No fills yet today."
+                        [crosshair]="true" [crossFormat]="crossTime" />
         </div>
       }
     } @else {
@@ -149,6 +150,7 @@
     <button type="button" role="tab" [attr.aria-selected]="view() === 'trading'" (click)="view.set('trading')">Trading</button>
     <button type="button" role="tab" [attr.aria-selected]="view() === 'spray'" (click)="view.set('spray')">Spray table</button>
     <button type="button" role="tab" [attr.aria-selected]="view() === 'analytics'" (click)="view.set('analytics')">Analytics</button>
+    <button type="button" role="tab" [attr.aria-selected]="view() === 'positions'" (click)="view.set('positions')">Positions</button>
     <button type="button" role="tab" [attr.aria-selected]="view() === 'auto'" (click)="view.set('auto')">
       Auto trader@if (paper()?.auto?.on) { <span class="auto-on">on</span> }
     </button>
@@ -162,6 +164,8 @@
   } @else if (view() === 'auto') {
     <app-auto-trader [state]="paper()?.auto ?? null" [snapshots]="snapshots()" [paperFunds]="paperFunds()" [liveFunds]="exchangeFunds()" [live]="liveTrading()"
                      (open)="viewMarket($event)" />
+  } @else if (view() === 'positions') {
+    <app-positions-view [fills]="fills()" [live]="isLive()" [markets]="liveMarkets()" [snapshots]="snapshots()" (open)="viewMarket($event)" />
   }
 
   <div class="board" [hidden]="view() !== 'trading'" [class.dragging]="dragging()" (drop)="drop($event)" (dragover)="$event.preventDefault()">

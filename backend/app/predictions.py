@@ -342,6 +342,56 @@ class GameBroadcaster(QuoteBroadcaster):
                                             # whether the shown team is the Polymarket US market's YES
                                             "polymarket_is_yes": m.polymarket.long == m.kalshi.away} for m in self.matchups}
 
+    def market_ids(self) -> tuple[dict[str, str], dict[str, list[tuple[str, bool]]]]:
+        """Every market known (the games both ways round, the extra markets listed and streamed) by
+        its ids on the platforms: Kalshi ticker -> symbol, and Polymarket US market -> [(symbol,
+        whether the symbol's side is the market's YES)] (a game's two "wins" contracts share one)."""
+        kalshi_ids: dict[str, str] = {}
+        polymarket_ids: dict[str, list[tuple[str, bool]]] = collections.defaultdict(list)
+        pairs = [*self.known_pairs.values(), *self.extras.values(), *(self.flipped(m) for m in self.matchups)]
+        rows = [(p.symbol, p.kalshi_ticker, p.polymarket_market, p.polymarket_is_yes) for p in pairs]
+        rows += [(symbol, i["Kalshi"], i["Polymarket"], i["polymarket_is_yes"]) for symbol, i in self.instruments().items()]
+        for symbol, ticker, market, is_yes in rows:
+            if ticker:
+                kalshi_ids.setdefault(ticker, symbol)
+            if market and (symbol, is_yes) not in polymarket_ids[market]:
+                polymarket_ids[market].append((symbol, is_yes))
+        return kalshi_ids, polymarket_ids
+
+    async def exchange_positions(self) -> dict:
+        """The real accounts' positions on both platforms (read from them now), by symbol, as YES
+        contracts of the symbol's side (NO below zero); those in markets not known here apart."""
+        result: dict = {"positions": {}, "unmatched": {"Kalshi": {}, "Polymarket": {}}, "errors": {},
+                        "at": datetime.now(timezone.utc).isoformat()}
+        held: dict[str, dict[str, float]] = {}
+        key, signer = kalshi_key(), polymarket_us.key()
+        reads = {"Kalshi": (lambda client: live_orders.kalshi_positions(client, key)) if key else None,
+                 "Polymarket": (lambda client: live_orders.polymarket_positions(client, signer)) if signer else None}
+        for platform, read in reads.items():
+            if read is None:
+                result["errors"][platform] = "No API key set up"
+                continue
+            try:
+                held[platform] = await order_sender.SENDER.run(read)
+            except (httpx.HTTPError, ValueError) as error:
+                log.warning("Couldn't read %s's positions (%s)", platform, describe(error))
+                result["errors"][platform] = f"Couldn't read them ({describe(error)})"
+        kalshi_ids, polymarket_ids = self.market_ids()
+        positions = result["positions"]
+        for ticker, count in held.get("Kalshi", {}).items():
+            symbol = kalshi_ids.get(ticker)
+            if symbol:
+                positions.setdefault(symbol, {})["Kalshi"] = count
+            else:
+                result["unmatched"]["Kalshi"][ticker] = count
+        for market, count in held.get("Polymarket", {}).items():
+            sides = polymarket_ids.get(market)
+            if not sides:
+                result["unmatched"]["Polymarket"][market] = count
+            for symbol, is_yes in sides or ():
+                positions.setdefault(symbol, {})["Polymarket"] = count if is_yes else -count
+        return result
+
     async def list_pairs(self, client: httpx.AsyncClient, group: str) -> list[extras.Pair]:
         """A game's extra markets on both platforms (group: its Kalshi event ticker), or Bitcoin's
         (group BTC). Kept ready by keep_listings, so this answers at once from what's kept; a list
@@ -1267,6 +1317,20 @@ async def cancel_all_paper_orders(symbol: str | None = None) -> dict:
     return broadcaster.paper_state() | {"cancelled": [o.id for o in cancelled]}
 
 
+class CancelRequest(BaseModel):
+    ids: list[int]  # the orders to cancel; any no longer open are skipped
+
+
+@router.post("/paper/orders/cancel")
+async def cancel_paper_orders(request: CancelRequest) -> dict:
+    """Cancel several orders at once (the page's "Cancel all", or a contract's): one database
+    write and one update to the page, rather than one of each per order."""
+    trader = paper_trader()
+    cancelled = trader.cancel_many(request.ids)
+    broadcaster.cancel(cancelled)
+    return broadcaster.paper_state() | {"cancelled": [o.id for o in cancelled]}
+
+
 class AmendRequest(BaseModel):
     price: float  # the new limit, dollars
 
@@ -1357,6 +1421,15 @@ async def set_live_trading(request: LiveRequest) -> dict:
     broadcaster.publish_paper()
     return broadcaster.live_status()
 
+
+
+@router.get("/trading/positions/exchanges")
+async def exchange_positions() -> dict:
+    """The real accounts' positions, read from Kalshi and Polymarket US now (local server only):
+    {"positions": {symbol: {"Kalshi": YES contracts, "Polymarket": ...}}, "unmatched": positions in
+    markets not known here, by platform and id, "errors": platform -> why it couldn't be read}."""
+    paper_trader()
+    return await broadcaster.exchange_positions()
 
 
 @router.get("/trading/auto")

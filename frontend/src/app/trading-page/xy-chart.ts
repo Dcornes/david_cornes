@@ -62,7 +62,8 @@ export function logTicks(low: number, high: number): number[] {
         </ul>
       }
       @if (points().length) {
-        <svg [attr.viewBox]="'0 0 ' + w + ' ' + h" role="img" [attr.aria-label]="label()" (mouseleave)="hover.set(null)">
+        <svg [attr.viewBox]="'0 0 ' + w + ' ' + h" role="img" [attr.aria-label]="label()" (mouseleave)="hover.set(null); cross.set(null)"
+             (mousemove)="crosshair() && track($event)">
           @for (t of geometry().yTicks; track t.value) {
             <line class="grid" [attr.x1]="pad.left" [attr.x2]="w - pad.right" [attr.y1]="t.at" [attr.y2]="t.at" />
             <text class="tick" [attr.x]="pad.left - 6" [attr.y]="t.at + 3" text-anchor="end">{{ yFormat()(t.value) }}</text>
@@ -82,6 +83,11 @@ export function logTicks(low: number, high: number): number[] {
           @for (p of geometry().dots; track $index) {
             <circle class="dot" [attr.cx]="p.cx" [attr.cy]="p.cy" r="4" [attr.fill]="p.color" />
             <circle class="hit" [attr.cx]="p.cx" [attr.cy]="p.cy" r="9" (mouseenter)="hover.set(p)" />
+          }
+          @if (cross(); as c) {
+            <line class="cross" [attr.x1]="c.x" [attr.x2]="c.x" [attr.y1]="pad.top" [attr.y2]="h - pad.bottom" />
+            <rect class="cross-tag" [attr.x]="c.x - 34" [attr.y]="h - pad.bottom + 3" width="68" height="15" rx="3" />
+            <text class="cross-text" [attr.x]="c.x" [attr.y]="h - pad.bottom + 14" text-anchor="middle">{{ crossFormat()(c.value) }}</text>
           }
           @if (hover(); as p) {
             <circle class="ring" [attr.cx]="p.cx" [attr.cy]="p.cy" r="6" />
@@ -106,6 +112,9 @@ export function logTicks(low: number, high: number): number[] {
     .line { fill: none; stroke-width: 2; stroke-linejoin: round; }
     .dot { stroke: var(--surface); stroke-width: 2; pointer-events: none; }
     .hit { fill: transparent; cursor: crosshair; }
+    .cross { stroke: var(--text); stroke-width: 1; stroke-dasharray: 3 3; opacity: 0.6; pointer-events: none; }
+    .cross-tag { fill: var(--text); pointer-events: none; }
+    .cross-text { fill: var(--bg); font-size: 10px; font-weight: 600; font-variant-numeric: tabular-nums; pointer-events: none; }
     .ring { fill: none; stroke: var(--text); stroke-width: 1.5; pointer-events: none; }
     .tip { position: absolute; z-index: 2; transform: translate(10px, -50%); max-width: 16rem; padding: 0.3rem 0.5rem; border: 1px solid var(--line);
            border-radius: 4px; background: var(--bg); color: var(--text); font-size: 0.7rem; white-space: pre-line; pointer-events: none;
@@ -129,11 +138,32 @@ export class XYChart {
   readonly xFormat = input<(v: number) => string>((v) => `${v}`);
   readonly yFormat = input<(v: number) => string>((v) => `${v}`);
   readonly empty = input('Nothing to show yet.');
+  /** On hover, a vertical line at the pointer with its x (in crossFormat) on the axis, and the
+   * tooltip of the last point at or before it (a running total: its value then). Linear x only. */
+  readonly crosshair = input(false);
+  readonly crossFormat = input<(v: number) => string>((v) => `${v}`);
 
   protected readonly w = W;
   protected readonly h = H;
   protected readonly pad = PAD;
   protected readonly hover = signal<{ cx: number; cy: number; tip: string } | null>(null);
+
+  protected readonly cross = signal<{ x: number; value: number } | null>(null);
+
+  /** Follow the pointer: the crosshair at it, clamped to the plot, and the point it's on or past. */
+  protected track(event: MouseEvent): void {
+    const svg = event.currentTarget as SVGSVGElement;
+    const box = svg.getBoundingClientRect();
+    if (!box.width || this.xLog()) {
+      return;
+    }
+    const { dots, x0, x1 } = this.geometry();
+    const x = Math.min(W - PAD.right, Math.max(PAD.left, ((event.clientX - box.left) / box.width) * W));
+    this.cross.set({ x, value: x0 + ((x - PAD.left) / (W - PAD.left - PAD.right)) * (x1 - x0) });
+    const before = dots.filter((d) => d.cx <= x + 0.5);
+    const near = before.length ? before.reduce((a, b) => (b.cx >= a.cx ? b : a)) : null;
+    this.hover.set(near);
+  }
 
   protected readonly geometry = computed(() => {
     const log = this.xLog();
@@ -168,6 +198,8 @@ export class XYChart {
     const ordered = [...dots].sort((a, b) => a.cx - b.cx);
     return {
       dots,
+      x0,
+      x1,
       path: ordered.map((d, i) => `${i ? 'L' : 'M'}${d.cx.toFixed(1)},${d.cy.toFixed(1)}`).join(''),
       xTicks: xTickValues.map((value) => ({ value, at: sx(value) })),
       yTicks: yTickValues.map((value) => ({ value, at: sy(value) })),

@@ -137,6 +137,28 @@ async def kalshi_position(client: httpx.AsyncClient, key: kalshi_ws.KalshiKey, t
     return 0.0
 
 
+async def kalshi_positions(client: httpx.AsyncClient, key: kalshi_ws.KalshiKey) -> dict[str, float]:
+    """Every market the account holds a position in: ticker -> YES contracts (NO below zero).
+    Raises httpx.HTTPError or ValueError if Kalshi can't be asked."""
+    held: dict[str, float] = {}
+    cursor = None
+    for _ in range(20):  # 20 pages of 1000 at most
+        params = {"count_filter": "position", "limit": 1000} | ({"cursor": cursor} if cursor else {})
+        response = await rate_limits.limited(client, rate_limits.KALSHI_READ, "GET", KALSHI_API + KALSHI_POSITIONS,
+                                             lambda: key.signed("GET", SIGNED_PREFIX + KALSHI_POSITIONS), cost=KALSHI_COST,
+                                             retries=READ_RETRIES, params=params)
+        response.raise_for_status()
+        body = response.json()
+        for position in body.get("market_positions") or []:
+            count = number(position.get("position_fp", position.get("position")))
+            if position.get("ticker") and count:
+                held[position["ticker"]] = count
+        cursor = body.get("cursor")
+        if not cursor:
+            break
+    return held
+
+
 async def kalshi_fill_ids(client: httpx.AsyncClient, key: kalshi_ws.KalshiKey, order_id: str,
                           delay: float = FILLS_DELAY) -> list[str] | None:
     """An order's fill (trade) ids, or None if they couldn't be had."""
@@ -267,6 +289,23 @@ async def polymarket_position(client: httpx.AsyncClient, signer: pm_us.Polymarke
         return 0.0
     held = first_number(entry, "netPosition", "position", "quantity", "qty")
     return None if held is None else (held if is_yes else -held)
+
+
+async def polymarket_positions(client: httpx.AsyncClient, signer: pm_us.PolymarketUSKey) -> dict[str, float]:
+    """Every market the account holds a position in: market slug -> the market's YES contracts
+    (its NO below zero). Raises httpx.HTTPError or ValueError if Polymarket US can't be asked."""
+    response = await rate_limits.limited(client, rate_limits.POLYMARKET, "GET", pm_us.API + PM_POSITIONS,
+                                         lambda: signer.signed("GET", PM_POSITIONS),
+                                         reserve=rate_limits.POLYMARKET_READ_RESERVE, retries=READ_RETRIES)
+    response.raise_for_status()
+    positions = response.json().get("positions") or {}
+    entries = positions.items() if isinstance(positions, dict) else ((p.get("marketSlug"), p) for p in positions)
+    held: dict[str, float] = {}
+    for market, entry in entries:
+        count = first_number(entry or {}, "netPosition", "position", "quantity", "qty")
+        if market and count:
+            held[market] = count
+    return held
 
 
 def executions_summary(reply: dict) -> tuple[float, float | None, float | None]:

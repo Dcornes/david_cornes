@@ -153,3 +153,16 @@ def test_order_ids_come_from_a_block_taken_ahead_and_topped_up_in_the_background
 def test_the_review_needs_a_database(monkeypatch) -> None:
     monkeypatch.setattr(order_store, "enabled", lambda: False)
     assert order_store.review() is None
+
+
+def test_the_orders_on_show_are_cancelled_together_in_one_save(monkeypatch) -> None:
+    saved: list = []
+    monkeypatch.setattr(order_store, "save", lambda orders, fills=(), instruments=None: saved.append(
+        [(o.id, o.status, o.reason) for o in orders]))
+    trader = PaperTrader()
+    for i in range(3):
+        trader.place("Cowboys win", "Kalshi-Polymarket", "buy", -0.1, 5, order_id=i + 1)
+    client = local_client(monkeypatch, trader)
+    body = client.post("/api/predictions/paper/orders/cancel", json={"ids": [1, 3, 99]}).json()
+    assert body["cancelled"] == [1, 3] and saved == [[(1, "cancelled", "user"), (3, "cancelled", "user")]]
+    assert [o.id for o in trader.open_orders()] == [2]

@@ -290,6 +290,14 @@ class PaperTrader:
             order.status, order.reason = "cancelled", reason
         return order
 
+    def cancel_many(self, order_ids: list[int], reason: str = "user") -> list[Order]:
+        """Cancel these orders (those still open; the rest are skipped). Returns the cancelled ones."""
+        wanted = set(order_ids)
+        cancelled = [o for o in self.open_orders() if o.id in wanted]
+        for order in cancelled:
+            order.status, order.reason = "cancelled", reason
+        return cancelled
+
     def cancel_all(self, reason: str = "user", symbol: str | None = None, ticker: str | None = None) -> list[Order]:
         """Cancel every open order (or just a symbol's, or a Kalshi market's). Returns them."""
         cancelled = [o for o in self.open_orders()
