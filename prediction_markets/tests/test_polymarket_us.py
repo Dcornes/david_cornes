@@ -1,0 +1,39 @@
+from datetime import date
+
+from prediction_markets import polymarket_us
+
+EVENT = {
+    "slug": "nfl-dal-sea-2026-12-07", "title": "DAL Cowboys vs. SEA Seahawks", "startDate": "2026-12-08T01:15:00Z",
+    "teams": [{"abbreviation": "dal", "name": "Dallas Cowboys"}, {"abbreviation": "sea", "name": "Seattle Seahawks"}],
+    "markets": [
+        {"slug": "spread-1", "sportsMarketType": "football_team_spread", "marketSides": []},
+        {"slug": "aec-nfl-dal-sea-2026-12-07", "sportsMarketType": "football_team_full_game_winner", "marketSides": [
+            {"description": "Cowboys", "long": True, "team": {"abbreviation": "dal"}},
+            {"description": "Seahawks", "long": False, "team": {"abbreviation": "sea"}}]},
+    ],
+}
+
+
+def test_a_kalshi_game_finds_its_winner_market_dated_that_day_or_the_next() -> None:
+    game = polymarket_us.parse_game(EVENT, date(2026, 12, 7), "DAL", "SEA")  # 7:15 PM Central is the 8th in UTC
+    assert (game.market, game.long, game.names) == ("aec-nfl-dal-sea-2026-12-07", "DAL", {"DAL": "Cowboys", "SEA": "Seahawks"})
+    assert game.tokens == {"DAL": game.market, "SEA": game.market}
+    assert game.url == "https://polymarket.us/event/nfl-dal-sea-2026-12-07"
+    assert polymarket_us.parse_game(EVENT, date(2026, 12, 9), "DAL", "SEA") is None  # another day
+    assert polymarket_us.parse_game(EVENT, date(2026, 12, 7), "DAL", "NYG") is None  # other teams
+
+
+def test_the_other_team_sees_the_book_mirrored() -> None:
+    book = polymarket_us.MarketBook()
+    book.replace({"bids": [{"px": {"value": "0.30", "currency": "USD"}, "qty": "100"},
+                           {"px": {"value": "0.29", "currency": "USD"}, "qty": "50"}],
+                  "offers": [{"px": {"value": "0.31", "currency": "USD"}, "qty": "20"}]})
+    cowboys, seahawks = polymarket_us.TeamBook(book, True), polymarket_us.TeamBook(book, False)
+    assert cowboys.quote() == {"bid": 0.30, "bid_quantity": 100.0, "ask": 0.31, "ask_quantity": 20.0}
+    assert seahawks.quote() == {"bid": 0.69, "bid_quantity": 20.0, "ask": 0.70, "ask_quantity": 100.0}
+    assert seahawks.depth(5) == {"bids": [(0.69, 20.0)], "asks": [(0.70, 100.0), (0.71, 50.0)]}
+
+
+def test_prices_go_into_yes_terms() -> None:
+    game = polymarket_us.parse_game(EVENT, date(2026, 12, 7), "DAL", "SEA")
+    assert polymarket_us.yes_price(game, "DAL", 0.30) == 0.30 and polymarket_us.yes_price(game, "SEA", 0.69) == 0.31

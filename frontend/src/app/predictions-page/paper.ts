@@ -19,6 +19,15 @@ export interface PaperOrder {
   filled: number;
   status: 'open' | 'filled' | 'cancelled' | 'expired';
   placed: string;
+  /** Its fills send real orders to both platforms (trading screen, live trading on). */
+  live?: boolean;
+  /** Why it was cancelled: "user", "game over" or "leg not filled". */
+  reason?: string | null;
+  /** A reload order: this many work at a time, the next clip going up once one fills, up to quantity. */
+  clip?: number | null;
+  /** A live reload order's clip has filled: the next waits for both platforms to fill its legs. */
+  waiting?: boolean;  /** Its book's best price to trade against when it went in (ask for a buy, bid for a sell; null before it was recorded). */
+  arrival?: number | null;
 }
 
 export interface PaperLeg {
@@ -27,15 +36,36 @@ export interface PaperLeg {
   price: number;
   /** Estimated taker fee in dollars, or null if the platform's rate wasn't known. */
   fee: number | null;
+  /** "paper", or a live leg's outcome: sending, filled, partial, unfilled, not_sent, failed or unknown. */
+  status?: string;
+  /** A live leg: contracts filled, its limit, the platform's order id and its answer. */
+  quantity?: number;
+  limit_price?: number | null;
+  exchange_order_id?: string | null;
+  message?: string | null;
+  /** The platform's best ask (a buy) or bid (a sell) as it filled, and the contracts there. */
+  best_price?: number | null;
+  best_quantity?: number | null;
+  /** A live leg: milliseconds from the fill being seen to the platform answering its order. */
+  latency_ms?: number | null;
+  /** The position in the contract after this leg (YES above zero, NO below); a live leg's is the platform's. */
+  position?: number | null;
 }
 
 export interface PaperFill {
   order_id: number;
+  trade_id?: string;
+  live?: boolean;
   symbol: string;
   book: BookId;
   side: 'buy' | 'sell';
   price: number;
   quantity: number;
+  /** Its order's limit, the book's best price to trade against when the order went in (trading
+   * screen; null before it was recorded), and when it went in. */
+  limit?: number | null;
+  arrival?: number | null;
+  placed?: string | null;
   legs: PaperLeg[];
   fees: number;
   fees_known: boolean;
@@ -60,6 +90,24 @@ export interface PaperState {
   fills: PaperFill[];
   accounts: Record<string, PaperAccount>;
   total_pnl: number;
+  /** Live trading (local server): whether it's on, whether it can be, and if not why. */
+  live?: LiveStatus;
+  /** The real accounts' balances, by platform, read when an order is sent there (local server). */
+  exchange_balances?: Record<string, ExchangeBalance>;
+}
+
+export interface ExchangeBalance {
+  available: number | null;
+  portfolio_value: number | null;
+  /** When the platform last changed it (ms). */
+  at: number | null;
+  error: string | null;
+}
+
+export interface LiveStatus {
+  on: boolean;
+  available: boolean;
+  reasons: string[];
 }
 
 

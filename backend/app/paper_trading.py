@@ -9,7 +9,9 @@ Each contract on the page has two spread books, one the mirror of the other:
 
 A limit order on a book (buy or sell, a spread price, a number of contracts) fills when the book
 reaches it: a buy when the book's ask is at or below the limit, a sell when its bid is at or above
-it, at the book's price, for as many contracts as both legs offer. Nothing is sent to either
+it. With both platforms' order book depth it walks the book: each step pairs one platform's level
+with the other's for as many contracts as both have left there (see spread_steps), and each step
+that's within the limit is a fill at its own prices. Without depth, only the best prices count. Nothing is sent to either
 platform: both legs are recorded as filling at the quoted prices at once. (Real orders would have
 to handle one leg filling without the other: the plan is to send the second leg at once with a
 worst acceptable price, and stop and alert if it can't fill within it.)
@@ -21,14 +23,16 @@ settlement and what's left is the sell price minus the buy price, less fees. Eac
 paper account: a starting balance, cash after each leg (selling YES you don't hold buys NO at
 1 - price), fees paid, and the contracts held (YES above zero, NO below).
 
-Orders and fills are kept in memory only, never saved, and the prices aren't kept with them
-beyond each fill's own leg prices. Only on a local server: never on Render, where anyone could
-place orders.
+Orders and fills are kept in memory, and saved to the database (app/order_store.py), which they're
+read back from when the server starts (see restore). An order placed with live trading on is a
+live order: each of its fills also sends both legs to the platforms (app/live_orders.py). Only on a
+local server: never on Render, where anyone could place orders.
 """
 
 import itertools
 import math
 import os
+import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 
@@ -40,8 +44,18 @@ STARTING_BALANCE = 1000.0  # each platform's paper account, in dollars
 
 
 def enabled() -> bool:
-    """Only on a local server (Render sets RENDER)."""
-    return not os.environ.get("RENDER")
+    """On a local server (Render sets RENDER), or on the live site with TRADING_PAGE=live and signing
+    in set up (app/auth.py: every trading route then needs it)."""
+    if not os.environ.get("RENDER"):
+        return True
+    from app import auth
+
+    return trading_page() and auth.configured()
+
+
+def trading_page() -> bool:
+    """TRADING_PAGE=live: the trading screen on the live site, behind signing in."""
+    return os.environ.get("TRADING_PAGE", "").strip().lower() == "live"
 
 
 def number(value) -> float | None:
@@ -58,6 +72,8 @@ def leg_fee(platform: str, price: float, quantity: float, rate: float | None) ->
     per_contract = rate * price * (1 - price)
     if platform == "Kalshi":  # rounded up to a hundredth of a cent a contract
         per_contract = math.ceil(per_contract * 10_000 - 1e-6) / 10_000
+    elif platform == "Polymarket":  # Polymarket US: each fill's fee to the cent, half to even
+        return round(round(per_contract * quantity, 6), 2)
     return round(per_contract * quantity, 6)
 
 
@@ -113,17 +129,129 @@ def spread_book(snapshot: dict, book: str) -> dict:
     return {"bid": bid, "bid_quantity": bid_quantity, "ask": ask, "ask_quantity": ask_quantity}
 
 
+Level = tuple[float, float]  # (price, quantity)
+
+
+def spread_steps(take: list[Level], hit: list[Level]) -> list[tuple[float, float, float, float]]:
+    """Walk two platforms' books for one side of a spread book: `take` is the levels bought or sold
+    on the first platform, best first, `hit` the other platform's opposite side, best first. Each
+    step is (spread price, contracts, first platform's price, second's), for as many contracts as
+    both levels have left. Buying the spread (first's asks, second's bids) gets dearer step by step;
+    selling it (first's bids, second's asks) gets cheaper."""
+    steps, i, j = [], 0, 0
+    left_a = take[0][1] if take else 0.0
+    left_b = hit[0][1] if hit else 0.0
+    while i < len(take) and j < len(hit):
+        quantity = min(left_a, left_b)
+        if quantity > 0:
+            steps.append((round(take[i][0] - hit[j][0], 6), quantity, take[i][0], hit[j][0]))
+        left_a -= quantity
+        left_b -= quantity
+        if left_a <= 1e-9:
+            i += 1
+            left_a = take[i][1] if i < len(take) else 0.0
+        if left_b <= 1e-9:
+            j += 1
+            left_b = hit[j][1] if j < len(hit) else 0.0
+    return steps
+
+
+def top_depth(snapshot: dict) -> dict[str, dict[str, list[Level]]]:
+    """Each platform's best bid and ask from a snapshot, shaped like order book depth."""
+    depth = {}
+    for platform, q in platform_quotes(snapshot).items():
+        depth[platform] = {
+            "bids": [(q["bid"], q["bid_quantity"])] if None not in (q["bid"], q["bid_quantity"]) else [],
+            "asks": [(q["ask"], q["ask_quantity"])] if None not in (q["ask"], q["ask_quantity"]) else [],
+        }
+    return depth
+
+
+def touch(snapshot: dict | None, book: str, side: str) -> float | None:
+    """A spread book's best price to trade against from a snapshot: its ask for a buy, its bid for
+    a sell (None without one)."""
+    if not snapshot or book not in BOOKS:
+        return None
+    steps = book_steps(top_depth(snapshot), book)["ask" if side == "buy" else "bid"]
+    return round(steps[0][0], 4) if steps else None
+
+
+def book_steps(depth: dict[str, dict[str, list[Level]]], book: str) -> dict[str, list]:
+    """A spread book's steps on each side from both platforms' depth: "ask" (buying it) and "bid"."""
+    first, second = BOOKS[book]
+    a, b = depth.get(first, {}), depth.get(second, {})
+    return {"ask": spread_steps(a.get("asks", []), b.get("bids", [])),
+            "bid": spread_steps(a.get("bids", []), b.get("asks", []))}
+
+
+def ladder(steps: list, count: int) -> list[Level]:
+    """Steps merged into price levels (the same spread price from different pairs adds up), best
+    first, at most `count`."""
+    levels: list[list[float]] = []
+    for price, quantity, *_ in steps:
+        price = round(price, 4)
+        if levels and levels[-1][0] == price:
+            levels[-1][1] += quantity
+        elif len(levels) == count:
+            break
+        else:
+            levels.append([price, quantity])
+    return [(p, round(q, 2)) for p, q in levels]
+
+
+def spread_ladders(depth: dict[str, dict[str, list[Level]]], count: int = 20) -> dict[str, dict[str, list[Level]]]:
+    """Both spread books' best `count` bids and asks, from both platforms' depth."""
+    return {name: {side: ladder(steps, count) for side, steps in (("bids", s["bid"]), ("asks", s["ask"]))}
+            for name, s in ((name, book_steps(depth, name)) for name in BOOKS)}
+
+
 @dataclass
 class Order:
-    id: int
+    id: int  # the client order id (from the database when there is one, so it carries on across restarts)
     symbol: str
     book: str
     side: str
     price: float  # the limit: the most to pay for the spread (buy) or the least to sell it for
     quantity: float
     filled: float = 0.0
-    status: str = "open"  # open, filled, cancelled, or expired (its game or first half is over)
+    status: str = "open"  # open, filled or cancelled
     placed: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    live: bool = False  # its fills send real orders to both platforms
+    ticker: str | None = None  # its game's Kalshi market: it only fills on that game's prices
+    reason: str | None = None  # why it was cancelled: "user" or "game over"
+    arrival: float | None = None  # its book's best price to trade against when placed (ask for a buy, bid for a sell)
+    # A reload order: only `clip` contracts work at a time; once a clip has filled (and, live, both
+    # platforms have filled every leg of it), the next clip goes up at the same limit, until
+    # `quantity` (the most to trade) has filled. None: all of it works at once.
+    clip: float | None = None
+    waiting: bool = False  # a live clip has filled: the next waits for its legs to be confirmed
+    unconfirmed: int = 0  # live fills of it whose legs haven't been answered yet
+
+    def working(self) -> float:
+        """How much of it is working now (what can fill, and what holds money)."""
+        left = self.quantity - self.filled
+        if self.status != "open" or left <= 1e-9:
+            return 0.0
+        if not self.clip:
+            return left
+        if self.waiting:
+            return 0.0
+        done = self.filled - self.clip * int((self.filled + 1e-9) // self.clip)  # of the clip working now
+        return round(min(left, self.clip - done), 6)
+
+
+def check(book: str, side: str, price: float, quantity: float, clip: float | None = None) -> None:
+    """Raise ValueError if an order couldn't be placed."""
+    if book not in BOOKS:
+        raise ValueError(f"book must be one of {', '.join(BOOKS)}")
+    if side not in SIDES:
+        raise ValueError("side must be buy or sell")
+    if not -1 <= price <= 1:
+        raise ValueError("price must be between -1 and 1 dollars")
+    if quantity <= 0:
+        raise ValueError("quantity must be above 0")
+    if clip is not None and not 0 < clip <= quantity:
+        raise ValueError("clip must be above 0 and at most the quantity")
 
 
 class PaperTrader:
@@ -134,86 +262,230 @@ class PaperTrader:
         self.fills: list[dict] = []
         self.accounts = {name: Account() for name in BOOKS["Kalshi-Polymarket"]}
         self.total_pnl = 0.0  # net P/L of every fill so far
+        # Money added to (or taken from) the paper accounts since the last reset: {platform, amount}
+        self.adjustments: list[dict] = []
         self._ids = itertools.count(1)
 
-    def place(self, symbol: str, book: str, side: str, price: float, quantity: float) -> Order:
-        if book not in BOOKS:
-            raise ValueError(f"book must be one of {', '.join(BOOKS)}")
-        if side not in SIDES:
-            raise ValueError("side must be buy or sell")
-        if not -1 <= price <= 1:
-            raise ValueError("price must be between -1 and 1 dollars")
-        if quantity <= 0:
-            raise ValueError("quantity must be above 0")
-        order = Order(next(self._ids), symbol, book, side, round(price, 4), quantity)
+    def place(self, symbol: str, book: str, side: str, price: float, quantity: float, order_id: int | None = None,
+              live: bool = False, ticker: str | None = None, arrival: float | None = None,
+              clip: float | None = None) -> Order:
+        """A new open order, numbered `order_id` (see order_store.order_ids) or else the next
+        number this trader counts itself. With `clip`, a reload order (see Order.clip)."""
+        clip = None if clip is None or clip >= quantity else clip
+        check(book, side, price, quantity, clip)
+        order = Order(order_id if order_id is not None else next(self._ids), symbol, book, side, round(price, 4), quantity,
+                      live=live, ticker=ticker, arrival=None if arrival is None else round(arrival, 4), clip=clip)
         self.orders.append(order)
         self._trim()
         return order
 
-    def cancel(self, order_id: int) -> Order | None:
+    def cancel(self, order_id: int, reason: str = "user") -> Order | None:
         order = next((o for o in self.orders if o.id == order_id and o.status == "open"), None)
         if order:
-            order.status = "cancelled"
+            order.status, order.reason = "cancelled", reason
         return order
+
+    def cancel_all(self, reason: str = "user", symbol: str | None = None, ticker: str | None = None) -> list[Order]:
+        """Cancel every open order (or just a symbol's, or a Kalshi market's). Returns them."""
+        cancelled = [o for o in self.open_orders()
+                     if (symbol is None or o.symbol == symbol) and (ticker is None or o.ticker == ticker)]
+        for order in cancelled:
+            order.status, order.reason = "cancelled", reason
+        return cancelled
+
+    def cancel_game(self, symbol: str, ticker: str | None = None) -> list[Order]:
+        """Cancel the open orders on a game that's over: its symbol's orders for that game's market
+        (and any with no market recorded). Returns them."""
+        ended = [o for o in self.open_orders() if o.symbol == symbol and (ticker is None or o.ticker in (None, ticker))]
+        for order in ended:
+            order.status, order.reason = "cancelled", "game over"
+        return ended
+
+    def open_orders(self) -> list[Order]:
+        return [o for o in self.orders if o.status == "open"]
 
     def has_open(self, symbol: str) -> bool:
         return any(o.symbol == symbol and o.status == "open" for o in self.orders)
 
-    def expire(self, symbol: str) -> bool:
-        """End a symbol's open orders (its game or first half is over). True if there were any."""
-        open_orders = [o for o in self.orders if o.symbol == symbol and o.status == "open"]
-        for order in open_orders:
-            order.status = "expired"
-        return bool(open_orders)
+    def holds(self, symbol: str) -> bool:
+        """Whether any account still holds contracts of it (filled and not closed out)."""
+        return any(symbol in account.positions for account in self.accounts.values())
 
-    def match(self, snapshot: dict, rates: dict[str, float | None] | None = None) -> list[dict]:
-        """Fill the symbol's open orders that the snapshot's spread books reach, oldest first.
-        `rates` is each platform's taker fee rate for this contract. Returns the new fills."""
+    def needs_prices(self, symbol: str) -> bool:
+        """Whether a contract has to keep streaming: it has open orders (to fill them) or contracts
+        still held (to value them)."""
+        return self.has_open(symbol) or self.holds(symbol)
+
+    def priced_markets(self) -> list[tuple[str, str | None]]:
+        """Each contract that needs prices (see needs_prices), with its Kalshi market: from its open
+        orders, or else the latest order of it that has one."""
+        markets: dict[str, str | None] = {}
+        for order in self.open_orders():
+            markets.setdefault(order.symbol, order.ticker)
+        held = {symbol for account in self.accounts.values() for symbol in account.positions}
+        for order in reversed(self.orders):
+            if order.symbol in held and not markets.get(order.symbol):
+                markets[order.symbol] = order.ticker
+        return list(markets.items())
+
+    def restore(self, orders: list[Order], fills: list[dict], adjustments: list[dict] | None = None) -> None:
+        """Start from saved orders and fills (oldest first; see order_store.load): the accounts and
+        total P/L are what every fill made of them. Orders placed since are kept too."""
+        known = {o.id for o in orders}
+        self.orders = orders + [o for o in self.orders if o.id not in known]
+        seen = {f["trade_id"] for f in fills}
+        newer = [f for f in self.fills if f["trade_id"] not in seen]
+        if adjustments is not None:
+            self.adjustments = list(adjustments)
+        self._replay(fills + newer)
+        self._ids = itertools.count(max((o.id for o in self.orders), default=0) + 1)
+        self._trim()
+
+    def _replay(self, fills: list[dict]) -> None:
+        """Rebuild the accounts and total P/L from these fills (oldest first), and keep them."""
+        self.accounts = {name: Account() for name in BOOKS["Kalshi-Polymarket"]}
+        for adjustment in self.adjustments:
+            self._apply(adjustment["platform"], adjustment["amount"])
+        self.total_pnl = 0.0
+        for fill in fills:
+            for leg in fill["legs"]:
+                self.accounts[leg["platform"]].trade(fill["symbol"], leg["action"], leg["price"], fill["quantity"], leg["fee"] or 0.0)
+            self.total_pnl = round(self.total_pnl + fill["net_pnl"], 6)
+            fill["total_pnl"] = self.total_pnl
+        self.fills = fills[-MAX_FILLS:]
+
+    def reset(self) -> list[Order]:
+        """Start paper trading afresh: cancel the open paper orders (reason "reset") and forget the
+        paper fills, so the accounts are back to their starting balances (plus whatever live fills
+        made of them). Live orders and fills are left alone. Returns the cancelled orders."""
+        cancelled = [o for o in self.open_orders() if not o.live]
+        for order in cancelled:
+            order.status, order.reason = "cancelled", "reset"
+        self.adjustments = []
+        self._replay([f for f in self.fills if f.get("live")])
+        return cancelled
+
+    def _apply(self, platform: str, amount: float) -> None:
+        account = self.accounts[platform]
+        account.start = round(account.start + amount, 6)
+        account.cash = round(account.cash + amount, 6)
+
+    def adjust(self, platform: str, amount: float) -> dict:
+        """Add money to a platform's paper account (or take it out, below zero). It moves the
+        starting balance as well as the cash, so it isn't counted as profit or loss. Can't take out
+        more cash than the account has."""
+        if platform not in self.accounts:
+            raise ValueError(f"no {platform} account")
+        amount = round(float(amount), 2)
+        if not amount:
+            raise ValueError("amount must not be zero")
+        if self.accounts[platform].cash + amount < 0:
+            raise ValueError(f"{platform}'s paper account has ${self.accounts[platform].cash:.2f}: can't take out ${-amount:.2f}")
+        adjustment = {"platform": platform, "amount": amount}
+        self.adjustments.append(adjustment)
+        self._apply(platform, amount)
+        return adjustment
+
+    def amend(self, order_id: int, price: float) -> Order | None:
+        """Move an open order to a new limit (dollars). None if there's no such open order."""
+        if not -1 <= price <= 1:
+            raise ValueError("price must be between -1 and 1 dollars")
+        order = next((o for o in self.orders if o.id == order_id and o.status == "open"), None)
+        if order:
+            order.price = round(price, 4)
+        return order
+
+    def confirmed(self, fill: dict) -> Order | None:
+        """A live fill's legs have been answered. For a reload order: if every leg filled in full,
+        the next clip can go up once the clip's other fills are in too; if not, the rest of the
+        order is cancelled ("leg not filled"), so it doesn't keep trading on a broken hedge.
+        Returns the order if that cancelled it."""
+        order = self.order(fill["order_id"])
+        if not order or not order.clip:
+            return None
+        order.unconfirmed = max(0, order.unconfirmed - 1)
+        if order.status == "open" and any(leg.get("status") != "filled" for leg in fill["legs"]):
+            order.status, order.reason, order.waiting = "cancelled", "leg not filled", False
+            return order
+        if order.unconfirmed == 0:
+            order.waiting = False
+        return None
+
+    def order(self, order_id: int) -> Order | None:
+        return next((o for o in self.orders if o.id == order_id), None)
+
+    def match(self, snapshot: dict, rates: dict[str, float | None] | None = None,
+              depth: dict[str, dict[str, list[Level]]] | None = None, ticker: str | None = None) -> list[dict]:
+        """Fill the symbol's open orders that its spread books reach, oldest first, walking both
+        platforms' `depth` when given (otherwise the snapshot's best prices). `rates` is each
+        platform's taker fee rate for this contract; `ticker` its game's Kalshi market (orders for
+        another game with the same symbol don't fill). Returns the new fills."""
         symbol = snapshot.get("symbol")
         new: list[dict] = []
-        books = {name: spread_book(snapshot, name) for name in BOOKS}
-        offered = {name: {"bid": b["bid_quantity"] or 0.0, "ask": b["ask_quantity"] or 0.0} for name, b in books.items()}
+        depth = depth or top_depth(snapshot)
+        books = {name: book_steps(depth, name) for name in BOOKS}
+        left = {name: {side: [list(step) for step in steps] for side, steps in b.items()} for name, b in books.items()}
         for order in self.orders:
             if order.symbol != symbol or order.status != "open":
                 continue
-            book = books[order.book]
+            if ticker and order.ticker and order.ticker != ticker:
+                continue  # the same team's other game
             take = "ask" if order.side == "buy" else "bid"
-            price = book[take]
-            if price is None:
-                continue
-            reached = price <= order.price if order.side == "buy" else price >= order.price
-            quantity = min(order.quantity - order.filled, offered[order.book][take])
-            if not reached or quantity <= 0:
-                continue
-            offered[order.book][take] -= quantity  # what one order takes isn't there for the next
-            order.filled += quantity
-            if order.filled >= order.quantity:
-                order.status = "filled"
-            new.append(self._fill(order, snapshot, price, quantity, rates or {}))
+            for step in left[order.book][take]:
+                price, offered, first_price, second_price = step
+                reached = price <= order.price + 1e-9 if order.side == "buy" else price >= order.price - 1e-9
+                if not reached:
+                    break  # steps only get worse from here
+                working = order.working()
+                if working <= 1e-9:
+                    break  # a reload order between clips
+                quantity = min(working, offered)
+                if quantity <= 1e-9:
+                    continue
+                step[1] -= quantity  # what one order takes isn't there for the next
+                order.filled = round(order.filled + quantity, 6)
+                if order.live:
+                    order.unconfirmed += 1
+                new.append(self._fill(order, price, quantity, first_price, second_price, rates or {}, depth))
+                if order.filled >= order.quantity - 1e-9:
+                    order.status = "filled"
+                    break
+                if order.clip and quantity >= working - 1e-9:
+                    # its clip has filled: the next goes up on the next prices (live: once its legs are in)
+                    order.waiting = order.live
+                    break
         self.fills += new
         del self.fills[:-MAX_FILLS]
         return new
 
-    def _fill(self, order: Order, snapshot: dict, price: float, quantity: float, rates: dict) -> dict:
+    def _fill(self, order: Order, price: float, quantity: float, first_price: float, second_price: float,
+              rates: dict, depth: dict | None = None) -> dict:
+        """Record a fill: buying the spread buys the first platform at its ask and sells the second
+        at its bid; selling it is the reverse. Each leg also keeps its platform's best price on the
+        side it trades against when it filled (best ask for a buy, best bid for a sell, and its
+        size), and the account's position in the contract after it."""
         first, second = BOOKS[order.book]
-        quotes = platform_quotes(snapshot)
-        if order.side == "buy":  # buy the first platform at its ask, sell the second at its bid
-            legs = [{"platform": first, "action": "buy", "price": quotes[first]["ask"]},
-                    {"platform": second, "action": "sell", "price": quotes[second]["bid"]}]
-        else:
-            legs = [{"platform": first, "action": "sell", "price": quotes[first]["bid"]},
-                    {"platform": second, "action": "buy", "price": quotes[second]["ask"]}]
+        first_action, second_action = ("buy", "sell") if order.side == "buy" else ("sell", "buy")
+        status = "sending" if order.live else "paper"
+        legs = [{"platform": first, "action": first_action, "price": first_price, "status": status},
+                {"platform": second, "action": second_action, "price": second_price, "status": status}]
         for leg in legs:
+            side = (depth or {}).get(leg["platform"], {}).get("asks" if leg["action"] == "buy" else "bids") or []
+            leg["best_price"], leg["best_quantity"] = side[0] if side else (None, None)
             leg["fee"] = leg_fee(leg["platform"], leg["price"], quantity, rates.get(leg["platform"]))
-            self.accounts[leg["platform"]].trade(order.symbol, leg["action"], leg["price"], quantity, leg["fee"] or 0.0)
+            account = self.accounts[leg["platform"]]
+            account.trade(order.symbol, leg["action"], leg["price"], quantity, leg["fee"] or 0.0)
+            leg["position"] = round(account.positions.get(order.symbol, 0.0), 6)
         bought = next(leg["price"] for leg in legs if leg["action"] == "buy")
         sold = next(leg["price"] for leg in legs if leg["action"] == "sell")
         fees = sum(leg["fee"] or 0.0 for leg in legs)
         gross = round((sold - bought) * quantity, 6)
         net = round(gross - fees, 6)
         self.total_pnl = round(self.total_pnl + net, 6)
-        return {"order_id": order.id, "symbol": order.symbol, "book": order.book, "side": order.side,
-                "price": price, "quantity": quantity, "legs": legs, "fees": round(fees, 6),
+        return {"order_id": order.id, "client_order_id": order.id, "trade_id": str(uuid.uuid4()), "live": order.live,
+                "symbol": order.symbol, "book": order.book, "side": order.side,
+                "price": price, "quantity": quantity, "limit": order.price, "arrival": order.arrival,
+                "placed": order.placed, "legs": legs, "fees": round(fees, 6),
                 "fees_known": all(leg["fee"] is not None for leg in legs),
                 "gross_pnl": gross, "net_pnl": net, "total_pnl": self.total_pnl,
                 "at": datetime.now(timezone.utc).isoformat()}

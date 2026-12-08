@@ -5,7 +5,7 @@ from datetime import date
 import httpx
 import pytest
 
-from prediction_markets import compare, kalshi, polymarket
+from prediction_markets import compare, kalshi, polymarket, polymarket_us
 
 
 def kalshi_market(code: str, name: str, bid: str, ask: str, volume: str = "1000") -> dict:
@@ -143,10 +143,11 @@ def find(monkeypatch, count: int, **kwargs) -> tuple[list[str], list[str]]:
 
     async def find_game(client, sport, day, away, home):
         sports.append(sport)
-        return polymarket.PolymarketGame(f"{sport}-{away}-{home}", "", None, {away: away, home: home}, {})
+        return polymarket_us.PolymarketUSGame(f"{sport}-{away}-{home}", f"aec-{sport}-{away}-{home}", "", None,
+                                              {away: away, home: home}, away)
 
     monkeypatch.setattr(kalshi, "open_games", open_games)
-    monkeypatch.setattr(polymarket, "find_game", find_game)
+    monkeypatch.setattr(polymarket_us, "find_game", find_game)
     found = asyncio.run(compare.find_matchups(None, count, **kwargs))
     return [m.kalshi.event_ticker for m in found], sports
 
@@ -165,6 +166,14 @@ def test_only_one_game_per_symbol_is_picked(monkeypatch) -> None:
     assert tickers == [CHIEFS.event_ticker]  # the Nuggets' first game is still on show
     tickers, _ = find(monkeypatch, 1, skip=skip)
     assert tickers == [NUGGETS_LATER.event_ticker]  # it has ended
+
+
+def test_wanted_games_come_first_even_decided_and_beyond_the_count(monkeypatch) -> None:
+    """Games with orders working or contracts held always get their prices back (e.g. after a restart)."""
+    tickers, _ = find(monkeypatch, 2, wanted=frozenset({"26NOV30BUFNE"}))
+    assert tickers == [DECIDED.event_ticker, PANTHERS.event_ticker]
+    tickers, _ = find(monkeypatch, 0, wanted=frozenset({"LAL@HOU"}))
+    assert tickers == [LAKERS.event_ticker]
 
 
 def test_a_league_that_cant_be_fetched_fails_the_search(monkeypatch) -> None:

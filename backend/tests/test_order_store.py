@@ -1,0 +1,155 @@
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from app import live_orders, order_store, predictions
+from app.paper_trading import PaperTrader
+
+
+def snapshot(kalshi: tuple, polymarket: tuple) -> dict:
+    def side(name, q):
+        return {"exchange": name, "bid": str(q[0]), "bid_quantity": str(q[1]), "ask": str(q[2]), "ask_quantity": str(q[3])}
+    return {"symbol": "Cowboys win", "exchanges": [side("Kalshi", kalshi), side("Polymarket", polymarket)]}
+
+
+def test_rows_join_trades_to_orders_and_legs_to_trades() -> None:
+    trader = PaperTrader()
+    order = trader.place("Cowboys win", "Kalshi-Polymarket", "buy", 0.05, 10, order_id=41)
+    fills = trader.match(snapshot((0.29, 100, 0.30, 100), (0.28, 100, 0.29, 100)), {"Kalshi": 0.07, "Polymarket": None})
+    orders, trades, legs = order_store.rows([order], fills, {"Cowboys win": {"Kalshi": "KX-DAL", "Polymarket": "123"}})
+    assert orders[0]["id"] == 41 and orders[0]["status"] == "filled" and orders[0]["live"] is False
+    assert trades[0]["client_order_id"] == 41 and trades[0]["live"] is False and len(trades[0]["trade_id"]) == 36
+    assert [(platform, row["instrument"], row["action"], row["price"], row["trade_id"] == trades[0]["trade_id"])
+            for platform, row in legs] == [("Kalshi", "KX-DAL", "buy", 0.30, True), ("Polymarket", "123", "sell", 0.28, True)]
+    assert legs[1][1]["fee"] is None  # Polymarket's rate wasn't known
+    assert all(row["exchange_order_id"] is None and row["exchange_trade_ids"] is None and row["status"] == "paper"
+               for _, row in legs)  # paper: nothing sent
+
+
+def test_orders_take_their_id_from_the_database_and_are_saved(monkeypatch) -> None:
+    monkeypatch.delenv("RENDER", raising=False)
+    saved: list = []
+    monkeypatch.setattr(order_store, "order_ids", lambda count: [1007] * count)
+    monkeypatch.setattr(order_store, "save", lambda orders, fills=(), instruments=None: saved.append(
+        ([(o.id, o.status) for o in orders], len(fills))))
+    monkeypatch.setattr(predictions.broadcaster, "paper", PaperTrader())
+    local = FastAPI()
+    local.include_router(predictions.router)
+    client = TestClient(local)
+    body = {"symbol": "Cowboys win", "book": "Kalshi-Polymarket", "side": "buy", "price": -0.1, "quantity": 5}
+    assert client.post("/api/predictions/paper/orders", json=body).json()["placed"] == 1007
+    client.delete("/api/predictions/paper/orders/1007")
+    assert saved == [([(1007, "open")], 0), ([(1007, "cancelled")], 0)]
+
+
+def test_an_order_is_refused_when_the_database_cant_give_an_id(monkeypatch) -> None:
+    monkeypatch.delenv("RENDER", raising=False)
+
+    def broken(count):
+        raise OSError("database asleep")
+
+    monkeypatch.setattr(order_store, "next_order_ids", broken)
+    monkeypatch.setattr(order_store, "_ids", [])
+    local = FastAPI()
+    local.include_router(predictions.router)
+    body = {"symbol": "Cowboys win", "book": "Kalshi-Polymarket", "side": "buy", "price": -0.1, "quantity": 5}
+    assert TestClient(local).post("/api/predictions/paper/orders", json=body).status_code == 503
+
+
+def test_nothing_is_saved_without_a_database(monkeypatch) -> None:
+    monkeypatch.setattr(order_store, "enabled", lambda: False)
+    assert order_store.next_order_ids(3) is None and order_store.order_ids(2) == [None, None]
+    order_store.save([PaperTrader().place("Cowboys win", "Kalshi-Polymarket", "buy", 0.0, 1)])  # no error, no write
+
+
+def test_saved_orders_and_fills_read_back_as_they_were() -> None:
+    trader = PaperTrader()
+    trader.place("Cowboys win", "Polymarket-Kalshi", "buy", 0.05, 10, order_id=41, ticker="KX-DAL")
+    rest = trader.place("Cowboys win", "Kalshi-Polymarket", "sell", 0.50, 5, order_id=42, ticker="KX-DAL")
+    fills = trader.match(snapshot((0.29, 100, 0.30, 100), (0.28, 100, 0.29, 100)), {"Kalshi": 0.07, "Polymarket": 0.0})
+    kalshi_leg = next(leg for leg in fills[0]["legs"] if leg["platform"] == "Kalshi")
+    assert (kalshi_leg["best_price"], kalshi_leg["best_quantity"], kalshi_leg["position"]) == (0.29, 100, -10)  # sold YES at the best bid
+    order_rows, trade_rows, leg_rows = order_store.rows(trader.orders, fills, {})
+    # As the database gives them back: tuples in the SELECTs' column order.
+    orders = [order_store.to_order((o["id"], o["symbol"], o["book"], o["side"], o["price"], o["quantity"], o["filled"],
+                                    o["status"], o["placed"], o["live"], o["ticker"], o["reason"], o["arrival"])) for o in order_rows]
+    legs: dict = {}
+    for platform, r in reversed(leg_rows):
+        legs.setdefault(r["trade_id"], []).append(order_store.to_leg(platform, (
+            r["trade_id"], r["action"], r["price"], r["quantity"], r["fee"], r["status"], r["message"],
+            r["limit_price"], r["exchange_order_id"], r["exchange_trade_ids"], r["best_price"], r["best_quantity"],
+            r["position"], r["latency_ms"])))
+    back = [order_store.to_fill((t["trade_id"], t["client_order_id"], t["live"], t["symbol"], t["book"], t["side"],
+                                 t["price"], t["quantity"], t["fees"], t["fees_known"], t["gross_pnl"], t["net_pnl"], t["at"],
+                                 t["limit"], t["arrival"], t["placed"]),
+                                legs) for t in trade_rows]
+    assert [vars(o) for o in orders] == [vars(o) for o in trader.orders] and orders[1].id == rest.id
+    assert back == [{k: v for k, v in f.items() if k != "total_pnl"} for f in fills]  # legs in the book's order too
+
+    again = PaperTrader()
+    again.restore(orders, back)
+    assert again.accounts == trader.accounts and [o.id for o in again.open_orders()] == [42]
+
+
+def local_client(monkeypatch, trader: PaperTrader) -> TestClient:
+    monkeypatch.delenv("RENDER", raising=False)
+    monkeypatch.setattr(predictions.broadcaster, "paper", trader)
+    local = FastAPI()
+    local.include_router(predictions.router)
+    return TestClient(local)
+
+
+def test_cancel_all_cancels_every_working_order_and_saves_them(monkeypatch) -> None:
+    saved: list = []
+    monkeypatch.setattr(order_store, "save", lambda orders, fills=(), instruments=None: saved.append(
+        [(o.id, o.status, o.reason) for o in orders]))
+    trader = PaperTrader()
+    for i, symbol in enumerate(("Cowboys win", "Lakers win")):
+        trader.place(symbol, "Kalshi-Polymarket", "buy", -0.1, 5, order_id=i + 1)
+    body = local_client(monkeypatch, trader).delete("/api/predictions/paper/orders").json()
+    assert body["cancelled"] == [1, 2] and saved == [[(1, "cancelled", "user"), (2, "cancelled", "user")]]
+
+
+def test_live_trading_cant_be_turned_on_while_polymarket_isnt_set_up(monkeypatch) -> None:
+    monkeypatch.setenv("LIVE_TRADING", "1")
+    monkeypatch.setattr(live_orders, "polymarket_ready", lambda: False)
+    client = local_client(monkeypatch, PaperTrader())
+    response = client.post("/api/predictions/live", json={"on": True})
+    assert response.status_code == 409 and "Polymarket" in response.json()["detail"]
+    status = client.get("/api/predictions/live").json()
+    assert status["on"] is False and status["available"] is False
+
+
+def test_a_live_order_must_fit_both_accounts(monkeypatch) -> None:
+    monkeypatch.setattr(order_store, "order_ids", lambda count: [9] * count)
+    monkeypatch.setattr(predictions.broadcaster, "live_status", lambda: {"on": True, "available": True, "reasons": []})
+    monkeypatch.setattr(predictions.broadcaster, "exchange_balances", {
+        "Kalshi": {"available": 50.0}, "Polymarket": {"available": 0.0}})
+    body = {"symbol": "Cowboys win", "book": "Kalshi-Polymarket", "side": "buy", "price": -0.1, "quantity": 5}
+    response = local_client(monkeypatch, PaperTrader()).post("/api/predictions/paper/orders", json=body)
+    assert response.status_code == 409 and "Polymarket has $0.00 available" in response.json()["detail"]
+
+
+def test_order_ids_come_from_a_block_taken_ahead_and_topped_up_in_the_background(monkeypatch) -> None:
+    taken: list[int] = []
+    counter = iter(range(1, 10_000))
+
+    def fetch(count):
+        taken.append(count)
+        return [next(counter) for _ in range(count)]
+
+    topped: list = []
+    monkeypatch.setattr(order_store, "next_order_ids", fetch)
+    monkeypatch.setattr(order_store, "_ids", [])
+    monkeypatch.setattr(order_store._writer, "submit", lambda fn: topped.append(fn))
+    assert order_store.order_ids(3) == [1, 2, 3]  # one trip for the 3 and a block more
+    assert taken == [3 + order_store.ID_BLOCK]
+    assert order_store.order_ids(2) == [4, 5] and taken == [3 + order_store.ID_BLOCK]  # no trip
+    order_store.order_ids(order_store.ID_BLOCK - order_store.ID_LOW)  # leaves fewer than ID_LOW
+    assert topped == [order_store._top_up]
+    topped[0]()
+    assert taken[-1] == order_store.ID_BLOCK and len(order_store._ids) >= order_store.ID_LOW
+
+
+def test_the_review_needs_a_database(monkeypatch) -> None:
+    monkeypatch.setattr(order_store, "enabled", lambda: False)
+    assert order_store.review() is None

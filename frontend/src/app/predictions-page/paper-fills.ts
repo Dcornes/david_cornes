@@ -71,8 +71,22 @@ export function feeDollars(value: number | null | undefined): string {
                   <span class="muted"> · {{ f.symbol }}</span>
                 }
               </td>
-              <td class="num">{{ k ? k.action + ' ' + plain(k.price) : '–' }}</td>
-              <td class="num">{{ p ? p.action + ' ' + plain(p.price) : '–' }}</td>
+              @for (l of [k, p]; track $index) {
+                <td class="num">
+                  {{ l ? l.action + ' ' + plain(l.price) : '–' }}
+                  @if (details() && l) {
+                    <span class="leg-detail muted">
+                      @if (l.best_price != null) {
+                        best {{ l.action === 'buy' ? 'ask' : 'bid' }} {{ plain(l.best_price) }} × {{ l.best_quantity | number: '1.0-0' }}
+                      }
+                      <br />position {{ l.position == null ? '–' : (l.position > 0 ? '+' : '') + (l.position | number: '1.0-2') }}
+                      @if (l.status && l.status !== 'paper') {
+                        <br /><span [class.loss]="l.status !== 'filled'" [title]="l.message ?? ''">{{ l.status }}{{ l.quantity != null ? ' ' + (l.quantity | number: '1.0-2') : '' }}</span>
+                      }
+                    </span>
+                  }
+                </td>
+              }
               <td class="num muted">{{ fee(k?.fee) }}</td>
               <td class="num muted">{{ fee(p?.fee) }}</td>
               <td class="num">{{ fee(f.fees) }}{{ f.fees_known ? '' : '*' }}</td>
@@ -127,6 +141,13 @@ export function feeDollars(value: number | null | undefined): string {
       color: var(--down);
     }
 
+    .leg-detail {
+      display: block;
+      font-size: 0.6875rem;
+      line-height: 1.35;
+      white-space: normal;
+    }
+
     .note {
       margin: 0.35rem 0 0;
       font-size: 0.75rem;
@@ -137,6 +158,9 @@ export class PaperFills {
   readonly fills = input.required<PaperFill[]>();
   /** Whether to name each fill's contract (in the summary, which lists every contract's). */
   readonly showSymbol = input(false);
+  /** Under each leg: the platform's best price on its side as it filled, the position after it,
+   * and a live leg's outcome (trading screen). */
+  readonly details = input(false);
 
   protected readonly cents = signedCents;
   protected readonly plain = plainCents;

@@ -37,6 +37,10 @@ class Levels:
         price = min(self.sizes)
         return price, self.sizes[price]
 
+    def top(self, count: int, highest: bool) -> list[tuple[float, float]]:
+        """The best `count` (price, quantity) levels: the highest prices first, or the lowest."""
+        return sorted(self.sizes.items(), reverse=highest)[:count]
+
 
 def quote(bid: tuple[float, float] | None, ask: tuple[float, float] | None) -> dict:
     """The quote shape used across the package: best bid and ask (dollars) with their quantities."""

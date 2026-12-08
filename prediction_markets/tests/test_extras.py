@@ -1,0 +1,34 @@
+from prediction_markets import extras
+
+
+def side(team=None, long=True, description="Yes"):
+    return {"long": long, "description": description, **({"team": {"abbreviation": team}} if team else {})}
+
+
+def poly(slug, line, sides, question="", kind="football_team_full_game_spread"):
+    return {"slug": slug, "line": line, "marketSides": sides, "question": question, "sportsMarketType": kind, "active": True}
+
+
+def test_spreads_pair_kalshi_wins_by_over_with_polymarket_lines_either_way_round():
+    polys = [poly("pos-27pt5", 27.5, [side("dal"), side("sea", False)]),
+             poly("neg-3pt5", -3.5, [side("dal"), side("sea", False)])]
+    sea = {"ticker": "KXNFLSPREAD-26DEC07DALSEA-SEA28", "floor_strike": 27.5}
+    dal = {"ticker": "KXNFLSPREAD-26DEC07DALSEA-DAL4", "floor_strike": 3.5}
+    assert extras.match_spread(sea, polys, "DAL", "SEA") == (polys[0], False)  # Dallas +27.5's NO
+    assert extras.match_spread(dal, polys, "DAL", "SEA") == (polys[1], True)  # Dallas -3.5's YES
+    assert extras.match_spread({"ticker": "X-SEA5", "floor_strike": 4.5}, polys, "DAL", "SEA") is None
+
+
+def test_totals_and_props_match_by_line():
+    totals = [poly("total-44pt5", 44.5, [side(description="Over"), side(long=False, description="Under")])]
+    assert extras.match_total({"floor_strike": 44.5}, totals) == (totals[0], True)
+    props = [poly("pyd-samdar-gte150", 150, [side("sea")], "Will Sam Darnold record 150+ passing yards?"),
+             poly("pts-bamade-gte10", 10, [side("mia")], "Will Bam Adebayo record at least 10 points in MIA Heat vs. IND Pacers?")]
+    assert extras.match_prop({"yes_sub_title": "Sam Darnold: 150+", "floor_strike": 149.5}, props) == (props[0], True)
+    assert extras.match_prop({"yes_sub_title": "Bam Adebayo: 10+", "floor_strike": 9.5}, props) == (props[1], True)
+    assert extras.match_prop({"yes_sub_title": "Sam Darnold: 175+", "floor_strike": 174.5}, props) is None
+
+
+def test_names_match_without_punctuation_or_suffixes():
+    assert extras.name_key("Michael Pittman Jr.") == extras.name_key("Michael Pittman")
+    assert extras.name_key("Amon-Ra St. Brown") == "amon ra st brown"

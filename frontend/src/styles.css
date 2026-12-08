@@ -1,5 +1,13 @@
 :root {
   /* "Alpine": a cool off-white page, near-black ink and a teal accent. */
+  /* Bids and sells on the trading screen: sells a neon green, bids a darker green with a neon edge */
+  --sell: #39ff14;
+  --on-sell: #04140a;
+  --sell-text: #13873a;
+  --bid: #14532d;
+  --bid-edge: #22c55e;
+  --on-bid: #eafff0;
+  --bid-text: #0f5a2b;
   --bg: #f4f6f5;
   --text: #1d2a36; /* 13.5:1 on --bg */
   /* Secondary text: 5.3:1 on --bg, 5.8:1 on cards */
@@ -85,6 +93,72 @@
   --picked: rgb(167 139 250 / 0.16);
   --picked-text: #c4b5fd;
   color-scheme: dark;
+}
+
+/* The trading screen's green-screen theme (app/trading-page sets .retro-green on <html> while it's
+   open): light green to dark forest green, like the market list's heat. Light: forest text on pale
+   green. Dark: pale green text on a deep forest night. */
+:root.retro-green {
+  /* Bids and sells on the trading screen: sells a neon green, bids a darker green with a neon edge */
+  --sell: #39ff14;
+  --on-sell: #04140a;
+  --sell-text: #13873a;
+  --bid: #14532d;
+  --bid-edge: #22c55e;
+  --on-bid: #eafff0;
+  --bid-text: #0f5a2b;
+  --bg: #eef7ea;
+  --text: #0f2e1a;
+  --muted: #47664f;
+  --line: #c3dfbd;
+  --surface: #f8fcf6;
+  --accent: #2a7039;
+  --on-accent: #ffffff;
+  --up: #2a7039;
+  --down: #a3392c;
+  --logo: #123f22;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root.retro-green:not([data-theme='light']) {
+    --sell: #39ff14;
+    --on-sell: #04140a;
+    --sell-text: #39ff14;
+    --bid: #0f4a26;
+    --bid-edge: #39ff14;
+    --on-bid: #eafff0;
+    --bid-text: #22c55e;
+    --bg: #06140b;
+    --text: #d9f7cf;
+    --muted: #8fbf91;
+    --line: #1d4429;
+    --surface: #0c2213;
+    --accent: #8fd18a;
+    --on-accent: #06140b;
+    --up: #8fd18a;
+    --down: #f08a7a;
+    --logo: #4fa35a;
+  }
+}
+
+:root.retro-green[data-theme='dark'] {
+  --sell: #39ff14;
+  --on-sell: #04140a;
+  --sell-text: #39ff14;
+  --bid: #0f4a26;
+  --bid-edge: #39ff14;
+  --on-bid: #eafff0;
+  --bid-text: #22c55e;
+  --bg: #06140b;
+  --text: #d9f7cf;
+  --muted: #8fbf91;
+  --line: #1d4429;
+  --surface: #0c2213;
+  --accent: #8fd18a;
+  --on-accent: #06140b;
+  --up: #8fd18a;
+  --down: #f08a7a;
+  --logo: #4fa35a;
 }
 
 /* Keyboard focus: a ring in the accent colour on everything focusable. */

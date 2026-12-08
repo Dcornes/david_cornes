@@ -14,6 +14,9 @@ across them, the spread and whether it's crossed.
 """
 
 import asyncio
+import collections
+import concurrent.futures
+import dataclasses
 import logging
 import os
 import time
@@ -22,10 +25,10 @@ from datetime import datetime, timezone
 import httpx
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
-from prediction_markets import compare, kalshi, kalshi_ws, polymarket, polymarket_ws
+from prediction_markets import compare, extras, kalshi, kalshi_ws, polymarket_us as pm_us
 from pydantic import BaseModel
 
-from app import paper_trading
+from app import game_scores, live_orders, order_sender, order_store, paper_trading, polymarket_us, spread_history
 from app.streaming import QuoteBroadcaster, event_stream, price_changed, run_while_watched, sse
 
 log = logging.getLogger(__name__)
@@ -35,12 +38,34 @@ SAMPLE_SECONDS = 30  # quiet games get a chart point this often (charts join poi
 RESTART_SECONDS = 60  # if streaming fails altogether, start again this much later
 CHECK_SECONDS = 120  # how often to ask Kalshi whether a game is over (and look for games, when short)
 RECONNECT_SECONDS = (1, 30)  # a dropped websocket is retried after 1 s, doubling up to 30 s
-GAMES = 3  # shown at once, most traded first
+# Games shown at once, most traded first: 3 on the public site, all that match (up to 40) on a
+# local server, for the trading screen. PREDICTIONS_GAMES overrides.
+# The live site's public prediction page shows 3 games; the trading screen (local, or behind signing in) many more.
+GAMES = int(os.environ.get("PREDICTIONS_GAMES") or (3 if os.environ.get("RENDER") and not paper_trading.trading_page() else 80))
+# Kalshi games looked up on Polymarket per search, most traded first: every open one on a local server
+LOOKUPS = compare.MAX_LOOKUPS if os.environ.get("RENDER") and not paper_trading.trading_page() else 100
+EXPIRED_SECONDS = 24 * 60 * 60  # a finished game stays in the trading screen's list this long
 SIZE_STEP = 1000  # a bid or ask size change bigger than this (contracts) is sent, as well as price changes
 SEARCH_RETRY_SECONDS = 15 * 60  # with fewer than GAMES games, look for more this often
 FEES_SECONDS = 6 * 60 * 60  # how often to ask for Kalshi's fees (they rarely change)
 FEES_RETRY_SECONDS = 15 * 60  # ...and to try again after an error
 PLATFORMS = ("Kalshi", "Polymarket")
+EXTRAS_SECONDS = 600  # a game's (or Bitcoin's) list of extra markets older than this is listed again
+LISTINGS_PAUSE_SECONDS = 5  # between passes of keep_listings over the games on show (a local server: no need to spare it)
+BTC_LIST_SECONDS = 60  # Bitcoin's list is listed again sooner: its hourly strikes roll over every hour
+DOWN_SECONDS = 5  # a platform whose prices have been down this long has every working order cancelled
+EXTRAS_SETTLE_SECONDS = 1.0  # the extra markets' feeds restart once their set has stopped changing this long
+LAG_WARN_SECONDS = 0.5  # the event loop held up this long is logged (watch_lag)
+LISTING_GAP_SECONDS = 1.0  # between games listed in the background (Kalshi says 429 when asked too fast)
+LISTINGS_AT_ONCE = 1  # games' extra markets listed at the same time (see GameBroadcaster.list_pairs)
+LISTING_RETRIES = (1, 2, 4)  # seconds waited before trying a listing again (dropped, or told to slow down)
+MAX_EXTRAS = 120  # extra markets streamed at once (the latest picked, plus any with open orders; a local page)
+DEVIATION_SECONDS = 15 * 60  # a contract's spread deviation is worked out at most this often
+MAX_DEVIATIONS = 60  # contracts whose deviation is worked out per request (most traded first)
+MIN_POINTS = 20  # chart points a deviation needs to be suggested
+TRADED_SUGGESTIONS = 12  # the most traded markets added to the suggested pool, beside the ones that moved most
+PER_KIND = 3  # suggestions from one game's (or Bitcoin hour's) markets of one kind
+MATCH_DEPTH = 50  # order book levels per side that paper orders can walk
 
 
 def size(value: str | None) -> float:
@@ -67,20 +92,339 @@ class GameBroadcaster(QuoteBroadcaster):
         self.finished: set[str] = set()
         self.kalshi_rates: dict[str, float | None] = {}  # series -> taker fee rate, once known
         self.paper = paper_trading.PaperTrader()  # paper orders on the spread books (local only)
+        self.scores = game_scores.Scores()  # the games' live scores, from Kalshi (local only)
+        # symbol -> platform -> its live order book (from the websockets; none while polling Kalshi)
+        self.books: dict[str, dict[str, object]] = {}
+        self.live_on = False  # the trading screen's Live switch: new orders are live (app/live_orders.py)
+        self._sending: set[asyncio.Task] = set()  # live fills' legs on their way to the platforms
+        self._balances: asyncio.Task | None = None  # a balance read under way (see refresh_balances)
+        self._balances_again = False  # and whether another is wanted after it
+        # Each platform's real account balance, read when an order is sent to it (see refresh_balances)
+        self.exchange_balances: dict[str, dict] = {}
+        # Extra markets on both platforms (spreads, totals, props, Bitcoin; prediction_markets/extras.py):
+        # the ones listed so far by symbol, each group's list (when read, pairs), and the ones streamed
+        self.known_pairs: dict[str, extras.Pair] = {}
+        self.pair_lists: dict[str, tuple[float, list[extras.Pair]]] = {}
+        self.extras: dict[str, extras.Pair] = {}
+        self.extras_changed = asyncio.Event()
+        # Platforms whose prices have dropped: the wait before their orders are cancelled (see platform_down)
+        self._down: dict[str, asyncio.Task] = {}
+        self.alert: dict | None = None  # the latest platform-down alert, for screens opened since
+        # Games that finished in the last day: (when, the game, its final score), newest first
+        self.expired: list[tuple[float, compare.Matchup, dict | None]] = []
+        self.finished_tickers: set[str] = set()  # Kalshi markets seen finished: not streamed again
+        self._listing: dict[str, asyncio.Lock] = {}  # a lock per game being listed (see list_pairs)
+        self._listings = asyncio.Semaphore(LISTINGS_AT_ONCE)
+        self._list_client: httpx.AsyncClient | None = None  # keep_listings's, for lists listed again in the background
+        self._refreshing: set[str] = set()
 
     def publish(self, snapshot: dict) -> None:
         """Publish a contract's new prices, and fill any paper orders they reach."""
         super().publish(snapshot)
         symbol = snapshot["symbol"]
-        if paper_trading.enabled() and self.paper.has_open(symbol) and self.paper.match(snapshot, self.fee_rates(symbol)):
+        if paper_trading.enabled() and self.paper.has_open(symbol):
+            self.match(symbol, snapshot)
+
+    def match(self, symbol: str, snapshot: dict) -> list[dict]:
+        """Fill the open orders a contract's prices reach: save the fills, send live ones' legs."""
+        ticker = self.instruments().get(symbol, {}).get("Kalshi")
+        fills = self.paper.match(snapshot, self.fee_rates(symbol), self.depth(symbol, MATCH_DEPTH), ticker)
+        if fills:
+            instruments = self.instruments()
+            for fill in fills:  # live legs go to the order sender's thread first, before anything else
+                if fill.get("live"):
+                    sending = order_sender.SENDER.send_fill(fill, instruments, kalshi_key())
+                    task = asyncio.get_running_loop().create_task(self.send_live(fill, sending, instruments))
+                    self._sending.add(task)
+                    task.add_done_callback(self._sending.discard)
+            self.save_fills(fills)
             self.publish_paper()
+        return fills
+
+    async def send_live(self, fill: dict, sending: concurrent.futures.Future, instruments: dict) -> None:
+        """Wait for the order sender (app/order_sender.py) to send a live fill's legs, then save
+        and show what the platforms answered."""
+        try:
+            order_sender.apply_legs(fill, await asyncio.wrap_future(sending))
+        except Exception as error:
+            log.error("Sending trade %s failed", fill["trade_id"], exc_info=error)
+            for leg in fill["legs"]:
+                if leg.get("status") == "sending":
+                    leg.update(live_orders.failed(f"{error.__class__.__name__}: {error}", status="unknown"))
+        finally:
+            stopped = self.paper.confirmed(fill)  # a reload order's next clip, or its end if a leg didn't fill
+            if stopped:
+                log.warning("Reload order %s stopped: a leg of trade %s didn't fill", stopped.id, fill["trade_id"])
+                order_store.save([stopped])
+            order_store.save([], [fill], instruments)
+            if any(leg["platform"] == "Kalshi" and leg.get("status") != "not_sent" for leg in fill["legs"]):
+                await self.refresh_balances()  # an order went to Kalshi: its balance has changed
+            self.publish_paper()
+
+    def polymarket_balance(self, balance: dict) -> None:
+        """Polymarket US pushed the account's balance (app/polymarket_us.py)."""
+        self.exchange_balances["Polymarket"] = {**balance, "portfolio_value": None,
+                                                "at": int(time.time() * 1000), "error": None}
+        self.publish_paper()
+
+    def polymarket_balance_lost(self, message: str) -> None:
+        """Its websocket dropped: keep the last balance, say why it may be stale."""
+        last = self.exchange_balances.get("Polymarket") or {"available": None, "portfolio_value": None, "at": None}
+        self.exchange_balances["Polymarket"] = {**last, "error": f"Reconnecting ({message})"}
+        self.publish_paper()
+
+    async def refresh_balances(self, polymarket: bool = False) -> None:
+        """Read the real Kalshi account's available balance over REST (it has no balance
+        websocket). Polymarket US pushes its own over a websocket (see keep_orders); it's read over
+        REST too when it isn't known yet, or when `polymarket` asks for it (live trading turned on).
+        Kalshi allows one balance read a second: asked again while a read is under way (a burst of
+        fills), one more read follows it rather than one each. Sent by the order sender's thread,
+        which keeps its connections to the exchanges warm."""
+        if polymarket:
+            await self._read_balances(polymarket=True)
+            return
+        if self._balances and not self._balances.done():
+            self._balances_again = True
+            return await asyncio.shield(self._balances)
+        self._balances = asyncio.get_running_loop().create_task(self._read_balances_until_current())
+        await asyncio.shield(self._balances)
+
+    async def _read_balances_until_current(self) -> None:
+        await self._read_balances()
+        while self._balances_again:
+            self._balances_again = False
+            await self._read_balances()
+
+    async def _read_balances(self, polymarket: bool = False) -> None:
+        key = kalshi_key()
+        if key is not None:
+            self.exchange_balances["Kalshi"] = await order_sender.SENDER.run(
+                lambda client: live_orders.kalshi_balance(key, client))
+        signer = polymarket_us.key()
+        if signer is not None and (polymarket or "Polymarket" not in self.exchange_balances):
+            # the websocket may send nothing at first
+            found = await order_sender.SENDER.run(lambda client: polymarket_us.read_balance(signer, client))
+            if found:
+                self.polymarket_balance(found)
+
+    def save_fills(self, fills: list[dict]) -> None:
+        """Save new fills and their orders to the database (see app/order_store.py)."""
+        orders = [o for o in (self.paper.order(i) for i in dict.fromkeys(f["order_id"] for f in fills)) if o]
+        order_store.save(orders, fills, self.instruments())
+
+    def live_status(self) -> dict:
+        status = live_orders.status(self.live_on, kalshi_key())
+        self.live_on = status["on"]
+        return status
+
+    def paper_state(self) -> dict:
+        return self.paper.state() | {"live": self.live_status(), "exchange_balances": self.exchange_balances}
+
+    def cancel(self, orders: list[paper_trading.Order]) -> None:
+        """Save and show cancelled orders."""
+        if orders:
+            order_store.save(orders)
+            self.publish_paper()
+
+    def instruments(self) -> dict[str, dict[str, str | None]]:
+        """Each contract's market on each platform: Kalshi's ticker and Polymarket's token."""
+        found = {p.symbol: {"Kalshi": p.kalshi_ticker, "Polymarket": p.polymarket_market,
+                            "polymarket_is_yes": p.polymarket_is_yes} for p in self.extras.values()}
+        return found | {compare.symbol(m): {"Kalshi": m.kalshi.tickers.get(m.kalshi.away),
+                                            "Polymarket": m.polymarket.market,
+                                            # whether the shown team is the Polymarket US market's YES
+                                            "polymarket_is_yes": m.polymarket.long == m.kalshi.away} for m in self.matchups}
+
+    async def list_pairs(self, client: httpx.AsyncClient, group: str) -> list[extras.Pair]:
+        """A game's extra markets on both platforms (group: its Kalshi event ticker), or Bitcoin's
+        (group BTC). Kept ready by keep_listings, so this answers at once from what's kept; a list
+        older than EXTRAS_SECONDS is listed again in the background meanwhile. Only a group that
+        hasn't been listed yet waits for it (see refresh_pairs)."""
+        known = self.pair_lists.get(group)
+        if known is None:
+            return await self.refresh_pairs(client, group)
+        if time.monotonic() - known[0] >= list_seconds(group) and self._list_client and group not in self._refreshing:
+            self._refreshing.add(group)
+            task = asyncio.get_running_loop().create_task(self._refresh_quietly(group))
+            task.add_done_callback(lambda _: self._refreshing.discard(group))
+        return known[1]
+
+    async def _refresh_quietly(self, group: str) -> None:
+        try:
+            await self.refresh_pairs(self._list_client, group)
+        except Exception as error:  # the old list stays; the next ask or pass tries again
+            log.info("Couldn't list %s's markets again (%s)", group, describe(error))
+
+    async def refresh_pairs(self, client: httpx.AsyncClient, group: str, fresh: float | None = None) -> list[extras.Pair]:
+        """List a group's extra markets on both platforms now (unless listed in the last `fresh`
+        seconds), and keep them. One game at a time (ticking a whole league asks for all of its
+        games: the platforms refuse many at once), each once (asked again while it's being listed,
+        it waits for that), and tried again if a connection drops or a platform says to slow down
+        (HTTP 429), after a pause that grows."""
+        lock = self._listing.setdefault(group, asyncio.Lock())
+        async with lock, self._listings:
+            known = self.pair_lists.get(group)
+            if known and time.monotonic() - known[0] < (list_seconds(group) if fresh is None else fresh):
+                return known[1]
+            for wait in (*LISTING_RETRIES, None):
+                try:
+                    return await self._list_pairs(client, group)
+                except (httpx.TransportError, httpx.HTTPStatusError) as error:
+                    retry = isinstance(error, httpx.TransportError) or error.response.status_code == 429
+                    if wait is None or not retry:
+                        raise
+                    if isinstance(error, httpx.HTTPStatusError):
+                        after = error.response.headers.get("retry-after", "")
+                        wait = max(wait, min(float(after), 10)) if after.replace(".", "", 1).isdigit() else wait
+                    log.info("Listing %s's markets failed (%s); trying again in %gs", group, describe(error), wait)
+                    await asyncio.sleep(wait)
+            raise AssertionError("unreachable")
+
+    async def _list_pairs(self, client: httpx.AsyncClient, group: str) -> list[extras.Pair]:
+        if group == extras.BTC_GROUP:
+            pairs = await extras.btc_pairs(client)
+        else:
+            matchup = next((m for m in self.matchups if m.kalshi.event_ticker == group), None)
+            expired = matchup is None and self.expired_matchup(group)
+            matchup = matchup or expired or None
+            if matchup is None:
+                raise LookupError("That game isn't on show")
+            k, p = matchup.kalshi, matchup.polymarket
+            league = next((name for name in extras.SERIES if k.series == f"KX{name}GAME"), "")
+            pairs = await extras.game_pairs(client, league, k.event_ticker, k.away, k.home, p.slug, p.url, p.start,
+                                            closed=bool(expired))
+        if group != extras.BTC_GROUP and matchup not in self.matchups:
+            pairs = [dataclasses.replace(pair, kind=pair.kind, expired=True) for pair in pairs]
+        self.pair_lists[group] = (time.monotonic(), pairs)
+        self.known_pairs.update({pair.symbol: pair for pair in pairs})
+        return pairs
+
+    async def keep_listings(self, client: httpx.AsyncClient, pause: float = LISTINGS_PAUSE_SECONDS) -> None:
+        """Keep every game on show's extra markets (and Bitcoin's) listed on both platforms, so the
+        trading screen and spray table have them at once: Bitcoin first, then a game at a time,
+        most traded first, each listed again once it's old (list_seconds). Until cancelled."""
+        self._list_client = client
+        try:
+            while True:
+                groups = [m.kalshi.event_ticker for m in sorted(self.matchups, key=lambda m: m.kalshi.volume, reverse=True)]
+                for group in [extras.BTC_GROUP, *groups]:
+                    if group in self._refreshing:
+                        continue
+                    before = self.pair_lists.get(group, (None,))[0]
+                    try:
+                        await self.refresh_pairs(client, group)
+                    except LookupError:
+                        pass  # no longer on show
+                    except (httpx.HTTPError, KeyError, ValueError) as error:
+                        log.info("Couldn't list %s's markets (%s); trying again next pass", group, describe(error))
+                    if self.pair_lists.get(group, (None,))[0] != before:  # listed now, not served from the cache
+                        await asyncio.sleep(LISTING_GAP_SECONDS)  # leave Kalshi's rate limit room for everything else
+                await asyncio.sleep(pause)
+        finally:
+            self._list_client = None
+
+    def flipped(self, matchup: compare.Matchup) -> extras.Pair:
+        """A game turned around: the other (home) team's "wins" contract, as an extra market. Kalshi
+        has a market for each team; on Polymarket US it's the same market from its other side."""
+        k, p = matchup.kalshi, matchup.polymarket
+        info = compare.game_info(matchup, self.kalshi_rates)
+        return extras.Pair(
+            symbol=f"{p.names[k.home]} win", group=k.event_ticker, kind="Winner", title=p.title,
+            kalshi_series=k.series, kalshi_ticker=k.tickers[k.home], polymarket_market=p.market,
+            polymarket_is_yes=p.long == k.home, volume=k.volume, start=p.start,
+            links=(("Kalshi", k.url), ("Polymarket", p.url)),
+            kalshi_rate=info["fees"]["Kalshi"], polymarket_rate=info["fees"]["Polymarket"])
+
+    def watch(self, pair: extras.Pair) -> None:
+        """Stream an extra market (picked on the trading screen), dropping the oldest picked
+        beyond MAX_EXTRAS that have no open orders or contracts held."""
+        if pair.symbol in self.extras:
+            return
+        self.extras[pair.symbol] = pair
+        for symbol in list(self.extras):
+            if len(self.extras) <= MAX_EXTRAS:
+                break
+            if symbol != pair.symbol and not self.paper.needs_prices(symbol):
+                self.unwatch(symbol)
+        self.extras_changed.set()
+        self.publish_extras()
+
+    def unwatch(self, symbol: str) -> None:
+        if self.extras.pop(symbol, None):
+            self.remove(symbol)
+            self.extras_changed.set()
+
+    def extra_infos(self) -> list[dict]:
+        return [pair.info() for pair in self.extras.values()]
+
+    def publish_extras(self) -> None:
+        self._broadcast(sse(self.extra_infos(), event="extras"))
+
+    async def watch_order_extras(self, client: httpx.AsyncClient) -> None:
+        """Stream the extra markets that open orders are on, or that contracts are still held of (so
+        the P/L can value them), e.g. read back after a restart: once their game is on show (or for
+        Bitcoin, at once)."""
+        on_show = {compare.symbol(m) for m in self.matchups} | set(self.extras)
+        for symbol, ticker in self.paper.priced_markets():
+            if symbol in on_show or (ticker and ticker in self.finished_tickers):
+                continue
+            pair = self.known_pairs.get(symbol)
+            # a flipped game: the home team's market of a game on show
+            home = ticker and next((m for m in self.matchups if m.kalshi.tickers.get(m.kalshi.home) == ticker), None)
+            if pair is None and home:
+                pair = self.flipped(home)
+                self.known_pairs[pair.symbol] = pair
+            if pair is None:
+                group = self.group_of(symbol, ticker)
+                if group is None:
+                    continue
+                try:
+                    await self.list_pairs(client, group)
+                except (httpx.HTTPError, LookupError, KeyError, ValueError) as error:
+                    log.warning("Couldn't list %s's markets (%s)", group, describe(error))
+                    continue
+                pair = self.known_pairs.get(symbol)
+            if pair:
+                self.watch(pair)
+                on_show.add(pair.symbol)
+
+    def group_of(self, symbol: str, ticker: str | None) -> str | None:
+        """The game on show (its Kalshi event ticker) an extra market belongs to, or Bitcoin's group:
+        from its Kalshi market, or else from its name ("DAL@SEA SEA -6.5" is a DAL@SEA market)."""
+        if (ticker or "").startswith(extras.BTC_SERIES) or symbol.startswith("BTC "):
+            return extras.BTC_GROUP
+        if ticker and "-" in ticker:
+            game = ticker.split("-")[1]
+            found = next((m.kalshi.event_ticker for m in self.matchups if m.kalshi.event_ticker.endswith("-" + game)), None)
+            if found:
+                return found
+        return next((m.kalshi.event_ticker for m in self.matchups
+                     if symbol.startswith(f"{m.kalshi.away}@{m.kalshi.home} ")), None)
+
+    def depth(self, symbol: str, count: int) -> dict[str, dict[str, list]]:
+        """Each platform's best `count` bids and asks for a contract: from its live order book, or
+        just the best prices when there isn't one (Kalshi without an API key)."""
+        snapshot = self.latest.get(symbol)
+        if not snapshot:
+            return {}
+        depth = paper_trading.top_depth(snapshot)
+        for platform, book in self.books.get(symbol, {}).items():
+            if platform in depth:
+                depth[platform] = book.depth(count)
+        return depth
+
+    def matchup(self, symbol: str) -> compare.Matchup | None:
+        return next((m for m in self.matchups if compare.symbol(m) == symbol), None)
 
     def fee_rates(self, symbol: str) -> dict[str, float | None]:
         """Each platform's taker fee rate for a contract on show (empty if it isn't)."""
+        pair = self.extras.get(symbol)
+        if pair:
+            return {"Kalshi": pair.kalshi_rate, "Polymarket": pair.polymarket_rate}
         return next((g["fees"] for g in self.games() if g["symbol"] == symbol), {})
 
     def publish_paper(self) -> None:
-        self._broadcast(sse(self.paper.state(), event="paper"))
+        self._broadcast(sse(self.paper_state(), event="paper"))
 
     def record_history(self, snapshot: dict) -> None:
         """Only with both platforms' prices: without one (e.g. it's reconnecting), the best bid
@@ -89,50 +433,180 @@ class GameBroadcaster(QuoteBroadcaster):
             super().record_history(snapshot)
 
     def games(self) -> list[dict]:
-        return [compare.game_info(m, self.kalshi_rates) for m in self.matchups]
+        """The games on show, each with its Kalshi volume (contracts traded) for the trading
+        screen's market list, which is ordered and coloured by it."""
+        return [compare.game_info(m, self.kalshi_rates) | {"volume": m.kalshi.volume} for m in self.matchups]
 
     def finish_games(self, status: dict[str, dict[str, dict]]) -> bool:
         """Drop the games Kalshi has stopped trading (status: its prices()). True if any were."""
         over = [m for m in self.matchups if kalshi.game_over(status.get(m.kalshi.event_ticker, {}))]
         for m in over:
             log.info("%s is over; looking for the next game", m.kalshi.title)
+            self.expired.insert(0, (time.time(), m, self.scores.latest.get(compare.symbol(m))))
             self.finished.add(m.kalshi.event_ticker)
             self.matchups.remove(m)
-            self.remove(compare.symbol(m))
+            self.remove(compare.symbol(m), m.kalshi.tickers.get(m.kalshi.away))
+        if over:
+            self.publish_expired()
         return bool(over)
+
+    @staticmethod
+    def expired_symbol(matchup: compare.Matchup) -> str:
+        """A finished game's contract, dated so it can't be taken for the team's next game."""
+        day = matchup.kalshi.day
+        return f"{compare.symbol(matchup)} · {day:%b} {day.day}"
+
+    def expired_games(self) -> list[dict]:
+        """The games that finished in the last day, for the trading screen's Expired events."""
+        cutoff = time.time() - EXPIRED_SECONDS
+        self.expired = [e for e in self.expired if e[0] >= cutoff]
+        return [compare.game_info(m, self.kalshi_rates) | {
+            "symbol": self.expired_symbol(m), "volume": m.kalshi.volume, "expired": True, "score": score,
+            "expired_at": datetime.fromtimestamp(at, timezone.utc).isoformat()} for at, m, score in self.expired]
+
+    def expired_matchup(self, symbol_or_group: str) -> compare.Matchup | None:
+        """A finished game by its dated symbol or its Kalshi event ticker."""
+        return next((m for _, m, _ in self.expired
+                     if symbol_or_group in (self.expired_symbol(m), m.kalshi.event_ticker)), None)
+
+    def publish_expired(self) -> None:
+        if paper_trading.enabled():
+            self._broadcast(sse(self.expired_games(), event="expired"))
 
     async def find_games(self, client: httpx.AsyncClient) -> bool:
         """Fill the empty places with the most traded games. True if any were found."""
         skip = frozenset(self.finished | {m.kalshi.event_ticker for m in self.matchups})
         taken = frozenset(compare.symbol(m) for m in self.matchups)
         try:
-            found = await compare.find_matchups(client, GAMES - len(self.matchups), skip=skip, taken=taken)
+            found = await compare.find_matchups(client, GAMES - len(self.matchups), skip=skip, taken=taken, lookups=LOOKUPS,
+                                                wanted=self.wanted_games())
         except httpx.HTTPError:
             log.exception("Couldn't look for games; trying again in %ds", SEARCH_RETRY_SECONDS)
             return False
         self.matchups += found
         return bool(found)
 
+    def wanted_games(self) -> frozenset[str]:
+        """The games that orders are working on or contracts are held of, so they're always looked
+        up (even all but decided): by their code in a Kalshi market ("26DEC07DALSEA"), or for a
+        held market whose order is gone, its name's game ("DAL@SEA")."""
+        if not paper_trading.enabled():
+            return frozenset()
+        wanted = set()
+        for symbol, ticker in self.paper.priced_markets():
+            if ticker and "-" in ticker:
+                wanted.add(ticker.split("-")[1])
+            elif "@" in symbol.split(" ")[0]:
+                wanted.add(symbol.split(" ")[0])
+        return frozenset(wanted)
+
     def publish_games(self) -> None:
         self._broadcast(sse(self.games(), event="games"))
 
+    def platform_down(self, platform: str, message: str) -> None:
+        """A platform's prices stopped (its websocket or API failed). If they aren't back within
+        DOWN_SECONDS, every working order (paper and live) is cancelled and the screens are alerted:
+        one leg of a fill could otherwise go to a platform that isn't answering, at stale prices."""
+        if not paper_trading.enabled() or platform in self._down:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._down[platform] = loop.create_task(self._cancel_if_still_down(platform, message))
+
+    def platform_up(self, platform: str) -> None:
+        task = self._down.pop(platform, None)
+        if task:
+            task.cancel()
+
+    async def _cancel_if_still_down(self, platform: str, message: str) -> None:
+        await asyncio.sleep(DOWN_SECONDS)
+        self._down.pop(platform, None)
+        cancelled = self.paper.cancel_all("platform down")
+        log.warning("%s has been down for %ds (%s); cancelled %d working orders", platform, DOWN_SECONDS, message, len(cancelled))
+        self.cancel(cancelled)
+        self.alert = {"platform": platform, "message": message, "cancelled": len(cancelled),
+                      "at": datetime.now(timezone.utc).isoformat()}
+        self._broadcast(sse(self.alert, event="alert"))
+
     def initial_messages(self) -> list[str]:
-        paper = [sse(self.paper.state(), event="paper")] if paper_trading.enabled() else []
+        paper = [sse(self.paper_state(), event="paper"), sse(self.scores.latest, event="scores"),
+                 sse(self.extra_infos(), event="extras")] if paper_trading.enabled() else []
+        if paper:
+            paper.append(sse(self.expired_games(), event="expired"))
+        if paper and self.alert:
+            paper.append(sse(self.alert, event="alert"))
         return [sse(self.games(), event="games"), *paper] + super().initial_messages()
 
-    def remove(self, symbol: str) -> None:
-        """Forget a symbol (its game is over), so new viewers aren't sent it and the team's next
-        game starts afresh."""
+    def score_games(self) -> list[dict]:
+        """The games on show, for their live scores (see app/game_scores.py)."""
+        return [{"symbol": compare.symbol(m), "event_ticker": m.kalshi.event_ticker, "away": m.kalshi.away,
+                 "home": m.kalshi.home, "start": m.polymarket.start} for m in self.matchups]
+
+    async def keep_scores(self, client: httpx.AsyncClient) -> None:
+        """Read the games' live scores and send them to the screens: often while a game is on,
+        rarely otherwise. Until cancelled."""
+        while True:
+            games = self.score_games()
+            try:
+                await self.scores.read(client, games)
+                self._broadcast(sse(self.scores.latest, event="scores"))
+            except (httpx.HTTPError, ValueError, KeyError) as error:
+                log.warning("Couldn't read the live scores (%s)", describe(error))
+            # soon again while a game is on, or games are still being found or looked up
+            soon = self.scores.any_on(games) or not games or any(g["event_ticker"] not in self.scores.milestones for g in games)
+            await asyncio.sleep(game_scores.LIVE_SECONDS if soon else game_scores.IDLE_SECONDS)
+
+    def remove(self, symbol: str, ticker: str | None = None) -> None:
+        """Forget a symbol (its game, Kalshi market `ticker`, is over), so new viewers aren't sent
+        it and the team's next game starts afresh. Its open orders are cancelled."""
         handle = self._scheduled.pop(symbol, None)
         if handle:
             handle.cancel()
-        for prices in (self.latest, self.sent, self._last_sent):
+        for prices in (self.latest, self.sent, self._last_sent, self.books):
             prices.pop(symbol, None)
         self.crosses.forget(symbol)
         if self.history:
             self.history.forget(symbol)
-        if self.paper.expire(symbol):
+        self.cancel(self.paper.cancel_game(symbol, ticker))
+
+    async def restore_orders(self) -> None:
+        """Read back the saved orders and fills (a local server with a database), so working orders,
+        fills and the accounts carry on from before a restart."""
+        try:
+            loaded = await asyncio.to_thread(order_store.load)
+        except Exception:
+            log.exception("Couldn't read back the saved orders; starting without them")
+            return
+        if loaded:
+            self.paper.restore(*loaded)
+            log.info("Read back %d open orders and %d fills", len(self.paper.open_orders()), len(loaded[1]))
             self.publish_paper()
+            order_store.warm_order_ids()  # ids ready, so the first order needn't wait on the database
+
+    async def cancel_finished_orders(self, client: httpx.AsyncClient) -> None:
+        """Cancel open orders on games that are over but not on show (e.g. ones read back after a
+        restart): their Kalshi markets have stopped trading."""
+        on_show = {t for m in self.matchups if (t := m.kalshi.tickers.get(m.kalshi.away))}
+        tickers = sorted({o.ticker for o in self.paper.open_orders() if o.ticker and o.ticker not in on_show}
+                         | {p.kalshi_ticker for p in self.extras.values()})
+        if not tickers:
+            return
+        try:
+            response = await client.get(f"{kalshi.API}/markets", params={"tickers": ",".join(tickers), "limit": len(tickers)})
+            response.raise_for_status()
+            markets = response.json().get("markets", [])
+        except (httpx.HTTPError, ValueError) as error:
+            log.warning("Couldn't check whether orders' games are over (%s)", describe(error))
+            return
+        for market in markets:
+            if market.get("status") in kalshi.FINISHED:
+                self.finished_tickers.add(market.get("ticker"))
+                self.cancel(self.paper.cancel_all("game over", ticker=market.get("ticker")))
+                for pair in [p for p in self.extras.values() if p.kalshi_ticker == market.get("ticker")]:
+                    self.unwatch(pair.symbol)
+                    self.publish_extras()
 
 
 broadcaster = GameBroadcaster()
@@ -152,6 +626,10 @@ class FeedHealth:
 
     def set(self, name: str, state: str, message: str = "") -> None:
         current = self.states[name]
+        if state == "reconnecting":
+            self.source.platform_down(name, message)
+        elif state == "live":
+            self.source.platform_up(name)
         if (current["state"], current["message"]) != (state, message):
             self.states[name] = self._entry(name, state, message)
             self.source.publish_status(list(self.states.values()))
@@ -165,8 +643,8 @@ class GameFeeds:
         self.source, self.health, self.client, self.key = source, health, client, key
         self.matchups = matchups
         self.quotes: dict[str, dict[str, dict]] = {name: {} for name in PLATFORMS}  # platform -> game id -> quote
-        self.by_market = {m.kalshi.tickers[m.kalshi.away]: m for m in matchups}
-        self.by_token = {m.polymarket.tokens[m.kalshi.away]: m for m in matchups}
+        self.by_market = {m.kalshi.tickers[m.kalshi.away]: m for m in matchups}  # Kalshi ticker -> game
+        self.by_slug = {m.polymarket.market: m for m in matchups}  # Polymarket US market slug -> game
 
     def update(self, platform: str, matchup: compare.Matchup, quote: dict) -> None:
         """A platform's new quote for a game: publish the game's comparison."""
@@ -174,6 +652,8 @@ class GameFeeds:
             return  # it's over; these feeds are about to be replaced
         self.health.set(platform, "live")
         self.quotes[platform][matchup.kalshi.event_ticker] = quote
+        if "book" in quote:
+            self.source.books.setdefault(compare.symbol(matchup), {})[platform] = quote["book"]
         self.publish(matchup)
 
     def lost(self, platform: str, message: str) -> None:
@@ -181,6 +661,8 @@ class GameFeeds:
         other's new ones (which could look crossed), until it's back."""
         self.health.set(platform, "reconnecting", message)
         had, self.quotes[platform] = self.quotes[platform], {}
+        for books in self.source.books.values():
+            books.pop(platform, None)
         for matchup in self.matchups:
             if matchup.kalshi.event_ticker in had and matchup in self.source.matchups:
                 self.publish(matchup)
@@ -206,9 +688,26 @@ class GameFeeds:
         await self.keep_connected("Kalshi", lambda: kalshi_ws.stream(
             self.key, list(self.by_market), lambda ticker, q: self.update("Kalshi", self.by_market[ticker], q)))
 
+    def polymarket_book(self, market: str, book: pm_us.MarketBook) -> None:
+        """A Polymarket US market's new book: the shown team's quote (its YES, or the mirror)."""
+        matchup = self.by_slug.get(market)
+        if matchup:
+            view = pm_us.TeamBook(book, matchup.polymarket.long == matchup.kalshi.away)
+            self.update("Polymarket", matchup, {**view.quote(), "book": view})
+
     async def polymarket(self) -> None:
-        await self.keep_connected("Polymarket", lambda: polymarket_ws.stream(
-            list(self.by_token), lambda token, q: self.update("Polymarket", self.by_token[token], q)))
+        """Polymarket US's books: streamed with its API key (its market websocket needs one),
+        otherwise polled from its public REST book."""
+        key = polymarket_us.key()
+        if key is not None:
+            await self.keep_connected("Polymarket", lambda: pm_us.stream(key, list(self.by_slug), self.polymarket_book))
+        while True:
+            try:
+                for market in self.by_slug:
+                    self.polymarket_book(market, await pm_us.book(self.client, market))
+            except (httpx.HTTPError, KeyError, ValueError) as error:
+                self.lost("Polymarket", f"{error.__class__.__name__}; retrying")
+            await asyncio.sleep(POLL_SECONDS)
 
     async def keep_connected(self, platform: str, connect) -> None:
         """Run a websocket stream, reconnecting with growing waits whenever it drops."""
@@ -229,6 +728,105 @@ class GameFeeds:
 
     async def run(self) -> None:
         await asyncio.gather(self.kalshi(), self.polymarket())
+
+
+class ExtraFeeds:
+    """Both platforms' live quotes for the extra markets being streamed (spreads, totals, props,
+    Bitcoin), on their own connections so picking one doesn't restart the games' feeds."""
+
+    def __init__(self, source: GameBroadcaster, pairs: list[extras.Pair], client: httpx.AsyncClient,
+                 key: kalshi_ws.KalshiKey | None) -> None:
+        self.source, self.client, self.key = source, client, key
+        self.pairs = pairs
+        self.quotes: dict[str, dict[str, dict]] = {name: {} for name in PLATFORMS}  # platform -> symbol -> quote
+        self.by_ticker = {p.kalshi_ticker: p for p in pairs}
+        self.by_slug: dict[str, list[extras.Pair]] = {}
+        for pair in pairs:
+            self.by_slug.setdefault(pair.polymarket_market, []).append(pair)
+
+    def update(self, platform: str, pair: extras.Pair, quote: dict) -> None:
+        if pair.symbol not in self.source.extras:
+            return
+        self.source.platform_up(platform)
+        self.quotes[platform][pair.symbol] = quote
+        if "book" in quote:
+            self.source.books.setdefault(pair.symbol, {})[platform] = quote["book"]
+        self.publish(pair)
+
+    def lost(self, platform: str, message: str) -> None:
+        log.warning("%s (extra markets): %s", platform, message)
+        self.source.platform_down(platform, message)
+        had, self.quotes[platform] = self.quotes[platform], {}
+        for pair in self.pairs:
+            self.source.books.get(pair.symbol, {}).pop(platform, None)
+            if pair.symbol in had and pair.symbol in self.source.extras:
+                self.publish(pair)
+
+    def publish(self, pair: extras.Pair) -> None:
+        quotes = {name: q[pair.symbol] for name, q in self.quotes.items() if pair.symbol in q}
+        self.source.publish(compare.best_quotes(pair.symbol, quotes, datetime.now(timezone.utc).isoformat()))
+
+    async def kalshi(self) -> None:
+        if self.key is None:  # no API key: poll the REST API
+            while True:
+                try:
+                    response = await self.client.get(f"{kalshi.API}/markets", params={"tickers": ",".join(self.by_ticker), "limit": len(self.by_ticker)})
+                    response.raise_for_status()
+                    for market in response.json().get("markets", []):
+                        pair = self.by_ticker.get(market.get("ticker"))
+                        if pair:
+                            self.update("Kalshi", pair, kalshi.quote(market))
+                except (httpx.HTTPError, KeyError, ValueError) as error:
+                    self.lost("Kalshi", f"{error.__class__.__name__}; retrying")
+                await asyncio.sleep(POLL_SECONDS)
+        await self.keep_connected("Kalshi", lambda: kalshi_ws.stream(
+            self.key, list(self.by_ticker), lambda ticker, q: self.update("Kalshi", self.by_ticker[ticker], q)))
+
+    def polymarket_book(self, market: str, book: pm_us.MarketBook) -> None:
+        for pair in self.by_slug.get(market, []):
+            view = pm_us.TeamBook(book, pair.polymarket_is_yes)
+            self.update("Polymarket", pair, {**view.quote(), "book": view})
+
+    async def polymarket(self) -> None:
+        key = polymarket_us.key()
+        if key is not None:
+            await self.keep_connected("Polymarket", lambda: pm_us.stream(key, list(self.by_slug), self.polymarket_book))
+        while True:
+            try:
+                for market in self.by_slug:
+                    self.polymarket_book(market, await pm_us.book(self.client, market))
+            except (httpx.HTTPError, KeyError, ValueError) as error:
+                self.lost("Polymarket", f"{error.__class__.__name__}; retrying")
+            await asyncio.sleep(POLL_SECONDS)
+
+    keep_connected = GameFeeds.keep_connected
+
+    async def run(self) -> None:
+        await asyncio.gather(self.kalshi(), self.polymarket())
+
+
+async def stream_extras(source: GameBroadcaster, client: httpx.AsyncClient) -> None:
+    """Stream the extra markets picked on the trading screen, restarting the feeds whenever the set
+    changes: once the changes have stopped for EXTRAS_SETTLE_SECONDS, so ticking many markets (a
+    whole game, or Bitcoin's strikes) reconnects once, not once a market. Until cancelled."""
+    feeds: asyncio.Task | None = None
+    try:
+        while True:
+            await source.extras_changed.wait()
+            source.extras_changed.clear()
+            while True:  # wait for the ticks to settle
+                await asyncio.sleep(EXTRAS_SETTLE_SECONDS)
+                if not source.extras_changed.is_set():
+                    break
+                source.extras_changed.clear()
+            if feeds:
+                feeds.cancel()
+                await asyncio.gather(feeds, return_exceptions=True)
+            pairs = list(source.extras.values())
+            feeds = asyncio.create_task(ExtraFeeds(source, pairs, client, kalshi_key()).run()) if pairs else None
+    finally:
+        if feeds:
+            feeds.cancel()
 
 
 def kalshi_key() -> kalshi_ws.KalshiKey | None:
@@ -312,6 +910,52 @@ async def run_prices(source: GameBroadcaster = broadcaster, check: float = CHECK
             await asyncio.gather(*running, return_exceptions=True)
 
 
+async def keep_orders(source: GameBroadcaster = broadcaster, every: float = CHECK_SECONDS) -> None:
+    """The trading screen's orders on a local server: read back the saved ones, then every `every`
+    seconds cancel open orders on games that are over but not on show. Until cancelled."""
+    if not paper_trading.enabled():
+        return
+    await source.restore_orders()
+    await source.refresh_balances()  # once at the start, so Kalshi's isn't blank until an order is sent
+    source.publish_paper()
+    # Polymarket US's balance, as it pushes it (only with its API key)
+    balance = asyncio.create_task(polymarket_us.follow_balance(source.polymarket_balance, source.polymarket_balance_lost))
+    scores = extra = listings = lag = suggesting = None
+    try:
+        async with httpx.AsyncClient(timeout=10, headers={"User-Agent": "davidcornes.com prediction markets"}) as client:
+            scores = asyncio.create_task(source.keep_scores(client))  # the games' live scores
+            extra = asyncio.create_task(stream_extras(source, client))  # the extra markets picked
+            listings = asyncio.create_task(source.keep_listings(client))  # every game's extra markets, kept ready
+            lag = asyncio.create_task(watch_lag())
+            suggesting = asyncio.create_task(keep_suggestions())  # the spray table's suggested pool, kept ready
+            while True:
+                await source.watch_order_extras(client)
+                await source.cancel_finished_orders(client)
+                await asyncio.sleep(every)
+    finally:
+        tasks = [t for t in (balance, scores, extra, listings, lag, suggesting) if t]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def watch_lag(every: float = 0.25) -> None:
+    """Log whenever the event loop was held up (something slow ran without letting others run):
+    the platforms' websockets drop when their keepalive pings go unanswered. Until cancelled."""
+    loop = asyncio.get_running_loop()
+    while True:
+        start = loop.time()
+        await asyncio.sleep(every)
+        late = loop.time() - start - every
+        if late > LAG_WARN_SECONDS:
+            log.warning("The event loop was held up %.1fs", late)
+
+
+def list_seconds(group: str) -> float:
+    """How long a group's list of extra markets is kept before it's listed again."""
+    return BTC_LIST_SECONDS if group == extras.BTC_GROUP else EXTRAS_SECONDS
+
+
 def describe(error: Exception) -> str:
     """An error for the log: for an HTTP error reply, its code (e.g. 429, too many requests) and
     how long it asks us to wait, if it says; otherwise the kind of error."""
@@ -324,8 +968,11 @@ def describe(error: Exception) -> str:
 def background_enabled() -> bool:
     """Whether to stream all the time, not just while someone is watching. On by default only on
     Render (which sets RENDER), so a local server doesn't stream and save prices that nobody is
-    looking at. PREDICTIONS_BACKGROUND=1 or 0 turns it on or off."""
-    return os.environ.get("PREDICTIONS_BACKGROUND", "1" if os.environ.get("RENDER") else "0") != "0"
+    looking at. Not for the live site's trading screen alone (TRADING_PAGE=live without
+    PREDICTIONS_PAGE=live): it streams only while it's open, and keeps no prices. PREDICTIONS_BACKGROUND=1
+    or 0 turns it on or off."""
+    public = os.environ.get("PREDICTIONS_PAGE", "").strip().lower() == "live"
+    return os.environ.get("PREDICTIONS_BACKGROUND", "1" if os.environ.get("RENDER") and public else "0") != "0"
 
 
 async def run_predictions(source: GameBroadcaster = broadcaster, restart: float = RESTART_SECONDS) -> None:
@@ -371,35 +1018,565 @@ class PaperOrderRequest(BaseModel):
     book: str  # "Kalshi-Polymarket" or "Polymarket-Kalshi"
     side: str  # "buy" or "sell"
     price: float  # dollars; can be below zero
-    quantity: float
+    quantity: float  # the most to trade
+    clip: float | None = None  # a reload order: this many working at a time (see paper_trading.Order.clip)
 
 
 def paper_trader() -> paper_trading.PaperTrader:
     if not paper_trading.enabled():
-        raise HTTPException(404, "Paper trading only runs on a local server")
+        raise HTTPException(404, "Paper trading only runs on a local server, or on the live site with TRADING_PAGE=live and signing in set up")
     return broadcaster.paper
+
+
+MAX_BATCH = 1000  # orders placed in one go (a spray across many markets)
+
+
+async def place_orders(requests: list[PaperOrderRequest]) -> list[int]:
+    """Place paper (or, with live trading on, live) limit orders, each on its own contract, after
+    checking all of them: none is placed if any couldn't be. Each fills against the current prices
+    at once if they reach it. Returns their ids."""
+    trader = paper_trader()
+    instruments = broadcaster.instruments()
+    for request in requests:
+        known = broadcaster.known_pairs.get(request.symbol)
+        if broadcaster.expired_matchup(request.symbol) or (known and known.expired):
+            raise HTTPException(409, f"{request.symbol} has finished: it can't be traded")
+        try:
+            paper_trading.check(request.book, request.side, request.price, request.quantity,
+                                None if request.clip is None or request.clip >= request.quantity else request.clip)
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+    for symbol in dict.fromkeys(r.symbol for r in requests):  # stream any extra market sprayed to
+        pair = broadcaster.known_pairs.get(symbol)
+        if pair and not pair.expired and symbol not in broadcaster.extras:
+            broadcaster.watch(pair)
+    instruments = broadcaster.instruments()
+    live = broadcaster.live_status()["on"]
+    if live:  # both legs of every order must fit: each fill costs up to $1 a contract on each platform
+        total = sum(min(r.quantity, r.clip or r.quantity) for r in requests)  # a reload order holds one clip
+        for platform in PLATFORMS:
+            balance = broadcaster.exchange_balances.get(platform) or {}
+            if balance.get("available") is None:
+                raise HTTPException(409, f"{platform}'s available balance isn't known yet, so a live order can't be checked against it")
+            if balance["available"] < total:
+                raise HTTPException(409, f"{platform} has ${balance['available']:.2f} available: not enough for "
+                                         f"{total:g} contracts ($1 each), so one leg could fill alone")
+    try:
+        ids = await asyncio.to_thread(order_store.order_ids, len(requests))
+    except Exception as error:  # the database is there but didn't answer: don't reuse an id
+        log.exception("Couldn't get a client order id")
+        raise HTTPException(503, "Couldn't get an order id from the database; try again") from error
+    orders = [trader.place(r.symbol, r.book, r.side, r.price, r.quantity, order_id, live=live,
+                           ticker=instruments.get(r.symbol, {}).get("Kalshi"),
+                           arrival=paper_trading.touch(broadcaster.latest.get(r.symbol), r.book, r.side), clip=r.clip)
+              for r, order_id in zip(requests, ids)]
+    order_store.save(orders)
+    for symbol in dict.fromkeys(r.symbol for r in requests):
+        latest = broadcaster.latest.get(symbol)
+        if latest:
+            broadcaster.match(symbol, latest)
+    broadcaster.publish_paper()
+    return [o.id for o in orders]
 
 
 @router.post("/paper/orders")
 async def place_paper_order(request: PaperOrderRequest) -> dict:
     """Place a paper limit order on a spread book (see app/paper_trading.py). It fills against the
     current prices at once if they reach it; nothing is sent to either platform."""
+    ids = await place_orders([request])
+    return broadcaster.paper_state() | {"placed": ids[0]}
+
+
+class BatchOrderRequest(BaseModel):
+    orders: list[PaperOrderRequest]  # each on its own contract (symbol), so one batch can span markets
+
+
+@router.post("/paper/orders/batch")
+async def place_paper_orders(request: BatchOrderRequest) -> dict:
+    """Place several orders at once (the trading screen's range orders), all or none."""
+    if not request.orders:
+        raise HTTPException(422, "No orders")
+    if len(request.orders) > MAX_BATCH:
+        raise HTTPException(422, f"At most {MAX_BATCH} orders at once")
+    ids = await place_orders(request.orders)
+    return broadcaster.paper_state() | {"placed": ids}
+
+
+@router.delete("/paper/orders")
+async def cancel_all_paper_orders(symbol: str | None = None) -> dict:
+    """Cancel every open order (or just a contract's)."""
+    trader = paper_trader()
+    cancelled = trader.cancel_all("user", symbol)
+    broadcaster.cancel(cancelled)
+    return broadcaster.paper_state() | {"cancelled": [o.id for o in cancelled]}
+
+
+class AmendRequest(BaseModel):
+    price: float  # the new limit, dollars
+
+
+@router.patch("/paper/orders/{order_id}")
+async def amend_paper_order(order_id: int, request: AmendRequest) -> dict:
+    """Move an open order to a new limit (dragged on the spread chart). It fills at once if the
+    book already reaches the new limit."""
     trader = paper_trader()
     try:
-        order = trader.place(request.symbol, request.book, request.side, request.price, request.quantity)
+        order = trader.amend(order_id, request.price)
     except ValueError as error:
         raise HTTPException(422, str(error)) from error
-    latest = broadcaster.latest.get(request.symbol)
+    if order is None:
+        raise HTTPException(404, "No open order with that id")
+    order_store.save([order])
+    latest = broadcaster.latest.get(order.symbol)
     if latest:
-        trader.match(latest, broadcaster.fee_rates(request.symbol))
+        broadcaster.match(order.symbol, latest)
     broadcaster.publish_paper()
-    return trader.state() | {"placed": order.id}
+    return broadcaster.paper_state()
+
+
+@router.post("/paper/reset")
+async def reset_paper() -> dict:
+    """Reset the paper accounts: cancel the open paper orders and start the balances and P/L
+    afresh. Live orders, fills and the real accounts aren't touched. Old paper fills stay in the
+    database but aren't read back after this (see order_store.load)."""
+    trader = paper_trader()
+    cancelled = trader.reset()
+    await asyncio.to_thread(order_store.record_reset)
+    broadcaster.cancel(cancelled)
+    broadcaster.publish_paper()
+    return broadcaster.paper_state() | {"cancelled": [o.id for o in cancelled]}
+
+
+class AdjustRequest(BaseModel):
+    platform: str  # Kalshi or Polymarket
+    amount: float  # dollars to add (below zero: to take out)
+
+
+@router.post("/paper/adjust")
+async def adjust_paper(request: AdjustRequest) -> dict:
+    """Add money to a paper account, or take it out. Paper only: the real accounts aren't touched."""
+    trader = paper_trader()
+    try:
+        adjustment = trader.adjust(request.platform, request.amount)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    await asyncio.to_thread(order_store.record_adjustment, adjustment["platform"], adjustment["amount"])
+    broadcaster.publish_paper()
+    return broadcaster.paper_state()
 
 
 @router.delete("/paper/orders/{order_id}")
 async def cancel_paper_order(order_id: int) -> dict:
     trader = paper_trader()
-    if trader.cancel(order_id) is None:
+    order = trader.cancel(order_id)
+    if order is None:
         raise HTTPException(404, "No open order with that id")
+    broadcaster.cancel([order])
+    return broadcaster.paper_state()
+
+
+class LiveRequest(BaseModel):
+    on: bool
+
+
+@router.get("/live")
+def live_trading() -> dict:
+    """Whether live trading is on, whether it can be, and if not why (see app/live_orders.py)."""
+    paper_trader()
+    return broadcaster.live_status()
+
+
+@router.post("/live")
+async def set_live_trading(request: LiveRequest) -> dict:
+    """Turn live trading on or off for new orders, re-reading both real account balances when it
+    goes on. Refused (409) while it isn't allowed."""
+    paper_trader()
+    if request.on:
+        reasons = live_orders.blockers(kalshi_key())
+        if reasons:
+            raise HTTPException(409, " ".join(reasons))
+        await broadcaster.refresh_balances(polymarket=True)
+    broadcaster.live_on = request.on
     broadcaster.publish_paper()
-    return trader.state()
+    return broadcaster.live_status()
+
+
+history_cache = spread_history.HistoryCache()
+LAST_SECONDS = 1  # each market's last trade is looked up at most this often (a local page: no need to save requests)
+_last_trades: dict[str, tuple[float, dict | None]] = {}  # market -> (when looked up, its last trade)
+_last_client: httpx.AsyncClient | None = None
+
+
+async def last_trade(platform: str, market: str) -> dict | None:
+    """A market's last trade, {price (its YES, dollars), quantity, at}, or None if it has none or
+    it can't be read. Kalshi's from its public trades, Polymarket US's from its public book's stats."""
+    global _last_client
+    known = _last_trades.get(market)
+    if known and time.monotonic() - known[0] < LAST_SECONDS:
+        return known[1]
+    if _last_client is None:
+        _last_client = httpx.AsyncClient(timeout=5, headers={"User-Agent": "davidcornes.com prediction markets"})
+    found = None
+    try:
+        if platform == "Kalshi":
+            response = await _last_client.get(f"{kalshi.API}/markets/trades", params={"ticker": market, "limit": 1})
+            response.raise_for_status()
+            trade = next(iter(response.json().get("trades") or []), None)
+            if trade:
+                found = {"price": float(trade["yes_price_dollars"]), "quantity": float(trade.get("count_fp") or 0),
+                         "at": trade.get("created_time")}
+        else:
+            response = await _last_client.get(f"{pm_us.GATEWAY}/v1/markets/{market}/book")
+            response.raise_for_status()
+            stats = (response.json().get("marketData") or {}).get("stats") or {}
+            if stats.get("lastTradePx"):
+                found = {"price": pm_us.amount(stats["lastTradePx"]), "quantity": float(stats.get("lastTradeQty") or 0),
+                         "at": stats.get("lastTradeSetTime")}
+    except (httpx.HTTPError, KeyError, ValueError, TypeError) as error:
+        log.warning("Couldn't read %s's last trade on %s (%s)", market, platform, describe(error))
+        return known[1] if known else None
+    _last_trades[market] = (time.monotonic(), found)
+    return found
+
+
+def last_spread(kalshi_last: dict | None, polymarket_last: dict | None, polymarket_is_yes: bool) -> dict:
+    """Each platform's last trade of the contract on show (Polymarket's turned around when its
+    market is the other side), and the Kalshi − Polymarket spread between them (None without both)."""
+    poly = polymarket_last and (polymarket_last if polymarket_is_yes
+                                else {**polymarket_last, "price": round(1 - polymarket_last["price"], 4)})
+    spread = round(kalshi_last["price"] - poly["price"], 4) if kalshi_last and poly else None
+    return {"Kalshi": kalshi_last, "Polymarket": poly, "spread": spread}
+
+
+@router.get("/trading/depth")
+async def trading_depth(symbol: str, levels: int = 20) -> dict:
+    """The trading screen's order books for a contract: each platform's best bids and asks and both
+    spread books' (see paper_trading.spread_ladders), `levels` deep, and the last trade on each
+    platform with the spread between them (`last`). Local only."""
+    paper_trader()
+    levels = max(1, min(levels, 50))
+    depth = broadcaster.depth(symbol, MATCH_DEPTH)
+    if not depth:
+        raise HTTPException(404, "No prices for that contract yet")
+    platforms = {name: {side: levels_[:levels] for side, levels_ in sides.items()} for name, sides in depth.items()}
+    markets = broadcaster.instruments().get(symbol, {})
+    kalshi_last, poly_last = await asyncio.gather(
+        last_trade("Kalshi", markets["Kalshi"]) if markets.get("Kalshi") else asyncio.sleep(0),
+        last_trade("Polymarket", markets["Polymarket"]) if markets.get("Polymarket") else asyncio.sleep(0))
+    return {"symbol": symbol, "platforms": platforms, "books": paper_trading.spread_ladders(depth, levels),
+            "full_depth": sorted(broadcaster.books.get(symbol, {})),
+            "last": last_spread(kalshi_last, poly_last, markets.get("polymarket_is_yes", True))}
+
+
+def history_source(symbol: str) -> tuple[str, str, str, bool] | None:
+    """Where a contract's price history comes from: (Kalshi series, Kalshi ticker, Polymarket US
+    market, whether Polymarket's prices are turned around), or None if it isn't known."""
+    matchup = broadcaster.matchup(symbol) or broadcaster.expired_matchup(symbol)
+    if matchup is not None:
+        k, p, team = matchup.kalshi, matchup.polymarket, matchup.kalshi.away
+        return k.series, k.tickers[team], p.market, p.long != team
+    pair = broadcaster.extras.get(symbol) or broadcaster.known_pairs.get(symbol)
+    if pair is not None:
+        return pair.kalshi_series, pair.kalshi_ticker, pair.polymarket_market, not pair.polymarket_is_yes
+    return None
+
+
+async def history_points(symbol: str) -> list[list]:
+    """A contract's past two days of prices (see app/spread_history.py), cached; raises LookupError
+    if it isn't known."""
+    source = history_source(symbol)
+    if source is None:
+        raise LookupError("That contract isn't on show")
+    series, ticker, market, flip = source
+
+    async def load() -> list[list]:
+        async with httpx.AsyncClient(timeout=15, headers={"User-Agent": "davidcornes.com prediction markets"}) as client:
+            return await spread_history.fetch(client, series, ticker, market, flip=flip)
+
+    return await history_cache.get(symbol, load)
+
+
+def deviation(points: list[list]) -> dict | None:
+    """How much a contract's Kalshi − Polymarket spread has moved over its price history: the
+    number of points, the mean and standard deviation (cents), the range, and the latest spread.
+    None without any point that has both prices."""
+    spreads = [(p[1] - p[2]) * 100 for p in points if len(p) > 2 and p[1] is not None and p[2] is not None]
+    if not spreads:
+        return None
+    mean = sum(spreads) / len(spreads)
+    std = (sum((s - mean) ** 2 for s in spreads) / len(spreads)) ** 0.5
+    return {"points": len(spreads), "mean": round(mean, 3), "std": round(std, 3),
+            "low": round(min(spreads), 3), "high": round(max(spreads), 3), "last": round(spreads[-1], 3)}
+
+
+_deviations: dict[str, tuple[float, dict | None]] = {}  # symbol -> (when worked out, its deviation)
+
+
+async def deviations(symbols: list[str], concurrency: int = 4) -> dict[str, dict | None]:
+    """Each contract's spread deviation (see deviation), reused for DEVIATION_SECONDS. A contract
+    whose history can't be read gets None."""
+    gate = asyncio.Semaphore(concurrency)
+
+    async def one(symbol: str) -> tuple[str, dict | None]:
+        known = _deviations.get(symbol)
+        if known and time.monotonic() - known[0] < DEVIATION_SECONDS:
+            return symbol, known[1]
+        async with gate:
+            try:
+                found = deviation(await history_points(symbol))
+            except (LookupError, httpx.HTTPError, KeyError, ValueError, TypeError) as error:
+                log.warning("Couldn't work out %s's spread deviation (%s)", symbol, describe(error))
+                return symbol, None
+        _deviations[symbol] = (time.monotonic(), found)
+        return symbol, found
+
+    return dict(await asyncio.gather(*(one(s) for s in symbols)))
+
+
+class DeviationRequest(BaseModel):
+    symbols: list[str]
+
+
+@router.post("/trading/deviation")
+async def trading_deviation(request: DeviationRequest) -> dict:
+    """The spread deviation of each contract asked for (the first MAX_DEVIATIONS; the rest None).
+    Local only."""
+    paper_trader()
+    asked = list(dict.fromkeys(request.symbols))
+    found = await deviations(asked[:MAX_DEVIATIONS])
+    return {symbol: found.get(symbol) for symbol in asked}
+
+
+async def spray_candidates() -> list[dict]:
+    """The contracts a spray pool is picked from: the games on show and the extra markets listed
+    so far but player props and Bitcoin (listing the most traded games' first if they aren't), the
+    MAX_DEVIATIONS most traded."""
+    async with httpx.AsyncClient(timeout=15, headers={"User-Agent": "davidcornes.com prediction markets"}) as client:
+        groups = [m.kalshi.event_ticker for m in sorted(broadcaster.matchups, key=lambda m: m.kalshi.volume, reverse=True)[:4]]
+        for group in groups:
+            try:
+                await broadcaster.list_pairs(client, group)
+            except (httpx.HTTPError, LookupError, KeyError, ValueError) as error:
+                log.warning("Couldn't list %s's markets for a spray pool (%s)", group, describe(error))
+    candidates = [g | {"group": g["id"], "kind": "Winner"} for g in broadcaster.games()]
+    candidates += [p.info() for p in broadcaster.known_pairs.values()  # no Bitcoin: not a K − P pair
+                   if not p.expired and p.kind != "Player props" and p.group != extras.BTC_GROUP]
+    return sorted(candidates, key=lambda c: c.get("volume") or 0, reverse=True)[:MAX_DEVIATIONS]
+
+
+def reach(points: list[list], cents: float, minutes: float) -> dict | None:
+    """How often, over a contract's price history, the Kalshi − Polymarket book moved `cents` away
+    from its mid within `minutes`: from each minute with both prices, whether its bid (Kalshi bid −
+    Polymarket ask) rose to the mid + cents (an offer there would have filled) and whether its ask
+    (Kalshi ask − Polymarket bid) fell to the mid − cents (a bid there would have). Returns the
+    starts counted and each side's share, or None with too few. Points' times are ms."""
+    rows = [(p[0], (p[1] - p[2]) * 100, (p[3] - p[6]) * 100, (p[4] - p[5]) * 100) for p in points
+            if len(p) > 6 and None not in (p[1], p[2], p[3], p[4], p[5], p[6])]
+    window = minutes * 60_000
+    highs: collections.deque = collections.deque()  # indexes of later points, their bids falling
+    lows: collections.deque = collections.deque()  # their asks rising
+    starts = up = down = 0
+    j = 0
+    for i, (at, mid, _, _) in enumerate(rows):
+        while j < len(rows) and rows[j][0] <= at + window:
+            while highs and rows[highs[-1]][2] <= rows[j][2]:
+                highs.pop()
+            highs.append(j)
+            while lows and rows[lows[-1]][3] >= rows[j][3]:
+                lows.pop()
+            lows.append(j)
+            j += 1
+        while highs and highs[0] <= i:  # only what comes after the start
+            highs.popleft()
+        while lows and lows[0] <= i:
+            lows.popleft()
+        if rows[-1][0] < at + window:  # the history ends before this window does
+            break
+        starts += 1
+        if highs and rows[highs[0]][2] >= mid + cents - 1e-9:
+            up += 1
+        if lows and rows[lows[0]][3] <= mid - cents + 1e-9:
+            down += 1
+    if starts < MIN_POINTS:
+        return None
+    return {"starts": starts, "offers": round(up / starts, 4), "bids": round(down / starts, 4)}
+
+
+_reaches: dict[tuple, tuple[float, dict | None]] = {}  # (symbol, cents, minutes) -> (when, its reach)
+
+
+@router.get("/trading/reach")
+async def trading_reach(cents: float = 10, minutes: float = 60, limit: int = 20) -> list[dict]:
+    """A spray pool for orders `cents` either side of each market's mid: of the spray candidates
+    (see spray_candidates), those whose book most often moved that far within `minutes` over the past
+    two days (see reach), both sides added together. Each is reused for DEVIATION_SECONDS. Local only."""
+    paper_trader()
+    if not (0 < cents <= 100) or not (1 <= minutes <= 24 * 60):
+        raise HTTPException(422, "cents must be above 0 (at most 100) and minutes from 1 to 1440")
+    candidates = await spray_candidates()
+    gate = asyncio.Semaphore(4)
+
+    async def one(symbol: str) -> dict | None:
+        key = (symbol, cents, minutes)
+        known = _reaches.get(key)
+        if known and time.monotonic() - known[0] < DEVIATION_SECONDS:
+            return known[1]
+        async with gate:
+            try:
+                points = await history_points(symbol)
+            except (LookupError, httpx.HTTPError, KeyError, ValueError, TypeError) as error:
+                log.warning("Couldn't read %s's history for a spray pool (%s)", symbol, describe(error))
+                return None
+        found = await asyncio.to_thread(reach, points, cents, minutes)
+        _reaches[key] = (time.monotonic(), found)
+        return found
+
+    found = await asyncio.gather(*(one(c["symbol"]) for c in candidates))
+    ranked = [c | {"reach": r} for c, r in zip(candidates, found) if r and r["offers"] + r["bids"] > 0]
+    ranked.sort(key=lambda c: c["reach"]["offers"] + c["reach"]["bids"], reverse=True)
+    return ranked[:max(1, min(limit, 50))]
+
+
+@router.get("/trading/suggestions")
+async def trading_suggestions(limit: int = 12) -> list[dict]:
+    """A pool of contracts to spray orders to (see find_suggestions): kept ready by
+    keep_suggestions, so this answers at once; worked out now only if it hasn't been yet. Local only."""
+    paper_trader()
+    if _suggestions["at"] is None:
+        await refresh_suggestions()
+    moved = [s for s in _suggestions["picked"] if s.get("why") != "traded"][:max(1, min(limit, 50))]
+    return moved + [s for s in _suggestions["picked"] if s.get("why") == "traded"]
+
+
+_suggestions: dict = {"at": None, "picked": []}
+_suggesting = asyncio.Lock()
+SUGGESTIONS_SECONDS = 300  # how often keep_suggestions works the pool out again
+
+
+async def refresh_suggestions() -> None:
+    async with _suggesting:
+        _suggestions["picked"] = await find_suggestions(50)
+        _suggestions["at"] = time.monotonic()
+
+
+async def keep_suggestions(every: float = SUGGESTIONS_SECONDS) -> None:
+    """Work the suggested spray pool out again every `every` seconds, so it's ready (first once the
+    games are found, or after a minute). Until cancelled."""
+    for _ in range(30):
+        if broadcaster.matchups:
+            break
+        await asyncio.sleep(2)
+    while True:
+        try:
+            await refresh_suggestions()
+        except Exception:
+            log.exception("Couldn't work out the suggested spray pool; trying again later")
+        await asyncio.sleep(every)
+
+
+async def find_suggestions(limit: int = 12, traded: int = TRADED_SUGGESTIONS) -> list[dict]:
+    """A pool of contracts to spray orders to: of the games on show and the extra markets listed so
+    far but Bitcoin's (with the most traded games' spreads and totals listed first if they aren't),
+    the ones whose Kalshi − Polymarket spread has moved the most over the past two days (the highest
+    standard deviation), with enough history to tell (why: "moved"); then the `traded` most traded
+    of the rest (why: "traded"; deviation None if there isn't enough history)."""
+    candidates = await spray_candidates()
+    found = await deviations([c["symbol"] for c in candidates])
+    ranked = [c | {"deviation": found[c["symbol"]], "why": "moved"} for c in candidates
+              if found.get(c["symbol"]) and found[c["symbol"]]["points"] >= MIN_POINTS]
+    ranked.sort(key=lambda c: c["deviation"]["std"], reverse=True)
+    picked, per_kind = [], {}
+    for candidate in ranked:  # at most PER_KIND of a game's (or a Bitcoin hour's) markets of one kind
+        kind = (candidate["group"], candidate["kind"])
+        if per_kind.get(kind, 0) < PER_KIND:
+            per_kind[kind] = per_kind.get(kind, 0) + 1
+            picked.append(candidate)
+    picked = picked[:max(1, min(limit, 50))]
+    taken = {c["symbol"] for c in picked}
+    by_volume = sorted((c for c in candidates if c["symbol"] not in taken and (c.get("volume") or 0) > 0),
+                       key=lambda c: c.get("volume") or 0, reverse=True)
+    for candidate in by_volume[:max(0, traded)]:
+        known = found.get(candidate["symbol"])
+        picked.append(candidate | {"deviation": known if known and known["points"] >= MIN_POINTS else None, "why": "traded"})
+    return picked
+
+
+@router.get("/trading/review")
+async def trading_review() -> dict:
+    """Every order and fill since the paper accounts' last reset (and every live one) from the
+    database, for the trading screen's review charts; the screen itself only keeps the latest. Local only."""
+    paper_trader()
+    try:
+        found = await asyncio.to_thread(order_store.review)
+    except Exception as error:
+        log.exception("Couldn't read the orders and fills for the review")
+        raise HTTPException(502, f"Couldn't read the orders and fills ({describe(error)})") from error
+    if found is None:
+        raise HTTPException(503, "The review needs a database (DATABASE_URL)")
+    return found
+
+
+@router.get("/trading/history")
+async def trading_history(symbol: str) -> dict:
+    """The past two days of a contract's prices on both platforms, a point a minute: [time ms, Kalshi's
+    mid price, Polymarket's price, Kalshi's bid, Kalshi's ask] (see app/spread_history.py). Local only; never saved."""
+    paper_trader()
+    try:
+        points = await history_points(symbol)
+    except LookupError as error:
+        raise HTTPException(404, str(error)) from error
+    except (httpx.HTTPError, KeyError, ValueError) as error:
+        raise HTTPException(502, f"Couldn't fetch the price history ({describe(error)})") from error
+    return {"symbol": symbol, "points": points}
+
+
+@router.get("/trading/extras")
+async def trading_extras(group: str) -> list[dict]:
+    """A game's spreads, totals and player props listed on both platforms (group: the game's Kalshi
+    event ticker), or Bitcoin's hourly markets (group BTC), most traded first. Local only."""
+    paper_trader()
+    async with httpx.AsyncClient(timeout=15, headers={"User-Agent": "davidcornes.com prediction markets"}) as client:
+        try:
+            pairs = await broadcaster.list_pairs(client, group)
+        except LookupError as error:
+            raise HTTPException(404, str(error)) from error
+        except (httpx.HTTPError, KeyError, ValueError) as error:
+            raise HTTPException(502, f"Couldn't list the markets ({describe(error)})") from error
+    return [pair.info() for pair in sorted(pairs, key=lambda p: p.volume, reverse=True)]
+
+
+class WatchRequest(BaseModel):
+    symbol: str
+
+
+@router.post("/trading/watch")
+def watch_extra(request: WatchRequest) -> dict:
+    """Stream an extra market (from /trading/extras), so it can be shown and traded. Local only."""
+    paper_trader()
+    if any(compare.symbol(m) == request.symbol for m in broadcaster.matchups):
+        return {"symbol": request.symbol}
+    pair = broadcaster.known_pairs.get(request.symbol)
+    if pair is None:
+        raise HTTPException(404, "List that market's game first")
+    if not pair.expired:  # an expired one is only shown (its price history), not streamed
+        broadcaster.watch(pair)
+    return pair.info()
+
+
+@router.post("/trading/flip")
+def flip_game(request: WatchRequest) -> dict:
+    """Turn a game around: from its first-listed team's "wins" contract to the other team's (which
+    is streamed from then on), or back. Returns the contract to show. Local only."""
+    paper_trader()
+    matchup = broadcaster.matchup(request.symbol)
+    if matchup is not None:
+        pair = broadcaster.flipped(matchup)
+        broadcaster.known_pairs[pair.symbol] = pair
+        broadcaster.watch(pair)
+        return pair.info()
+    pair = broadcaster.extras.get(request.symbol) or broadcaster.known_pairs.get(request.symbol)
+    if pair is not None and pair.kind == "Winner":
+        back = next((m for m in broadcaster.matchups if m.kalshi.event_ticker == pair.group), None)
+        if back is not None:
+            return compare.game_info(back, broadcaster.kalshi_rates) | {"volume": back.kalshi.volume}
+    raise HTTPException(422, "Only a game on show can be flipped")

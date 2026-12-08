@@ -1,0 +1,860 @@
+/* The trading screen: columns of panels the user can move and resize (see trading-layout.ts).
+   The topbar and tables come from shared/markets/markets.css. */
+.trading {
+  max-width: none;
+}
+
+.bar {
+  position: relative;
+  z-index: 30; /* above the accounts strip (20), so the market menu opens over it */
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1.25rem;
+  margin-top: 1rem;
+}
+
+.market select {
+  min-width: 18rem;
+  padding: 0.45rem 0.6rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-weight: 600;
+}
+
+.game-line {
+  margin: 0;
+  font-size: 0.8125rem;
+}
+
+.game-line a {
+  text-decoration: underline;
+}
+
+.layout-help {
+  margin-left: auto;
+  font-size: 0.75rem;
+}
+
+.reset {
+  padding: 0.25rem 0.8rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.reset:hover {
+  border-color: var(--accent);
+}
+
+/* --- The board: columns side by side, a splitter between each --- */
+.board {
+  display: flex;
+  align-items: stretch;
+  margin-top: 1rem;
+}
+
+.column {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  gap: 0.75rem;
+  min-width: 14rem;
+}
+
+.column-end {
+  flex: 1;
+  min-height: 2rem;
+}
+
+.splitter {
+  flex: 0 0 0.75rem;
+  position: relative;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.splitter::after {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(50% - 1px);
+  width: 2px;
+  border-radius: 1px;
+  background: transparent;
+  content: '';
+}
+
+.splitter:hover::after {
+  background: var(--accent);
+}
+
+.new-column {
+  display: grid;
+  flex: 0 0 8rem;
+  margin-left: 0.75rem;
+  border: 2px dashed var(--line);
+  border-radius: 8px;
+  color: var(--muted);
+  font-size: 0.8125rem;
+  place-items: center;
+}
+
+.new-column.active {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+/* --- A panel: a title bar (drag to move, chevron to collapse), its content, a resize edge --- */
+.board .panel {
+  display: flex;
+  position: relative;
+  flex: 0 0 auto;
+  flex-direction: column;
+  box-sizing: border-box;
+  margin: 0; /* markets.css spaces out and pads sections */
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.board .panel.collapsed {
+  height: auto;
+}
+
+.board .panel.moving {
+  opacity: 0.45;
+}
+
+.board .panel.drop-before::before,
+.board .panel.drop-after::after {
+  position: absolute;
+  right: 0;
+  left: 0;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--accent);
+  content: '';
+}
+
+.board .panel.drop-before::before {
+  top: -0.5rem;
+}
+
+.board .panel.drop-after::after {
+  bottom: -0.5rem;
+}
+
+.panel-head {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.35rem 0.5rem 0.35rem 0.4rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.collapsed .panel-head {
+  border-bottom: 0;
+}
+
+.grip {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 0.45rem;
+  min-width: 0;
+  padding: 0.1rem 0.2rem;
+  border-radius: 4px;
+  cursor: grab;
+}
+
+.grip svg {
+  flex: none;
+  fill: var(--muted);
+}
+
+.grip:hover svg {
+  fill: var(--text);
+}
+
+.grip:focus-visible,
+.collapse:focus-visible {
+  outline: 2px solid var(--accent);
+}
+
+.panel-title {
+  overflow: hidden;
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-overflow: ellipsis;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.collapse {
+  display: grid;
+  width: 1.5rem;
+  height: 1.5rem;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+  place-items: center;
+}
+
+.collapse:hover {
+  background: var(--line);
+  color: var(--text);
+}
+
+.collapse svg {
+  transition: transform 0.15s;
+}
+
+.collapse svg.closed {
+  transform: rotate(-90deg);
+}
+
+.panel-body {
+  flex: 1;
+  min-height: 0;
+  padding: 0.6rem 0.75rem;
+  overflow: auto;
+}
+
+/* Charts fill their panel instead of scrolling. */
+.panel-body.fill {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.panel-body.fill > * {
+  flex: 1;
+  min-height: 0;
+}
+
+.resize {
+  position: absolute;
+  right: 0;
+  bottom: -5px;
+  left: 0;
+  height: 10px;
+  cursor: row-resize;
+  touch-action: none;
+}
+
+.resize::after {
+  position: absolute;
+  bottom: 4px;
+  left: calc(50% - 1.25rem);
+  width: 2.5rem;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--line);
+  content: '';
+}
+
+.resize:hover::after {
+  background: var(--accent);
+}
+
+.board.dragging .resize,
+.board.dragging .splitter {
+  pointer-events: none;
+}
+
+/* --- The accounts: across the top, above the movable panels, and kept in sight on scrolling --- */
+.trading .accounts-bar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1.5rem;
+  margin: 1rem 0 0;
+  padding: 0.4rem 0;
+  border-top: 2px solid var(--line);
+  border-bottom: 2px solid var(--line);
+  background: var(--bg); /* a strip of the page itself, not a card */
+}
+
+.accounts-bar h2 {
+  margin: 0;
+}
+
+.accounts-bar .accounts {
+  width: auto;
+}
+
+.accounts-bar .totals {
+  margin: 0 0 0 auto;
+}
+
+.accounts-bar .totals > span[title] {
+  margin-right: 0.3em; /* a label and its amount (Angular drops the space between tags) */
+}
+
+/* --- Panel contents --- */
+.accounts {
+  min-width: 0;
+  table-layout: auto;
+  font-size: 0.8125rem;
+}
+
+.accounts th,
+.accounts td {
+  padding: 0.25rem 0.5rem;
+  white-space: nowrap;
+}
+
+.totals {
+  margin: 0.4rem 0 0;
+  font-size: 0.8125rem;
+  text-align: right;
+}
+
+.sep {
+  margin: 0 0.4rem;
+  color: var(--muted);
+}
+
+.note {
+  margin: 0.4rem 0 0;
+  font-size: 0.75rem;
+  line-height: 1.5;
+}
+
+.ticket {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr 3.5rem 3.5rem;
+  align-items: end;
+  gap: 0.35rem 0.5rem;
+  margin-bottom: 0.75rem;
+  font-size: 0.75rem;
+}
+
+.ticket-book {
+  grid-column: 1 / -1;
+  font-weight: 600;
+}
+
+.ticket label {
+  display: grid;
+  gap: 0.15rem;
+  color: var(--muted);
+}
+
+.ticket input {
+  width: 100%;
+  min-width: 0;
+  padding: 0.3rem 0.4rem;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+}
+
+.ticket button {
+  padding: 0.35rem 0;
+  border: 1px solid var(--outline);
+  border-radius: 4px;
+  color: var(--text);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ticket .buy {
+  background: var(--bid);
+  border-color: var(--bid-edge);
+  color: var(--on-bid);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--bid-edge) 55%, transparent);
+}
+
+.ticket .sell {
+  background: var(--sell);
+  border-color: var(--sell);
+  color: var(--on-sell);
+}
+
+.ticket button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.error {
+  margin: 0 0 0.5rem;
+  color: var(--down);
+  font-size: 0.75rem;
+}
+
+.working {
+  min-width: 44rem;
+}
+
+.working th,
+.working td {
+  padding: 0.4rem 0.45rem;
+  white-space: normal;
+}
+
+.working td.buy {
+  color: var(--bid-text);
+}
+
+.working td.sell {
+  color: var(--sell-text);
+}
+
+.link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.profit {
+  color: var(--up);
+}
+
+.loss {
+  color: var(--down);
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* --- Live trading switch --- */
+.live-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.25rem 0.7rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.live-switch.on {
+  border-color: var(--down);
+  color: var(--down);
+}
+
+.live-why,
+.live-error {
+  max-width: 28rem;
+  margin: 0;
+  font-size: 0.75rem;
+}
+
+.live-tag {
+  background: color-mix(in srgb, #ef4444 25%, var(--surface));
+  color: var(--text);
+}
+
+/* --- Working orders: cancel one, or all --- */
+.orders-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 0.4rem;
+}
+
+.cancel,
+.cancel-all {
+  padding: 0.15rem 0.6rem;
+  border: 1px solid var(--outline);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.cancel:hover,
+.cancel-all:hover {
+  border-color: var(--down);
+  color: var(--down);
+}
+
+/* Phones and narrow windows: one column, in the layout's order. */
+@media (max-width: 960px) {
+  .board {
+    flex-direction: column;
+    gap: 0.75rem;
+  }
+
+  .splitter,
+  .new-column,
+  .layout-help {
+    display: none;
+  }
+}
+
+/* The screen's name in character art, small enough to sit in the topbar. */
+.brand {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.logo-line {
+  display: flex;
+  gap: 0.6rem;
+  align-items: flex-end;
+}
+
+/* Heavy block letters on a transparent background: each letter is drawn twice, a hair apart,
+   to thicken its strokes. */
+.logo {
+  margin: 0;
+  background: transparent;
+  color: var(--logo, var(--text)); /* a deeper green than the text (styles.css's .retro-green) */
+  text-shadow: 0.35px 0 currentColor, 0 0.35px currentColor, 0.35px 0.35px currentColor;
+  font-family: 'Cascadia Mono', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace;
+  font-size: 0.42rem;
+  font-weight: 900;
+  line-height: 1;
+  white-space: pre;
+}
+
+.home-link {
+  font-size: 0.8125rem;
+}
+
+/* Each platform's connection: a dot in the feed's state colour. */
+.health {
+  display: flex;
+  gap: 0.4rem;
+}
+
+.feed {
+  display: inline-flex;
+  gap: 0.35rem;
+  align-items: center;
+  padding: 0.2rem 0.55rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: default;
+}
+
+.feed i {
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  background: #9ca3af;
+}
+
+.feed.live i {
+  background: #16a34a;
+}
+
+.feed.quiet i,
+.feed.connecting i {
+  background: #d4a017;
+}
+
+.feed.reconnecting i,
+.feed.stopped i {
+  background: #dc2626;
+}
+
+.feed.account-error {
+  border-color: #d4a017;
+}
+
+.reset-paper {
+  margin-left: 0.75rem;
+  padding: 0.15rem 0.6rem;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+
+.reset-paper:hover {
+  border-color: #e34948;
+  color: #e34948;
+}
+
+/* The game on show's live score. */
+.scoreboard {
+  display: inline-flex;
+  gap: 0.6rem;
+  align-items: baseline;
+  margin: 0;
+  padding: 0.25rem 0.6rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font-size: 0.875rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.scoreboard .clock {
+  color: #dc2626;
+  font-weight: 700;
+}
+
+/* Adding money to a paper account, or taking it out. */
+.adjust-head { text-align: left; }
+
+.adjust {
+  display: flex;
+  gap: 0.3rem;
+  align-items: center;
+  white-space: nowrap;
+}
+
+.adjust input {
+  width: 5rem;
+  padding: 0.1rem 0.3rem;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.adjust button {
+  padding: 0.1rem 0.45rem;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+
+.adjust button:hover { border-color: var(--accent); color: var(--accent); }
+
+/* Order entry's tabs: one order, or a range of them. */
+.entry-tabs {
+  display: flex;
+  gap: 0.25rem;
+  margin-bottom: 0.5rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.entry-tabs button {
+  margin-bottom: -1px;
+  padding: 0.25rem 0.75rem;
+  border: 1px solid transparent;
+  border-radius: 4px 4px 0 0;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.entry-tabs button[aria-selected='true'] {
+  border-color: var(--line);
+  border-bottom-color: var(--bg);
+  background: var(--bg);
+  color: var(--text);
+}
+
+.ticket.range {
+  grid-template-columns: repeat(4, 1fr);
+}
+
+.ticket.range .sides {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 0.35rem;
+}
+
+/* Both sides at once: half buy blue, half sell red. */
+.ticket .both {
+  background: linear-gradient(90deg, var(--bid) 50%, var(--sell) 50%);
+  border-color: var(--bid-edge);
+  color: var(--on-sell);
+  text-shadow: 0 0 3px var(--on-bid);
+}
+
+.ticket.range .both-mode {
+  grid-column: 1 / -1;
+}
+
+.ticket select {
+  padding: 0.3rem 0.4rem;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+}
+
+.ticket.range .sides button {
+  opacity: 0.45;
+}
+
+.ticket.range .sides button[aria-checked='true'] {
+  opacity: 1;
+  outline: 2px solid var(--text);
+  outline-offset: 1px;
+}
+
+.ticket.range .plan {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--muted);
+}
+
+.ticket.range .place-range {
+  grid-column: 1 / -1;
+}
+
+/* A platform went down: its working orders were cancelled. */
+.platform-alert {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: center;
+  margin: 0 0 0.75rem;
+  padding: 0.6rem 0.8rem;
+  border: 2px solid #dc2626;
+  border-radius: 6px;
+  background: color-mix(in srgb, #dc2626 14%, var(--surface));
+  color: var(--text);
+  font-size: 0.875rem;
+}
+
+.platform-alert button {
+  margin-left: auto;
+  padding: 0.2rem 0.7rem;
+  border: 1px solid #dc2626;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+
+/* A finished event is shown, not traded. */
+.expired-note {
+  margin: 0 0 0.5rem;
+  padding: 0.35rem 0.5rem;
+  border: 1px dashed var(--line);
+  border-radius: 4px;
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+/* Turning the game on show around: the other team's contract. */
+.flip {
+  margin-left: 0.6rem;
+  padding: 0.15rem 0.6rem;
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.flip:hover { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+
+/* Click to trade on the spread book. */
+.ladder-trade {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.75rem;
+  align-items: center;
+  margin-bottom: 0.4rem;
+  font-size: 0.75rem;
+}
+
+.ladder-trade label {
+  display: inline-flex;
+  gap: 0.3rem;
+  align-items: center;
+}
+
+.ladder-trade .switch-label { font-weight: 600; }
+
+.ladder-trade input[type='number'] {
+  width: 4.5rem;
+  padding: 0.15rem 0.3rem;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+}
+
+/* --- The screen's views: trading, the spray table and the analytics --- */
+.trading .views {
+  display: flex;
+  justify-content: flex-start; /* on the left (the site's nav style puts navs on the right) */
+  gap: 0.25rem;
+  margin-top: 1rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.views button {
+  margin-bottom: -1px;
+  padding: 0.4rem 1rem;
+  border: 1px solid transparent;
+  border-radius: 6px 6px 0 0;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.views button:hover {
+  color: var(--text);
+}
+
+.views button[aria-selected='true'] {
+  border-color: var(--line);
+  border-bottom-color: var(--bg);
+  background: var(--bg);
+  color: var(--accent);
+}
+
+.board[hidden] {
+  display: none !important;
+}

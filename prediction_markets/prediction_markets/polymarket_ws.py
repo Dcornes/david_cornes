@@ -25,6 +25,10 @@ class TokenBook:
     def quote(self) -> dict:
         return quote(self.bids.highest(), self.asks.lowest())
 
+    def depth(self, count: int) -> dict:
+        """The best `count` bids (highest first) and asks (lowest first), as (price, quantity)."""
+        return {"bids": self.bids.top(count, highest=True), "asks": self.asks.top(count, highest=False)}
+
 
 def apply(books: dict[str, TokenBook], event: dict) -> list[str]:
     """Apply one message's event to the books; the tokens whose book changed."""
@@ -47,7 +51,8 @@ def apply(books: dict[str, TokenBook], event: dict) -> list[str]:
 
 
 async def stream(tokens: list[str], on_quote: Callable[[str, dict], None], url: str = URL) -> None:
-    """Call on_quote(token, quote) whenever a token's book changes. Returns or raises when the
+    """Call on_quote(token, quote) whenever a token's book changes; the quote's "book" is its
+    TokenBook, for the levels beyond the best ones. Returns or raises when the
     connection ends (the caller reconnects)."""
     books: dict[str, TokenBook] = {}
     async with websockets.connect(url) as ws:
@@ -66,7 +71,7 @@ async def stream(tokens: list[str], on_quote: Callable[[str, dict], None], url: 
                 message = json.loads(raw)
                 for event in message if isinstance(message, list) else [message]:
                     for token in dict.fromkeys(apply(books, event)):
-                        on_quote(token, books[token].quote())
+                        on_quote(token, {**books[token].quote(), "book": books[token]})
         finally:
             pinger.cancel()
             with contextlib.suppress(asyncio.CancelledError):

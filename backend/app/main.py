@@ -11,6 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from app import auth
 from app.db import migrate, use_dev_database
 from app.history_store import clear_old_prices
 from app.http_clients import close_clients
@@ -44,8 +45,18 @@ def page_modes() -> dict[str, str]:
 
 
 def live_pages() -> list[str]:
-    """The pages running with real data (app/local_pages.py). Their code is only imported if so."""
-    return [page for page, mode in page_modes().items() if mode == "live"]
+    """The pages running with real data (app/local_pages.py). Their code is only imported if so.
+    The live site's trading screen (TRADING_PAGE=live, behind signing in) runs the prediction
+    markets' code even while their public page is simulated or off."""
+    pages = [page for page, mode in page_modes().items() if mode == "live"]
+    if trading_page() and "predictions" not in pages:
+        pages.append("predictions")
+    return pages
+
+
+def trading_page() -> bool:
+    """TRADING_PAGE=live on the live site (see app/auth.py and paper_trading.enabled)."""
+    return os.environ.get("TRADING_PAGE", "").strip().lower() == "live"
 
 
 @contextlib.asynccontextmanager
@@ -65,6 +76,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
     await close_clients()
+    from app import order_sender
+
+    await asyncio.to_thread(order_sender.stop)  # finish any orders on their way first
 
 
 app = FastAPI(title="API", lifespan=lifespan)
@@ -84,7 +98,8 @@ def health() -> dict[str, str]:
 
 
 MODES = page_modes()  # read once, like the routes below
-
+if os.environ.get("RENDER") and trading_page():
+    MODES["trading"] = "live"  # the trading screen, behind signing in (no link to it anywhere)
 
 @app.get("/api/pages")
 def pages() -> dict[str, str]:
@@ -97,6 +112,8 @@ if pages_live := live_pages():
     from app import local_pages
 
     local_pages.add_routes(app, pages_live)
+    if "predictions" in pages_live:
+        app.include_router(auth.router)  # signing in guards the trading routes, so it comes with them
 
 
 class SPAStaticFiles(StaticFiles):

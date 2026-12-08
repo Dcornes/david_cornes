@@ -1,0 +1,392 @@
+<div class="page trading">
+  <header class="topbar">
+    <h1 class="brand">
+      <a routerLink="/" class="home-link">David Cornes</a>
+      <span class="logo-line">
+        <pre class="logo" role="img" aria-label="Spread trading">{{ logo }}</pre>
+        <span class="tag" [class.live-tag]="liveTrading()?.on">{{ liveTrading()?.on ? 'Live' : 'Paper' }}</span>
+      </span>
+    </h1>
+    <app-site-nav />
+  </header>
+
+  <div class="bar">
+    <span class="market">
+      <span class="visually-hidden">Market</span>
+      <app-market-picker [games]="games() ?? []" [symbol]="symbol()" [current]="game()" [scores]="scores()" [loading]="!games()"
+                         [extras]="extraLists()" [expired]="expired()" (expand)="listExtras($event)" (choose)="choose($event)" />
+    </span>
+    <span class="health" role="status" aria-label="Connections">
+      @for (h of health(); track h.platform) {
+        <span class="feed" [class]="h.state" [class.account-error]="h.accountError" [title]="h.title">
+          <i aria-hidden="true"></i>{{ h.platform }} <span class="muted">{{ h.label }}</span>
+        </span>
+      }
+    </span>
+    @if (scoreLine(score()); as line) {
+      <p class="scoreboard" [title]="score()!.last_play ? 'Last play: ' + score()!.last_play : ''">
+        <strong>{{ line }}</strong>
+        <span class="clock">{{ timeLine(score()) }}</span>
+        @if (score()!.situation && timeLine(score()) !== 'Final') {
+          <span class="muted">{{ score()!.situation }}</span>
+        }
+      </p>
+    }
+    @if (game(); as g) {
+      <p class="game-line muted">
+        @if (g.start) {
+          <span>{{ g.start | date: 'EEE MMM d, h:mm a' }} {{ g.start | timeZone }} ·</span>
+        }
+        <a [href]="g.links['Kalshi']" target="_blank" rel="noopener">Kalshi</a> ·
+        <a [href]="g.links['Polymarket']" target="_blank" rel="noopener">Polymarket US</a>
+        @if (flipTarget(); as other) {
+          <button type="button" class="flip" [title]="'Show the game the other way round: ' + other" (click)="flip()">⇄ Flip to {{ other }}</button>
+        }
+      </p>
+    }
+    @if (liveTrading(); as l) {
+      <label class="live-switch" [class.on]="l.on" [title]="l.available ? 'New orders send real orders to both platforms when they fill' : l.reasons.join(' ')">
+        <input #liveBox type="checkbox" role="switch" [checked]="l.on" [disabled]="!l.available && !l.on" (change)="setLive(liveBox.checked, liveBox)" />
+        Live trading
+      </label>
+      @if (liveError()) {
+        <span class="error live-error" role="alert">{{ liveError() }}</span>
+      } @else if (!l.available) {
+        <span class="muted live-why">Off: {{ l.reasons.join(' ') }}</span>
+      }
+    }
+    <span class="layout-help muted">Drag a panel's title to move it, its bottom edge to resize it, the line between columns to widen one.</span>
+    <button type="button" class="reset" (click)="resetLayout()">Reset layout</button>
+  </div>
+
+  @if (alert(); as a) {
+    <div class="platform-alert" role="alert">
+      <strong>{{ a.platform }} is down.</strong>
+      Its prices stopped ({{ a.message }}), so {{ a.cancelled === 1 ? 'the 1 working order was' : 'all ' + a.cancelled + ' working orders were' }} cancelled
+      at {{ a.at | date: 'h:mm:ss a' }}.
+      <button type="button" (click)="dismissAlert()">Dismiss</button>
+    </div>
+  }
+  <section class="accounts-bar" aria-label="Accounts">
+    <h2 class="panel-title">Accounts</h2>
+    @if (accounts(); as a) {
+      <table class="accounts">
+        <thead>
+          <tr>
+            <th scope="col"><span class="visually-hidden">Platform</span></th>
+            <th scope="col" class="num">Available</th>
+            <th scope="col" class="num" title="Money in resting orders ($1 a contract still to fill) plus what was paid for filled contracts that haven't settled yet">On orders</th>
+            <th scope="col" class="num">Balance</th>
+            <th scope="col" class="num">Day P/L</th>
+            <th scope="col" class="num">Day fees</th>
+            <th scope="col" class="num">Day net</th>
+            @if (!liveTrading()?.on) {
+              <th scope="col" class="adjust-head" title="Add money to a paper account, or take it out (not counted as P/L)">Paper funds</th>
+            }
+          </tr>
+        </thead>
+        <tbody>
+          @for (r of a.rows; track r.platform) {
+            <tr>
+              <th scope="row">{{ r.platform }}</th>
+              <td class="num">{{ r.available == null ? '–' : '$' + (r.available | number: '1.2-2') }}</td>
+              <td class="num" [title]="'Resting orders $' + (r.resting | number: '1.2-2') + ' · Unsettled fills $' + (r.unsettled | number: '1.2-2')">
+                {{ '$' + (r.onOrders | number: '1.2-2') }}
+              </td>
+              <td class="num">{{ r.balance == null ? '–' : '$' + (r.balance | number: '1.2-2') }}</td>
+              <td class="num" [class]="pnlClass(r.today.gross)">{{ dollars(r.today.gross) }}</td>
+              <td class="num muted">{{ '$' + (r.today.fees | number: '1.2-2') }}</td>
+              <td class="num" [class]="pnlClass(r.today.net)">{{ dollars(r.today.net) }}</td>
+              @if (!liveTrading()?.on) {
+                <td class="adjust">
+                  <input #amount type="number" min="0" step="50" value="100" [attr.aria-label]="r.platform + ' amount'" />
+                  <button type="button" [title]="'Add to ' + r.platform + ' paper balance'" (click)="adjust(r.platform, +amount.value)">+ Add funds</button>
+                  <button type="button" [title]="'Take out of ' + r.platform + ' paper balance'" (click)="adjust(r.platform, -amount.value)">− Remove funds</button>
+                </td>
+              }
+            </tr>
+          }
+        </tbody>
+      </table>
+      <p class="totals">
+        <span title="Every leg's fees, on both platforms">Total fees</span>
+        <strong>{{ '$' + (a.totalFees | number: '1.2-2') }}</strong>
+        <span class="sep" aria-hidden="true">·</span>
+        <span title="Before fees. Hedges count as locked in: long on one platform and short the same on the other pays the same however it settles, so it only moves while something is unhedged. Each platform's P/L above still marks its side at today's prices.">Gross P/L</span>
+        <strong [class]="pnlClass(a.totalPnl)">{{ dollars(a.totalPnl) }}</strong>
+        <span class="sep" aria-hidden="true">·</span>
+        <span title="Gross P/L less every leg's fees">Net P/L</span>
+        <strong [class]="pnlClass(a.netPnl)">{{ dollars(a.netPnl) }}</strong>
+        @if (a.unpriced.length) {
+          <span class="unpriced muted" [title]="'Unhedged with no price now (settled, or not streaming), so valued at cost: ' + a.unpriced.join(', ')">
+            · {{ a.unpriced.length }} position{{ a.unpriced.length === 1 ? '' : 's' }} at cost
+          </span>
+        }
+        @if (!liveTrading()?.on) {
+          <button type="button" class="reset-paper" (click)="resetPaper()">Reset paper</button>
+        }
+      </p>
+    } @else {
+      <p class="muted note">Paper trading runs only on a local server.</p>
+    }
+  </section>
+
+  <nav class="views" role="tablist" aria-label="Views">
+    <button type="button" role="tab" [attr.aria-selected]="view() === 'trading'" (click)="view.set('trading')">Trading</button>
+    <button type="button" role="tab" [attr.aria-selected]="view() === 'spray'" (click)="view.set('spray')">Spray table</button>
+    <button type="button" role="tab" [attr.aria-selected]="view() === 'analytics'" (click)="view.set('analytics')">Analytics</button>
+  </nav>
+
+  @if (view() === 'spray') {
+    <app-spray-table [games]="games() ?? []" [extras]="extraLists()" [snapshots]="snapshots()" [funds]="funds()"
+                     [live]="!!liveTrading()?.on" (expand)="listExtras($event)" (open)="viewMarket($event)" />
+  } @else if (view() === 'analytics') {
+    <app-trade-analytics [fills]="shownFills()" [orders]="shownOrders()" [live]="isLive()" />
+  }
+
+  <div class="board" [hidden]="view() !== 'trading'" [class.dragging]="dragging()" (drop)="drop($event)" (dragover)="$event.preventDefault()">
+    @for (col of layout().columns; track columnTrack(ci, col); let ci = $index, lastColumn = $last) {
+      <div class="column" [style.flex-grow]="col.width">
+        @for (p of col.panels; track p.id; let pi = $index) {
+          <section
+            class="panel"
+            [class.collapsed]="p.collapsed"
+            [class.drop-before]="dropAt()?.column === ci && dropAt()?.index === pi"
+            [class.drop-after]="pi === col.panels.length - 1 && dropAt()?.column === ci && dropAt()?.index === pi + 1"
+            [class.moving]="dragging() === p.id"
+            [style.height.px]="p.collapsed ? null : p.height"
+            [attr.aria-label]="titles[p.id]"
+            (dragover)="dragOverPanel($event, ci, pi)"
+          >
+            <header class="panel-head">
+              <span
+                class="grip"
+                draggable="true"
+                tabindex="0"
+                role="button"
+                [attr.data-grip]="p.id"
+                [attr.aria-label]="'Move ' + titles[p.id] + ' (arrow keys)'"
+                (dragstart)="dragStart($event, p.id)"
+                (dragend)="dragEnd()"
+                (keydown)="moveByKey($event, p.id, ci, pi)"
+              >
+                <svg width="10" height="14" viewBox="0 0 10 14" aria-hidden="true">
+                  <circle cx="2.5" cy="2.5" r="1.3" /><circle cx="7.5" cy="2.5" r="1.3" /><circle cx="2.5" cy="7" r="1.3" />
+                  <circle cx="7.5" cy="7" r="1.3" /><circle cx="2.5" cy="11.5" r="1.3" /><circle cx="7.5" cy="11.5" r="1.3" />
+                </svg>
+                <span class="panel-title">
+                  {{ titles[p.id] }}
+                  @if (p.id === 'orders') { ({{ working().length }} working) }
+                </span>
+              </span>
+              <button type="button" class="collapse" [attr.aria-expanded]="!p.collapsed" [attr.aria-label]="(p.collapsed ? 'Show ' : 'Hide ') + titles[p.id]" (click)="toggle(p.id)">
+                <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true" [class.closed]="p.collapsed">
+                  <path d="M2 4l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+              </button>
+            </header>
+
+            @if (!p.collapsed) {
+              <div class="panel-body" [class.fill]="p.id === 'prices' || p.id === 'spread'">
+                @switch (p.id) {
+                  @case ('prices') {
+                    <app-time-chart label="Kalshi's and Polymarket's bids and asks over time" [points]="points()" [lines]="priceLines"
+                                    [candleSeries]="priceCandles" [emptyText]="historyError() || 'Loading prices…'" />
+                  }
+                  @case ('spread') {
+                    <app-time-chart label="Kalshi − Polymarket spread over time" [points]="points()" [lines]="spreadLines"
+                                    [candleSeries]="spreadCandles" [zero]="true" initialMode="candles" [orders]="chartOrders()"
+                                    [levels]="breakevenLevels()" [emptyText]="historyError() || 'Loading prices…'"
+                                    (move)="moveOrder($event)" (cancel)="cancel($event)" />
+                  }
+                  @case ('ladder') {
+                    <div class="ladder-trade" role="group" aria-label="Click to trade">
+                      <label class="switch-label">
+                        <input type="checkbox" [checked]="ladderTrading()" [disabled]="!paper() || isExpired()" (change)="ladderTrading.set($any($event.target).checked)" />
+                        Click to trade
+                      </label>
+                      <label>
+                        Qty
+                        <input name="ladderQuantity" type="number" step="1" min="1" [(ngModel)]="ladderQuantity" />
+                      </label>
+                      <span class="muted">
+                        @if (ladderTrading()) {
+                          Click a bid to buy, an ask to sell, at that price.
+                        } @else {
+                          Click a price to use it in order entry.
+                        }
+                      </span>
+                    </div>
+                    @if (ladderTrading() && error()) {
+                      <p class="error" role="alert">{{ error() }}</p>
+                    }
+                    <app-depth-ladder [book]="books().kp" [orders]="ladderOrders()" [breakeven]="breakeven()" [last]="lastTrade()" [trading]="ladderTrading() && !isExpired()" (trade)="ladderTrade($event)" (pick)="pick($event)" (cancel)="cancel($event)" />
+                    @if (depthError()) {
+                      <p class="muted note">{{ depthError() }}</p>
+                    } @else if (depth() && depth()!.full_depth.length < 2) {
+                      <p class="muted note">Only the best prices for {{ depth()!.full_depth.includes('Kalshi') ? 'Polymarket' : 'Kalshi' }} (no live order book).</p>
+                    }
+                  }
+                  @case ('entry') {
+                    @if (isExpired()) {
+                      <p class="expired-note" role="status">This event has finished: trading is closed. Its price history is still shown.</p>
+                    }
+                    <div class="entry-tabs" role="tablist" aria-label="Order entry">
+                      <button type="button" role="tab" [attr.aria-selected]="entryTab() === 'single'" (click)="entryTab.set('single')">Order</button>
+                      <button type="button" role="tab" [attr.aria-selected]="entryTab() === 'range'" (click)="entryTab.set('range')">Range</button>
+                    </div>
+                    @if (entryTab() === 'range') {
+                      @let plan = rangePlan();
+                      <div class="ticket range" role="tabpanel" aria-label="A range of orders on Kalshi − Polymarket">
+                        <span class="ticket-book">Kalshi − Polymarket · a range of orders</span>
+                        <div class="sides" role="radiogroup" aria-label="Side">
+                          <button type="button" role="radio" class="buy" [attr.aria-checked]="range.side === 'buy'" (click)="range.side = 'buy'">Buy</button>
+                          <button type="button" role="radio" class="sell" [attr.aria-checked]="range.side === 'sell'" (click)="range.side = 'sell'">Sell</button>
+                          <button type="button" role="radio" class="both" [attr.aria-checked]="range.side === 'both'" (click)="range.side = 'both'">Both</button>
+                        </div>
+                        @if (range.side === 'both') {
+                          <label class="both-mode">
+                            Prices
+                            <select name="bothMode" [(ngModel)]="both.mode">
+                              <option value="mid">± ¢ from the K − P mid{{ midNow() != null ? ' (' + (midNow()! | number: '1.1-1') + '¢ now)' : '' }}</option>
+                              <option value="fixed">Fixed (¢)</option>
+                            </select>
+                          </label>
+                          <label>
+                            Buys from
+                            <input name="bothBidFrom" type="number" step="0.1" [(ngModel)]="both.bids.fromCents" />
+                          </label>
+                          <label>
+                            Buys to
+                            <input name="bothBidTo" placeholder="optional" type="number" step="0.1" [(ngModel)]="both.bids.toCents" />
+                          </label>
+                          <label>
+                            Sells from
+                            <input name="bothOfferFrom" type="number" step="0.1" [(ngModel)]="both.offers.fromCents" />
+                          </label>
+                          <label>
+                            Sells to
+                            <input name="bothOfferTo" placeholder="optional" type="number" step="0.1" [(ngModel)]="both.offers.toCents" />
+                          </label>
+                        } @else {
+                        <label>
+                          From (¢)
+                          <input name="rangeFrom" type="number" step="0.1" min="-100" max="100" [(ngModel)]="range.fromCents" />
+                        </label>
+                        <label>
+                          To (¢)
+                          <input name="rangeTo" type="number" step="0.1" min="-100" max="100" [(ngModel)]="range.toCents" />
+                        </label>
+                        }
+                        <label>
+                          Step (¢)
+                          <input name="rangeStep" type="number" step="0.1" min="0.1" [(ngModel)]="range.stepCents" />
+                        </label>
+                        <label title="The most to trade at each price">
+                          Qty each
+                          <input name="rangeQuantity" type="number" step="1" min="0" [(ngModel)]="range.quantity" />
+                        </label>
+                        <label title="Optional: only this many of each order work at a time. Once a clip fills (live: once both platforms have filled its legs), the next goes up at the same price, until Qty each has traded. Only a clip holds money.">
+                          Clip each
+                          <input name="rangeClip" type="number" step="1" min="0" placeholder="all" [(ngModel)]="range.clip" />
+                        </label>
+                        @if (range.side === 'both') {
+                          @let orders = bothPlan();
+                          @let buys = orders.filter(isBuy).length;
+                          <p class="plan">
+                            @if (orders.length) {
+                              {{ buys }} buy{{ buys === 1 ? '' : 's' }} and {{ orders.length - buys }} sell{{ orders.length - buys === 1 ? '' : 's' }}
+                              of {{ range.quantity || 0 }} · {{ orders.length * (range.quantity || 0) | number: '1.0-0' }} contracts
+                              @if (orders.length > maxRange) {
+                                <strong class="loss">(at most {{ maxRange }} at once)</strong>
+                              }
+                              @if (bothOverlap()) {
+                                <strong class="loss">(the buys reach the sells)</strong>
+                              }
+                            } @else if (both.mode === 'mid' && midNow() == null) {
+                              No K − P mid right now: use fixed prices.
+                            } @else {
+                              Enter where the buys and sells start, a step and a quantity.
+                            }
+                          </p>
+                          <button type="button" class="place-range both"
+                                  [disabled]="busy() || !paper() || isExpired() || !orders.length || orders.length > maxRange || bothOverlap()" (click)="placeRange()">
+                            Place {{ orders.length || '' }} orders, both sides
+                          </button>
+                        } @else {
+                        <p class="plan">
+                          @if (plan.length) {
+                            {{ plan.length }} {{ range.side }} order{{ plan.length === 1 ? '' : 's' }} of {{ range.quantity || 0 }}
+                            from {{ plan[0] / 100 | number: '1.2-3' }} to {{ plan[plan.length - 1] / 100 | number: '1.2-3' }}
+                            · {{ plan.length * (range.quantity || 0) | number: '1.0-0' }} contracts
+                            @if (plan.length > maxRange) {
+                              <strong class="loss">(at most {{ maxRange }} at once)</strong>
+                            }
+                          } @else {
+                            Enter both ends and a step, or click two prices in the book.
+                          }
+                        </p>
+                        <button type="button" class="place-range" [class.buy]="range.side === 'buy'" [class.sell]="range.side === 'sell'"
+                                [disabled]="busy() || !paper() || isExpired() || !plan.length || plan.length > maxRange" (click)="placeRange()">
+                          Place {{ plan.length || '' }} {{ range.side === 'buy' ? 'buys' : 'sells' }}
+                        </button>
+                        }
+                      </div>
+                    } @else {
+                    <div class="ticket" role="tabpanel" aria-label="Order on Kalshi − Polymarket">
+                      <span class="ticket-book">Kalshi − Polymarket</span>
+                      <label>
+                        Limit (¢)
+                        <input name="price" type="number" step="0.1" min="-100" max="100" [(ngModel)]="ticket.limitCents" />
+                      </label>
+                      <label title="The most to trade">
+                        Qty
+                        <input name="quantity" type="number" step="1" min="0" [(ngModel)]="ticket.quantity" />
+                      </label>
+                      <label title="Optional: only this many work at a time. Once a clip fills (live: once both platforms have filled its legs), the next goes up at the same limit, until Qty has traded. Only a clip holds money.">
+                        Clip
+                        <input name="clip" type="number" step="1" min="0" placeholder="all" [(ngModel)]="ticket.clip" />
+                      </label>
+                      <button type="button" class="buy" [disabled]="busy() || !paper() || isExpired()" (click)="place('buy')">Buy</button>
+                      <button type="button" class="sell" [disabled]="busy() || !paper() || isExpired()" (click)="place('sell')">Sell</button>
+                    </div>
+                    }
+                    @if (error()) {
+                      <p class="error" role="alert">{{ error() }}</p>
+                    }
+                    <p class="muted note">
+                      Buy: Kalshi at its ask, sell Polymarket at its bid. Sell: the reverse. Buying below 0 or selling above 0 has edge;
+                      the gold lines mark breakeven after fees. Click a row in the book to use its price.
+                      @if (liveTrading()?.on) {
+                        <strong>Live trading is on: new orders send real orders to Kalshi and Polymarket when they fill.</strong>
+                      } @else {
+                        Paper trading: nothing is sent to Kalshi or Polymarket.
+                      }
+                    </p>
+                  }
+                  @case ('orders') {
+                    <app-orders-grid [instruments]="instruments()" [current]="symbol()" [live]="!!liveTrading()?.on"
+                                     (cancel)="cancel($event)" (cancelSymbol)="cancelSymbol($event)" (cancelAll)="cancelAll()" />
+                    @if (error()) {
+                      <p class="error" role="alert">{{ error() }}</p>
+                    }
+                  }
+                }
+              </div>
+              <div class="resize" role="separator" aria-orientation="horizontal" [attr.aria-label]="'Resize ' + titles[p.id]" (pointerdown)="startResize($event, p.id)"></div>
+            }
+          </section>
+        }
+        <div class="column-end" (dragover)="dragOverEnd($event, ci)"></div>
+      </div>
+      @if (!lastColumn) {
+        <div class="splitter" role="separator" aria-orientation="vertical" aria-label="Resize columns" (pointerdown)="startSplit($event, ci)"></div>
+      }
+    }
+    @if (dragging() && layout().columns.length < 4) {
+      <div class="new-column" [class.active]="dropAt()?.column === layout().columns.length" (dragover)="dragOverEnd($event, layout().columns.length)">
+        New column
+      </div>
+    }
+  </div>
+</div>

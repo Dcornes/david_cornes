@@ -48,8 +48,12 @@ class KalshiKey:
 
     def headers(self, now_ms: int | None = None) -> dict[str, str]:
         """The signed handshake headers."""
+        return self.signed("GET", PATH, now_ms)
+
+    def signed(self, method: str, path: str, now_ms: int | None = None) -> dict[str, str]:
+        """Headers signing a request: `path` from /trade-api on, without its query string."""
         timestamp = str(now_ms if now_ms is not None else int(time.time() * 1000))
-        message = (timestamp + "GET" + PATH).encode()
+        message = (timestamp + method.upper() + path.split("?")[0]).encode()
         if isinstance(self.private_key, ed25519.Ed25519PrivateKey):
             signature = self.private_key.sign(message)
         else:
@@ -71,9 +75,16 @@ class YesBook:
         ask = (round(1 - no_bid[0], 4), no_bid[1]) if no_bid else None
         return quote(self.yes.highest(), ask)
 
+    def depth(self, count: int) -> dict:
+        """The yes contract's best `count` bids (highest first) and asks (lowest first, each 1 minus
+        a no bid), as (price, quantity)."""
+        return {"bids": self.yes.top(count, highest=True),
+                "asks": [(round(1 - p, 4), size) for p, size in self.no.top(count, highest=True)]}
+
 
 async def stream(key: KalshiKey, tickers: list[str], on_quote: Callable[[str, dict], None], url: str = URL) -> None:
-    """Call on_quote(market ticker, yes quote) whenever a market's book changes. Returns or raises
+    """Call on_quote(market ticker, yes quote) whenever a market's book changes; the quote's "book"
+    is the market's YesBook, for the levels beyond the best ones. Returns or raises
     when the connection ends (the caller reconnects); a missed delta raises too, since the book
     can't be trusted after a gap."""
     books: dict[str, YesBook] = {}
@@ -99,4 +110,4 @@ async def stream(key: KalshiKey, tickers: list[str], on_quote: Callable[[str, di
                 book.no.replace(body.get("no_dollars_fp") or [])
             else:
                 (book.yes if body["side"] == "yes" else book.no).add(body["price_dollars"], body["delta_fp"])
-            on_quote(ticker, book.quote())
+            on_quote(ticker, {**book.quote(), "book": book})

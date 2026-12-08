@@ -1,0 +1,114 @@
+/* Shared by the trading screen's charts: a caption row (title, buttons, values), then a plot that
+   fills the rest of its panel. */
+:host {
+  display: block;
+  height: 100%;
+}
+
+figure {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  margin: 0;
+}
+
+figcaption {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.75rem;
+  align-items: center;
+  margin-bottom: 0.25rem;
+  font-size: 0.8125rem;
+}
+
+.title {
+  font-weight: 600;
+}
+
+.buttons {
+  display: flex;
+  gap: 0.2rem;
+}
+
+.buttons button {
+  padding: 0.1rem 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.buttons button[aria-pressed='true'] {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.buttons button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.legend {
+  display: flex;
+  gap: 0.75rem;
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+.legend i {
+  display: inline-block;
+  width: 0.75rem;
+  height: 2px;
+  margin-right: 0.3rem;
+  vertical-align: middle;
+}
+
+.values {
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.plot {
+  flex: 1;
+  min-height: 120px;
+  overflow: hidden;
+}
+
+svg {
+  display: block;
+}
+
+.grid {
+  stroke: var(--line);
+  stroke-width: 1;
+}
+
+.zero {
+  stroke: var(--muted);
+  stroke-dasharray: 3 3;
+}
+
+.cross {
+  stroke: var(--muted);
+  stroke-width: 1;
+}
+
+.axis {
+  fill: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.empty {
+  display: grid;
+  height: 100%;
+  margin: 0;
+  place-items: center;
+  font-size: 0.8125rem;
+}

@@ -1,0 +1,290 @@
+"""The spread trading screen's orders and trades, saved to the database (tables from migration 0011)
+and read back when the server starts (see load), so working orders, fills and the accounts carry on.
+
+Every change to an order (placed, filled more, cancelled) is written to `orders`, keyed by its
+client_order_id (from the client_order_ids sequence, see order_ids); each fill is a row in
+`trades` (joined to its order on client_order_id) with its legs in `kalshi_trades` and
+`polymarket_trades` (joined on trade_id). A live order's legs are written again once the platforms
+answer (app/live_orders.py), with their order and trade (fill) ids, what filled and at what price.
+`live` is false for paper orders.
+
+Only a local server writes them (paper trading is local only), and only with a database. Writes go
+through one background thread in order, so a trade is never written before its order and the price
+feeds never wait for the database; a failed write is logged and skipped.
+"""
+
+import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
+from datetime import datetime
+
+from app import db, paper_trading
+
+log = logging.getLogger(__name__)
+
+TABLES = {"Kalshi": ("kalshi_trades", "ticker"), "Polymarket": ("polymarket_trades", "token_id")}
+
+_writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="order-store")
+
+UPSERT_ORDER = """
+    INSERT INTO orders (client_order_id, live, symbol, book, side, limit_price, quantity,
+                        filled, status, reason, ticker, placed_at, arrival_price, clip_quantity, updated_at)
+    VALUES (%(id)s, %(live)s, %(symbol)s, %(book)s, %(side)s, %(price)s,
+            %(quantity)s, %(filled)s, %(status)s, %(reason)s, %(ticker)s, %(placed)s, %(arrival)s, %(clip)s, now())
+    ON CONFLICT (client_order_id) DO UPDATE
+    SET filled = EXCLUDED.filled, status = EXCLUDED.status, reason = EXCLUDED.reason, updated_at = now()
+"""
+
+INSERT_TRADE = """
+    INSERT INTO trades (trade_id, client_order_id, live, symbol, book, side, price, quantity, fees,
+                        fees_known, gross_pnl, net_pnl, traded_at)
+    VALUES (%(trade_id)s, %(client_order_id)s, %(live)s, %(symbol)s, %(book)s, %(side)s, %(price)s,
+            %(quantity)s, %(fees)s, %(fees_known)s, %(gross_pnl)s, %(net_pnl)s, %(at)s)
+    ON CONFLICT (trade_id) DO NOTHING
+"""
+
+LOAD_ORDERS = """
+    SELECT client_order_id, symbol, book, side, limit_price, quantity, filled, status, placed_at,
+           live, ticker, reason, arrival_price, clip_quantity
+    FROM orders
+    WHERE status = 'open' OR client_order_id IN (
+        SELECT client_order_id FROM orders WHERE status <> 'open' ORDER BY client_order_id DESC LIMIT %(keep)s)
+    ORDER BY client_order_id
+"""
+
+LOAD_TRADES = """
+    SELECT t.trade_id, t.client_order_id, t.live, t.symbol, t.book, t.side, t.price, t.quantity, t.fees,
+           t.fees_known, t.gross_pnl, t.net_pnl, t.traded_at, o.limit_price, o.arrival_price, o.placed_at
+    FROM trades t JOIN orders o USING (client_order_id)
+    WHERE t.live OR traded_at > coalesce((SELECT max(reset_at) FROM trading_resets), '-infinity')
+    ORDER BY t.traded_at, t.trade_id
+"""  # paper fills from before the latest reset of the paper accounts are left out
+
+REVIEW_ORDERS = """
+    SELECT client_order_id, symbol, book, side, limit_price, quantity, filled, status, placed_at,
+           live, ticker, reason, arrival_price, clip_quantity
+    FROM orders
+    WHERE live OR placed_at > coalesce((SELECT max(reset_at) FROM trading_resets), '-infinity')
+    ORDER BY client_order_id
+"""  # like LOAD_TRADES: paper orders from before the latest reset are left out
+
+RECORD_RESET = "INSERT INTO trading_resets DEFAULT VALUES"
+RECORD_ADJUSTMENT = "INSERT INTO trading_adjustments (platform, amount) VALUES (%(platform)s, %(amount)s)"
+LOAD_ADJUSTMENTS = """
+    SELECT platform, amount FROM trading_adjustments
+    WHERE adjusted_at > coalesce((SELECT max(reset_at) FROM trading_resets), '-infinity')
+    ORDER BY adjusted_at, id
+"""  # money added to or taken from the paper accounts since their latest reset
+
+
+def record_adjustment(platform: str, amount: float) -> None:
+    """Note money added to (or taken from) a paper account (see load)."""
+    if enabled():
+        with db.pooled_connection() as connection:
+            connection.execute(RECORD_ADJUSTMENT, {"platform": platform, "amount": amount})
+
+
+def record_reset() -> None:
+    """Note that the paper accounts were reset now (see load)."""
+    if enabled():
+        with db.pooled_connection() as connection:
+            connection.execute(RECORD_RESET)
+
+
+def insert_leg(platform: str) -> str:
+    """A leg's row; written again (updated) when a live leg's platform answers."""
+    table, instrument = TABLES[platform]
+    return f"""
+        INSERT INTO {table} (trade_id, client_order_id, live, {instrument}, exchange_order_id,
+                             exchange_trade_ids, status, message, action, limit_price, price, quantity,
+                             fee, best_price, best_quantity, position, latency_ms, traded_at)
+        VALUES (%(trade_id)s, %(client_order_id)s, %(live)s, %(instrument)s, %(exchange_order_id)s,
+                %(exchange_trade_ids)s, %(status)s, %(message)s, %(action)s, %(limit_price)s, %(price)s,
+                %(quantity)s, %(fee)s, %(best_price)s, %(best_quantity)s, %(position)s, %(latency_ms)s, %(at)s)
+        ON CONFLICT (trade_id) DO UPDATE
+        SET exchange_order_id = EXCLUDED.exchange_order_id, exchange_trade_ids = EXCLUDED.exchange_trade_ids,
+            status = EXCLUDED.status, message = EXCLUDED.message, limit_price = EXCLUDED.limit_price,
+            price = EXCLUDED.price, quantity = EXCLUDED.quantity, fee = EXCLUDED.fee,
+            position = EXCLUDED.position, latency_ms = EXCLUDED.latency_ms
+    """
+
+
+def load_legs(platform: str) -> str:
+    table, _ = TABLES[platform]
+    return f"""
+        SELECT trade_id, action, price, quantity, fee, status, message, limit_price, exchange_order_id,
+               exchange_trade_ids, best_price, best_quantity, position, latency_ms
+        FROM {table}
+    """
+
+
+def enabled() -> bool:
+    return paper_trading.enabled() and db.engine() is not None
+
+
+ID_BLOCK = 100  # client order ids taken from the database at a time, kept ready in memory
+ID_LOW = 40  # fewer ready than this: take another block in the background
+_ids: list[int] = []
+_ids_lock = threading.Lock()
+
+
+def next_order_ids(count: int) -> list[int] | None:
+    """The next `count` client order ids from the database, which remembers the last one across
+    restarts (in one round trip); None without a database. Raises if the database fails."""
+    if not enabled():
+        return None
+    with db.pooled_connection() as connection:
+        rows = connection.execute("SELECT nextval('client_order_ids') FROM generate_series(1, %s)", (count,)).fetchall()
+    return [row[0] for row in rows]
+
+
+def order_ids(count: int) -> list[int | None]:
+    """Client order ids for `count` new orders: from a block taken from the database ahead of time,
+    so placing an order doesn't wait on it (Neon is ~100 ms a round trip away, more if it's asleep).
+    Ids the server never used (it stopped) are skipped, which is fine: they only have to be new.
+    Nones without a database (the server then counts from 1 itself). Raises if the database fails."""
+    with _ids_lock:
+        if len(_ids) < count:
+            more = next_order_ids(count - len(_ids) + ID_BLOCK)
+            if more is None:
+                return [None] * count
+            _ids.extend(more)
+        taken = _ids[:count]
+        del _ids[:count]
+        low = len(_ids) < ID_LOW
+    if low:
+        _writer.submit(_top_up)
+    return taken
+
+
+def _top_up() -> None:
+    """Take another block of ids, in the background, while there are few left."""
+    try:
+        with _ids_lock:
+            if len(_ids) < ID_LOW and (more := next_order_ids(ID_BLOCK)):
+                _ids.extend(more)
+    except Exception:  # the next order will try again (and say so if it can't)
+        log.exception("Couldn't take more client order ids")
+
+
+def warm_order_ids() -> None:
+    """Have ids ready before the first order (at start, after reading back the saved orders)."""
+    if enabled():
+        _writer.submit(_top_up)
+
+
+def rows(orders: list[paper_trading.Order], fills: list[dict], instruments: dict[str, dict[str, str | None]]) -> tuple:
+    """What to write, copied now (the orders keep changing): order rows, trade rows, and
+    (platform, leg row) pairs. `instruments` is symbol -> platform -> its market (ticker, token)."""
+    order_rows = [dict(vars(o)) for o in orders]
+    trade_rows, leg_rows = [], []
+    for fill in fills:
+        live = bool(fill.get("live"))
+        trade_rows.append({**fill, "live": live})
+        for leg in fill["legs"]:
+            leg_rows.append((leg["platform"], {
+                "trade_id": fill["trade_id"], "client_order_id": fill["client_order_id"], "live": live,
+                "instrument": instruments.get(fill["symbol"], {}).get(leg["platform"]),
+                # The platform's ids from its order and fill replies: none for paper trades.
+                "exchange_order_id": leg.get("exchange_order_id"), "exchange_trade_ids": leg.get("exchange_trade_ids"),
+                "status": leg.get("status", "paper"), "message": leg.get("message"),
+                "action": leg["action"], "limit_price": leg.get("limit_price"), "price": leg["price"],
+                "quantity": leg.get("quantity", fill["quantity"]), "fee": leg["fee"],
+                "best_price": leg.get("best_price"), "best_quantity": leg.get("best_quantity"),
+                "position": leg.get("position"), "latency_ms": leg.get("latency_ms"), "at": fill["at"],
+            }))
+    return order_rows, trade_rows, leg_rows
+
+
+def write(order_rows: list[dict], trade_rows: list[dict], leg_rows: list[tuple[str, dict]]) -> None:
+    try:
+        with db.pooled_connection() as connection, connection.cursor() as cursor:
+            if order_rows:
+                cursor.executemany(UPSERT_ORDER, order_rows)
+            if trade_rows:
+                cursor.executemany(INSERT_TRADE, trade_rows)
+            for platform, row in leg_rows:
+                cursor.execute(insert_leg(platform), row)
+    except Exception:  # the trading screen goes on without its record
+        log.exception("Couldn't save %d orders and %d trades", len(order_rows), len(trade_rows))
+
+
+def save(orders: list[paper_trading.Order], fills: list[dict] = (),
+         instruments: dict[str, dict[str, str | None]] | None = None) -> None:
+    """Save orders as they are now, and new fills (or live fills' answered legs), in the background
+    (if there's a database)."""
+    if (orders or fills) and enabled():
+        _writer.submit(write, *rows(list(orders), list(fills), instruments or {}))
+
+
+def number(value) -> float | None:
+    return None if value is None else float(value)
+
+
+def iso(value) -> str:
+    return value.isoformat() if isinstance(value, datetime) else str(value)
+
+
+def to_order(row: tuple) -> paper_trading.Order:
+    order_id, symbol, book, side, price, quantity, filled, status, placed, live, ticker, reason, *rest = row
+    arrival = rest[0] if rest else None
+    clip = rest[1] if len(rest) > 1 else None
+    return paper_trading.Order(order_id, symbol, book, side, float(price), float(quantity), float(filled),
+                               status, iso(placed), bool(live), ticker, reason, number(arrival), number(clip))
+
+
+def to_leg(platform: str, row: tuple) -> dict:
+    _, action, price, quantity, fee, status, message, limit_price, order_id, trade_ids, best, best_quantity, position, *rest = row
+    latency = rest[0] if rest else None
+    leg = {"platform": platform, "action": action, "price": float(price), "status": status,
+           "best_price": number(best), "best_quantity": number(best_quantity), "fee": number(fee),
+           "position": number(position)}
+    if status != "paper":  # a live leg: what was sent and what the platform said
+        leg |= {"quantity": float(quantity), "limit_price": number(limit_price), "exchange_order_id": order_id,
+                "exchange_trade_ids": list(trade_ids) if trade_ids else None, "message": message}
+        if latency is not None:
+            leg["latency_ms"] = int(latency)
+    return leg
+
+
+def to_fill(row: tuple, legs: dict[str, list[dict]]) -> dict:
+    trade_id, order_id, live, symbol, book, side, price, quantity, fees, fees_known, gross, net, at, *order_row = row
+    limit, arrival, placed = (order_row + [None] * 3)[:3]  # the fill's order: its limit, arrival price and when placed
+    order = {platform: i for i, platform in enumerate(paper_trading.BOOKS.get(book, ()))}
+    return {"order_id": order_id, "client_order_id": order_id, "trade_id": trade_id, "live": bool(live),
+            "symbol": symbol, "book": book, "side": side, "price": float(price), "quantity": float(quantity),
+            "limit": number(limit), "arrival": number(arrival), "placed": iso(placed) if placed else None,
+            "legs": sorted(legs.get(trade_id, []), key=lambda leg: order.get(leg["platform"], 9)),
+            "fees": float(fees), "fees_known": bool(fees_known), "gross_pnl": float(gross), "net_pnl": float(net),
+            "at": iso(at)}
+
+
+def load(keep: int = paper_trading.MAX_ORDERS) -> tuple[list[paper_trading.Order], list[dict], list[dict]] | None:
+    """The saved orders (every open one, and the latest `keep` finished), every fill with its
+    legs, oldest first, and the paper accounts' adjustments since their last reset; None without a
+    database. Raises if the database fails."""
+    if not enabled():
+        return None
+    with db.pooled_connection() as connection:
+        orders = [to_order(row) for row in connection.execute(LOAD_ORDERS, {"keep": keep}).fetchall()]
+        legs: dict[str, list[dict]] = {}
+        for platform in TABLES:
+            for row in connection.execute(load_legs(platform)).fetchall():
+                legs.setdefault(row[0], []).append(to_leg(platform, row))
+        fills = [to_fill(row, legs) for row in connection.execute(LOAD_TRADES).fetchall()]
+        adjustments = [{"platform": platform, "amount": float(amount)}
+                       for platform, amount in connection.execute(LOAD_ADJUSTMENTS).fetchall()]
+    return orders, fills, adjustments
+
+
+def review() -> dict | None:
+    """Every order and fill since the paper accounts' last reset (and every live one), for the
+    trading screen's review charts: the screen itself keeps only the latest (MAX_ORDERS, MAX_FILLS).
+    Fills come without their legs. None without a database. Raises if the database fails."""
+    if not enabled():
+        return None
+    with db.pooled_connection() as connection:
+        orders = [asdict(to_order(row)) for row in connection.execute(REVIEW_ORDERS).fetchall()]
+        fills = [to_fill(row, {}) for row in connection.execute(LOAD_TRADES).fetchall()]
+    return {"orders": orders, "fills": fills}

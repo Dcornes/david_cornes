@@ -1,0 +1,122 @@
+import { MarketSnapshot } from '../shared/markets/market-stream';
+import { PaperFill } from '../predictions-page/paper';
+import { candles, exchangePnl, isToday, lockedPnl, mid, rangePrices, reserved, unsettled, working } from './trading-stats';
+
+function snapshot(kalshi: [string, string], polymarket: [string, string]): MarketSnapshot {
+  const side = (exchange: string, [bid, ask]: [string, string]) => ({ exchange, bid, ask, bid_quantity: '100', ask_quantity: '100', timestamp: '' });
+  return { symbol: 'Cowboys win', exchanges: [side('Kalshi', kalshi), side('Polymarket', polymarket)] } as unknown as MarketSnapshot;
+}
+
+function fill(side: 'buy' | 'sell', kalshi: number, polymarket: number, quantity: number, at = '2026-12-07T15:00:00Z'): PaperFill {
+  const [k, p] = side === 'buy' ? (['buy', 'sell'] as const) : (['sell', 'buy'] as const);
+  return {
+    order_id: 1,
+    symbol: 'Cowboys win',
+    book: 'Kalshi-Polymarket',
+    side,
+    price: kalshi - polymarket,
+    quantity,
+    legs: [
+      { platform: 'Kalshi', action: k, price: kalshi, fee: 0.1 },
+      { platform: 'Polymarket', action: p, price: polymarket, fee: 0.05 },
+    ],
+    fees: 0.15,
+    fees_known: true,
+    gross_pnl: 0,
+    net_pnl: 0,
+    total_pnl: 0,
+    at,
+  } as PaperFill;
+}
+
+describe('the trading screen', () => {
+  it('takes mid prices from each platform', () => {
+    const s = snapshot(['0.29', '0.30'], ['0.28', '0.29']);
+    expect([mid(s, 'Kalshi'), mid(s, 'Polymarket'), mid(s, 'Other')]).toEqual([0.295, 0.285, null]);
+  });
+
+  it('makes candles of the spread and its mirror', () => {
+    const points: [number, number, number][] = [
+      [0, 0.3, 0.29],
+      [30_000, 0.31, 0.28],
+      [59_000, 0.3, 0.3],
+      [60_000, 0.32, 0.3],
+    ];
+    expect(candles(points, 60_000, true)).toEqual([
+      { t: 0, open: 0.01, high: 0.03, low: 0, close: 0 },
+      { t: 60_000, open: 0.02, high: 0.02, low: 0.02, close: 0.02 },
+    ]);
+    expect(candles(points, 60_000, false)[0]).toEqual({ t: 0, open: -0.01, high: 0, low: -0.03, close: 0 });
+  });
+
+  it('works out each platform’s P/L, marking what’s left at what it would sell for', () => {
+    const bySymbol = new Map([['Cowboys win', snapshot(['0.29', '0.30'], ['0.28', '0.29'])]]);
+    const pnl = exchangePnl([fill('buy', 0.3, 0.28, 10)], bySymbol, ['Kalshi', 'Polymarket']);
+    // Kalshi: paid 3.00 for 10 YES now worth 2.90 at the bid. Polymarket: got 2.80 for 10 short, 2.90 to buy back.
+    expect(pnl['Kalshi'].gross).toBeCloseTo(-0.1, 10);
+    expect(pnl['Kalshi'].net).toBeCloseTo(-0.2, 10);
+    expect(pnl['Polymarket'].gross).toBeCloseTo(-0.1, 10);
+    expect(pnl['Polymarket'].fees).toBeCloseTo(0.05, 10);
+  });
+
+  it('counts closed trades as cash only, and values a position with no prices at its cost', () => {
+    const fills = [fill('buy', 0.3, 0.28, 10), fill('sell', 0.32, 0.27, 10)];
+    const closed = exchangePnl(fills, new Map(), ['Kalshi', 'Polymarket']);
+    expect(closed['Kalshi'].gross).toBeCloseTo(0.2, 10); // bought at 30, sold at 32
+    expect(closed['Polymarket'].gross).toBeCloseTo(0.1, 10); // sold at 28, bought at 27
+    // with no prices now, what's held is valued at what it cost, and named
+    const unpriced = exchangePnl([fill('buy', 0.3, 0.28, 10)], new Map(), ['Kalshi'])['Kalshi'];
+    expect(unpriced.gross).toBe(0);
+    expect(unpriced.unpriced).toEqual(['Cowboys win']);
+  });
+
+  it('counts hedges as locked in the total: it doesn’t move with prices, only what’s unhedged does', () => {
+    const hedged = [fill('buy', 0.3, 0.33, 10)]; // bought K at 30, sold P at 33: 3¢ × 10 locked in
+    for (const prices of [snapshot(['0.29', '0.30'], ['0.28', '0.29']), snapshot(['0.70', '0.72'], ['0.69', '0.71'])]) {
+      const total = lockedPnl(hedged, new Map([['Cowboys win', prices]]), ['Kalshi', 'Polymarket']);
+      expect(total.gross).toBeCloseTo(0.3, 10);
+      expect(total.net).toBeCloseTo(0.15, 10); // less both legs' fees
+    }
+    expect(lockedPnl(hedged, new Map(), ['Kalshi', 'Polymarket']).unpriced).toEqual([]); // needs no prices
+    // a Kalshi leg alone: 10 YES left open, marked at Kalshi's bid
+    const kalshiOnly = [{ ...hedged[0], legs: [hedged[0].legs[0]] }];
+    const open = lockedPnl(kalshiOnly, new Map([['Cowboys win', snapshot(['0.35', '0.36'], ['0.1', '0.2'])]]), ['Kalshi', 'Polymarket']);
+    expect(open.gross).toBeCloseTo(0.5, 10); // paid 3.00, worth 3.50
+    expect(lockedPnl(kalshiOnly, new Map(), ['Kalshi', 'Polymarket']).unpriced).toEqual(['Cowboys win']);
+  });
+
+  it('holds money for a reload order’s clip only', () => {
+    const order = { status: 'open', quantity: 100, filled: 0, clip: 10 };
+    expect(working(order)).toBe(10);
+    expect(working({ ...order, filled: 14 })).toBe(6); // 4 of the second clip filled
+    expect(working({ ...order, filled: 20, waiting: true })).toBe(0); // live: waiting for its legs
+    expect(working({ ...order, filled: 95 })).toBe(5); // only 5 left
+    expect(reserved([order, { status: 'open', quantity: 30, filled: 10 }], ['Kalshi'])['Kalshi']).toBe(30);
+    expect(reserved([{ ...order, filled: 20, waiting: true }], ['Kalshi'])['Kalshi']).toBe(10); // the next clip
+  });
+
+  it('knows which fills are from today', () => {
+    const now = new Date(2026, 11, 7, 12);
+    expect(isToday(new Date(2026, 11, 7, 1).toISOString(), now)).toBe(true);
+    expect(isToday(new Date(2026, 11, 6, 23).toISOString(), now)).toBe(false);
+  });
+
+  it("adds up what's tied up in filled contracts that haven't settled, freeing it as they're closed", () => {
+    const fill = (action: 'buy' | 'sell', price: number, quantity: number) =>
+      ({ symbol: 'Cowboys win', quantity, legs: [{ platform: 'Kalshi', action, price, fee: 0 }] }) as unknown as PaperFill;
+    expect(unsettled([fill('buy', 0.3, 10)], ['Kalshi'])['Kalshi']).toBeCloseTo(3); // 10 YES at 30¢
+    expect(unsettled([fill('sell', 0.3, 10)], ['Kalshi'])['Kalshi']).toBeCloseTo(7); // 10 NO at 70¢
+    expect(unsettled([fill('buy', 0.3, 10), fill('sell', 0.4, 4)], ['Kalshi'])['Kalshi']).toBeCloseTo(1.8); // 6 left at 30¢
+    expect(unsettled([fill('buy', 0.3, 10), fill('sell', 0.4, 10)], ['Kalshi'])['Kalshi']).toBe(0);
+    expect(unsettled([fill('buy', 0.3, 2), fill('sell', 0.4, 5)], ['Kalshi'])['Kalshi']).toBeCloseTo(1.8); // now 3 NO at 60¢
+  });
+
+  it('lists a range of order prices, both ends included', () => {
+    expect(rangePrices(-10, -20, 1)).toEqual([-10, -11, -12, -13, -14, -15, -16, -17, -18, -19, -20]);
+    expect(rangePrices(-20, -10, 5)).toEqual([-20, -15, -10]);
+    expect(rangePrices(1, 2, 0.3)).toEqual([1, 1.3, 1.6, 1.9]);
+    expect(rangePrices(5, 5, 1)).toEqual([5]);
+    expect(rangePrices(null, 5, 1)).toEqual([]);
+    expect(rangePrices(1, 5, 0)).toEqual([]);
+  });
+});

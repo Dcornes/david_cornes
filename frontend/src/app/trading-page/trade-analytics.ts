@@ -1,0 +1,757 @@
+import { DatePipe, DecimalPipe } from '@angular/common';
+import { Component, computed, effect, input, signal, untracked } from '@angular/core';
+import { PaperFill, PaperOrder } from '../predictions-page/paper';
+import {
+  busiestMinutes, byFillPrice, byWait, cumulative, execution, Execution, fillByDistance, fillRate, groupBy, smallFills, hedgeOutcomes, hedges, histogram, legsByPlatform, Markout, MARKOUT_MINUTES, markouts,
+  markoutSummary, netByMarket, summarize,
+} from './analytics-stats';
+import { isToday, PricePoint } from './trading-stats';
+import { LegendItem, XYChart, XYPoint } from './xy-chart';
+
+const WIN = '#2a78d6';
+const LOSS = '#e34948';
+const KALSHI = '#2a78d6';
+const POLYMARKET = '#c27c0e';
+/** A hedge leg slower than this (ms) is listed as slow. */
+const SLOW_MS = 1000;
+
+/** Fills listed at most (newest first). */
+const ROWS = 200;
+
+/**
+ * Execution analytics for the trading screen's fills (paper or live, as on show): slippage from
+ * the price when each order went in, improvement on its limit, each leg's cost past its platform's
+ * best price, time to fill and fill rate, then by market, by platform and fill by fill.
+ */
+@Component({
+  selector: 'app-trade-analytics',
+  imports: [DatePipe, DecimalPipe, XYChart],
+  template: `
+    <div class="analytics">
+      <div class="tools">
+        <div class="range" role="radiogroup" aria-label="Period">
+          <button type="button" role="radio" [attr.aria-checked]="period() === 'today'" (click)="period.set('today')">Today</button>
+          <button type="button" role="radio" [attr.aria-checked]="period() === 'all'" (click)="period.set('all')">All fills</button>
+        </div>
+        <label class="market-pick">
+          <span class="visually-hidden">Market</span>
+          <select [value]="market()" (change)="market.set($any($event.target).value)" [disabled]="!marketOptions().length">
+            <option value="">All markets ({{ periodFills().length }} fills)</option>
+            @for (m of marketOptions(); track m.symbol) {
+              <option [value]="m.symbol" [selected]="m.symbol === market()">{{ m.symbol }} ({{ m.fills }} {{ m.fills === 1 ? 'fill' : 'fills' }})</option>
+            }
+          </select>
+        </label>
+        <span class="muted">Cents per contract on the K−P book. Slippage is a cost: above zero is worse than expected.</span>
+      </div>
+
+      @let s = summary();
+      <div class="tiles">
+        <div class="tile"><span class="label">Fills</span><strong>{{ s.fills }}</strong><span class="muted">{{ s.contracts | number: '1.0-0' }} contracts</span></div>
+        <div class="tile" title="Fill price vs the book's best price when the order went in (contract-weighted)">
+          <span class="label">Slippage vs arrival</span><strong [class]="tone(s.slippage)">{{ signed(s.slippage) }}</strong><span class="muted">worst {{ signed(s.worst) }}</span>
+        </div>
+        <div class="tile" title="How much better than its limit each fill was (contract-weighted)">
+          <span class="label">Limit improvement</span><strong>{{ signed(s.improvement) }}</strong><span class="muted">better than the limit</span>
+        </div>
+        <div class="tile" title="Both legs' cost of trading past each platform's best price as it filled (contract-weighted)">
+          <span class="label">Leg slippage</span><strong [class]="tone(s.legSlippage)">{{ signed(s.legSlippage) }}</strong><span class="muted">past the best prices</span>
+        </div>
+        <div class="tile" title="Median time from an order going in to its fill">
+          <span class="label">Time to fill</span><strong>{{ wait(s.medianWait) }}</strong><span class="muted">median</span>
+        </div>
+        <div class="tile" title="Contracts filled out of those asked for on finished (filled or cancelled) orders">
+          <span class="label">Fill rate</span><strong>{{ rate() == null ? '–' : (rate()! * 100 | number: '1.0-0') + '%' }}</strong><span class="muted">finished orders</span>
+        </div>
+        <div class="tile"><span class="label">Fees</span><strong>{{ s.fees == null ? '–' : (s.fees | number: '1.2-2') + '¢' }}</strong><span class="muted">per contract</span></div>
+        <div class="tile"><span class="label">Net</span><strong [class]="pnl(s.net)">{{ signed(s.net) }}</strong><span class="muted">per contract</span></div>
+      </div>
+
+      @if (!executions().length) {
+        <p class="muted empty">No fills {{ period() === 'today' ? 'today' : 'yet' }}.</p>
+      } @else {
+        <h2 class="part">What the trades say
+          <button type="button" class="refresh" (click)="loadReview()" [disabled]="reviewing()">{{ reviewing() ? 'Reading…' : 'Refresh' }}</button>
+          <span class="muted note-inline">{{ reviewNote() }}</span>
+        </h2>
+        @let busy = busiest();
+        @let small = tiny();
+        <div class="tiles">
+          <div class="tile" title="Share of the net P/L made in the 5 minutes that made the most. A price jump on one platform (a score, say) fills many orders at once: on paper both legs fill; live, the other platform's price may be gone before the second leg gets there.">
+            <span class="label">Top 5 minutes</span>
+            <strong [class.cost]="(busy.topShare ?? 0) > 0.5">{{ busy.topShare == null ? '–' : (busy.topShare * 100 | number: '1.0-0') + '%' }}</strong>
+            <span class="muted">of {{ money(busy.total) }} net</span>
+          </div>
+          <div class="tile" title="Fills of under 1 contract: real platforms have order minimums and round fees up, so these would cost more live">
+            <span class="label">Fills under 1 contract</span>
+            <strong>{{ small.share == null ? '–' : (small.share * 100 | number: '1.0-0') + '%' }}</strong>
+            <span class="muted">{{ small.fills }} fills · {{ small.feeShare == null ? '–' : (small.feeShare * 100 | number: '1.0-0') + '%' }} of fees</span>
+          </div>
+        </div>
+        <div class="row even">
+          <section class="card" aria-label="Fill rate by distance from the market">
+            <h3>Fill rate by distance from the market <span class="muted">finished orders; how far the limit sat from the price when it went in</span></h3>
+            @if (distanceRows().length) {
+              <div class="buckets" role="img" [attr.aria-label]="distanceLabel()">
+                @for (b of distance(); track b.label) {
+                  <div class="bucket" [title]="b.label + ' away: ' + (b.filled | number: '1.0-0') + ' of ' + (b.asked | number: '1.0-0') + ' contracts filled over ' + b.orders + ' orders'">
+                    <div class="pair">
+                      <span class="bar2 rate" [style.height.%]="(b.rate ?? 0) * 100"></span>
+                    </div>
+                    <span class="blabel">{{ b.label }}</span>
+                    <span class="bnet muted">{{ b.rate == null ? '–' : (b.rate * 100 | number: '1.0-0') + '%' }}</span>
+                  </div>
+                }
+              </div>
+              <p class="muted small">Money resting far from the market rarely fills. Orders with no price recorded when they went in aren't counted.</p>
+            } @else {
+              <p class="muted small">No finished orders with a price recorded when they went in yet.</p>
+            }
+          </section>
+          <section class="card" aria-label="Net and fees by fill price">
+            <h3>Net vs fees by fill price <span class="muted">K−P cents; dollars</span></h3>
+            <ul class="legend"><li><i [style.background]="win"></i>Net (won)</li><li><i [style.background]="loss"></i>Net (lost)</li><li><i class="fee-key"></i>Fees</li></ul>
+            <div class="buckets" role="img" [attr.aria-label]="priceLabel()">
+              @for (b of prices(); track b.label) {
+                <div class="bucket" [title]="b.label + '¢: ' + b.fills + ' fills, ' + (b.contracts | number: '1.0-0') + ' contracts, net ' + money(b.net) + ' after ' + money(b.fees) + ' fees'">
+                  <div class="pair">
+                    <span class="bar2" [class.win]="b.net >= 0" [class.loss]="b.net < 0" [style.height.%]="(Math.abs(b.net) / maxPrice()) * 100"></span>
+                    <span class="bar2 fee" [style.height.%]="(b.fees / maxPrice()) * 100"></span>
+                  </div>
+                  <span class="blabel">{{ b.label }}</span>
+                  <span class="bnet" [class]="pnl(b.net)">{{ b.fills ? money(b.net) : '–' }}</span>
+                </div>
+              }
+            </div>
+            <p class="muted small">Near zero the spread barely beats the two platforms' fees.</p>
+          </section>
+        </div>
+        <section class="card" aria-label="Minutes that made the most">
+          <h3>Minutes that made the most <span class="muted">a jump on one platform fills many orders at once: check these would have filled live</span></h3>
+          <table>
+            <thead><tr><th scope="col">Minute</th><th scope="col">Fills</th><th scope="col">Net</th><th scope="col">Share</th><th scope="col" class="name">Markets</th></tr></thead>
+            <tbody>
+              @for (m of busy.minutes; track m.at) {
+                <tr><td>{{ m.at | date: 'MMM d, h:mm a' }}</td><td>{{ m.fills }}</td><td [class]="pnl(m.net)">{{ money(m.net) }}</td>
+                  <td [class.cost]="(m.share ?? 0) > 0.25">{{ m.share == null ? '–' : (m.share * 100 | number: '1.0-0') + '%' }}</td>
+                  <td class="name" [title]="m.markets.join(', ')">{{ m.markets.length > 3 ? m.markets.slice(0, 3).join(', ') + ' +' + (m.markets.length - 3) : m.markets.join(', ') }}</td></tr>
+              }
+            </tbody>
+          </table>
+        </section>
+
+        <h2 class="part">Where we won and where we lost</h2>
+        <div class="row even">
+          <section class="card" aria-label="Net P/L over time">
+            <h3>Net P/L over time <span class="muted">running total; each dot a fill</span></h3>
+            <app-xy-chart [points]="pnlPoints()" [legend]="winLoss" [line]="true" label="Running net P/L, each fill coloured by whether it won or lost"
+                          xLabel="Time" yLabel="Net P/L ($)" [xFormat]="timeTick" [yFormat]="dollarTick" />
+          </section>
+          <section class="card" aria-label="Net P/L by market">
+            <h3>Net P/L by market <span class="muted">biggest wins and losses</span></h3>
+            <div class="diverge">
+              @for (m of marketNets(); track m.symbol) {
+                <div class="drow" [title]="m.symbol + ': ' + money(m.net) + ' · ' + m.wins + ' won, ' + m.losses + ' lost'">
+                  <span class="dname">{{ m.symbol }}</span>
+                  <span class="dtrack">
+                    <span class="dhalf left">@if (m.net < 0) {<span class="dbar loss" [style.width.%]="(-m.net / maxMarketNet()) * 100"></span>}</span>
+                    <span class="dhalf">@if (m.net > 0) {<span class="dbar win" [style.width.%]="(m.net / maxMarketNet()) * 100"></span>}</span>
+                  </span>
+                  <span class="dvalue" [class]="pnl(m.net)">{{ money(m.net) }}</span>
+                </div>
+              }
+            </div>
+          </section>
+        </div>
+
+        <h2 class="part">Where we were too slow</h2>
+        <div class="row even">
+          <section class="card" aria-label="Wins and losses by time to fill">
+            <h3>Won vs lost by time to fill <span class="muted">contracts; net under each</span></h3>
+            <ul class="legend"><li><i [style.background]="win"></i>Won</li><li><i [style.background]="loss"></i>Lost</li></ul>
+            <div class="buckets" role="img" [attr.aria-label]="waitLabel()">
+              @for (b of waits(); track b.label) {
+                <div class="bucket" [title]="b.label + ': ' + b.won + ' contracts won, ' + b.lost + ' lost, net ' + money(b.net) + ' over ' + b.fills + ' fills'">
+                  <div class="pair">
+                    <span class="bar2 win" [style.height.%]="(b.won / maxWait()) * 100"></span>
+                    <span class="bar2 loss" [style.height.%]="(b.lost / maxWait()) * 100"></span>
+                  </div>
+                  <span class="blabel">{{ b.label }}</span>
+                  <span class="bnet" [class]="pnl(b.net)">{{ b.fills ? money(b.net) : '–' }}</span>
+                </div>
+              }
+            </div>
+          </section>
+          <section class="card" aria-label="Slippage vs time to fill">
+            <h3>Slippage vs time to fill <span class="muted">did slow fills cost us?</span></h3>
+            <app-xy-chart [points]="slipPoints()" [legend]="winLoss" [xLog]="true" label="Each fill's slippage against how long its order waited"
+                          xLabel="Time to fill (log)" yLabel="Slippage (¢)" [xFormat]="secondsTick" [yFormat]="centTick"
+                          empty="No fills with both an arrival price and a time to fill yet." />
+          </section>
+        </div>
+
+        <section class="card" aria-label="Picked off">
+          <h3>Picked off? <span class="muted">how the K−P mid moved after each fill, from our side: below zero it went against us</span></h3>
+          <div class="markout-tiles">
+            @for (m of markoutStats(); track m.minutes) {
+              <div class="tile small-tile" [title]="m.fills + ' fills with prices ' + m.minutes + ' min later'">
+                <span class="label">{{ m.minutes }} min after</span>
+                <strong [class]="moveTone(m.mean)">{{ signed(m.mean) }}</strong>
+                <span class="muted">{{ m.against == null ? 'no prices yet' : (m.against * 100 | number: '1.0-0') + '% went against us' }}</span>
+              </div>
+            }
+            @if (historyNote()) {
+              <p class="muted small note">{{ historyNote() }}</p>
+            }
+          </div>
+          <div class="row even inner">
+            <div>
+              <app-xy-chart [points]="markoutCurve()" [line]="true" lineColor="var(--muted)" label="Average move of the spread after a fill, by minutes after it"
+                            xLabel="Minutes after the fill" yLabel="Average move (¢)" [xFormat]="minuteTick" [yFormat]="centTick"
+                            empty="No fills with prices after them yet." />
+              <p class="muted small">Blue: the spread kept moving our way. Red: it moved against us. That means whoever traded with us knew more, or we were too slow to move our orders.</p>
+            </div>
+            <div>
+              <h3>By market <span class="muted">{{ markoutMid }} min after</span></h3>
+              <table>
+                <thead><tr><th scope="col" class="name">Market</th><th scope="col">Fills</th><th scope="col">Move</th><th scope="col">Against us</th></tr></thead>
+                <tbody>
+                  @for (g of markoutMarkets(); track g.symbol) {
+                    <tr><th scope="row" class="name">{{ g.symbol }}</th><td>{{ g.fills }}</td><td [class]="moveTone(g.mean)">{{ signed(g.mean) }}</td>
+                      <td [class.cost]="(g.against ?? 0) > 0.5">{{ g.against == null ? '–' : (g.against * 100 | number: '1.0-0') + '%' }}</td></tr>
+                  } @empty {
+                    <tr><td colspan="4" class="muted">No fills with prices {{ markoutMid }} min later yet.</td></tr>
+                  }
+                </tbody>
+              </table>
+              <h3 class="gap">Worst picked off <span class="muted">{{ markoutMid }} min after</span></h3>
+              <table>
+                <thead><tr><th scope="col">Time</th><th scope="col" class="name">Market</th><th scope="col">Side</th><th scope="col">Qty</th><th scope="col">Filled</th><th scope="col">Moved</th><th scope="col">Waited</th></tr></thead>
+                <tbody>
+                  @for (k of worstPicked(); track $index) {
+                    <tr><td>{{ k.e.fill.at | date: 'MMM d, h:mm a' }}</td><th scope="row" class="name">{{ k.e.fill.symbol }}</th>
+                      <td [class]="k.e.side">{{ k.e.side === 'buy' ? 'Buy' : 'Sell' }}</td><td>{{ k.e.quantity }}</td><td>{{ k.e.price }}¢</td>
+                      <td class="cost">{{ signed(k.moves[midIndex]) }}</td><td>{{ wait(k.e.wait) }}</td></tr>
+                  } @empty {
+                    <tr><td colspan="7" class="muted">None went against us.</td></tr>
+                  }
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <section class="card" aria-label="Hedge speed">
+          <h3>Hedge speed <span class="muted">live legs: fill seen → the platform's answer, against cost past the best price</span></h3>
+          @if (hedgeList().length) {
+            <div class="row even inner">
+              <app-xy-chart [points]="hedgePoints()" [legend]="platformLegend" [xLog]="true" label="Each live leg's time against its slippage"
+                            xLabel="Latency (log)" yLabel="Leg slippage (¢)" [xFormat]="msTick" [yFormat]="centTick"
+                            empty="No timed live legs yet (legs are timed from now on)." />
+              <div>
+                <table>
+                  <thead><tr><th scope="col"></th><th scope="col">Legs</th><th scope="col">Filled</th><th scope="col">Partial</th><th scope="col">Missed</th><th scope="col">Median</th><th scope="col">Slowest</th></tr></thead>
+                  <tbody>
+                    @for (o of outcomes(); track o.platform) {
+                      <tr><th scope="row">{{ o.platform }}</th><td>{{ o.legs }}</td><td>{{ o.filled }}</td><td>{{ o.partial }}</td>
+                        <td [class.cost]="o.missed > 0">{{ o.missed }}</td><td>{{ ms(o.median) }}</td><td>{{ ms(o.slowest) }}</td></tr>
+                    }
+                  </tbody>
+                </table>
+                <h3 class="gap">Slowest hedges <span class="muted">over {{ slowMs / 1000 }}s, or not fully filled</span></h3>
+                @if (slowHedges().length) {
+                  <table>
+                    <thead><tr><th scope="col">Time</th><th scope="col" class="name">Market</th><th scope="col">Leg</th><th scope="col">Took</th><th scope="col">Slippage</th><th scope="col">Outcome</th></tr></thead>
+                    <tbody>
+                      @for (h of slowHedges(); track $index) {
+                        <tr><td>{{ h.at | date: 'MMM d, h:mm:ss a' }}</td><th scope="row" class="name">{{ h.symbol }}</th><td>{{ h.platform }}</td>
+                          <td [class.cost]="(h.latency ?? 0) > slowMs">{{ ms(h.latency) }}</td><td [class]="tone(h.slippage)">{{ signed(h.slippage) }}</td>
+                          <td [class.cost]="h.status !== 'filled'">{{ h.status }}</td></tr>
+                      }
+                    </tbody>
+                  </table>
+                } @else {
+                  <p class="muted small">None: every hedge was quick and filled.</p>
+                }
+              </div>
+            </div>
+          } @else {
+            <p class="muted small">Paper legs fill the moment the spread reaches the limit, so only live orders have hedges to time. Each live leg's time is recorded from now on.</p>
+          }
+        </section>
+
+        <h2 class="part">Execution</h2>
+        <div class="row">
+          <section class="card chart" aria-label="Slippage vs arrival">
+            <h3>Slippage vs arrival <span class="muted">contracts by ½¢</span></h3>
+            @if (bins().length) {
+              <div class="bars" role="img" [attr.aria-label]="'Slippage histogram: ' + binsLabel()">
+                @for (b of bins(); track b.from) {
+                  <div class="bin" [title]="b.from + '¢ to ' + (b.from + 0.5) + '¢: ' + b.contracts + ' contracts'">
+                    <span class="bar" [class.cost]="b.from >= 0.5" [class.gain]="b.from < 0" [style.height.%]="(b.contracts / maxBin()) * 100"></span>
+                    <span class="tick">{{ b.from }}</span>
+                  </div>
+                }
+              </div>
+            } @else {
+              <p class="muted">No arrival prices recorded yet (orders placed before this was added don't have one).</p>
+            }
+          </section>
+
+          <section class="card" aria-label="By platform">
+            <h3>Legs by platform</h3>
+            <table>
+              <thead><tr><th scope="col"></th><th scope="col">Legs</th><th scope="col" title="Past the best price as it filled">Mean</th><th scope="col">Worst</th></tr></thead>
+              <tbody>
+                @for (p of platforms(); track p.platform) {
+                  <tr><th scope="row">{{ p.platform }}</th><td>{{ p.legs }}</td><td [class]="tone(p.slippage)">{{ signed(p.slippage) }}</td><td>{{ signed(p.worst) }}</td></tr>
+                }
+              </tbody>
+            </table>
+            <h3 class="gap">By side</h3>
+            <table>
+              <thead><tr><th scope="col"></th><th scope="col">Contracts</th><th scope="col">Slippage</th><th scope="col">Improvement</th></tr></thead>
+              <tbody>
+                @for (g of sides(); track g.key) {
+                  <tr><th scope="row">{{ g.key === 'buy' ? 'Buy K−P' : 'Sell K−P' }}</th><td>{{ g.summary.contracts | number: '1.0-0' }}</td>
+                    <td [class]="tone(g.summary.slippage)">{{ signed(g.summary.slippage) }}</td><td>{{ signed(g.summary.improvement) }}</td></tr>
+                }
+              </tbody>
+            </table>
+          </section>
+        </div>
+
+        <section class="card" aria-label="By market">
+          <h3>By market</h3>
+          <div class="scroll">
+            <table>
+              <thead>
+                <tr><th scope="col" class="name">Market</th><th scope="col">Fills</th><th scope="col">Contracts</th><th scope="col">Slippage</th><th scope="col">Worst</th>
+                  <th scope="col">Improvement</th><th scope="col">Leg slippage</th><th scope="col">Time to fill</th><th scope="col">Fees</th><th scope="col">Net</th></tr>
+              </thead>
+              <tbody>
+                @for (g of markets(); track g.key) {
+                  <tr>
+                    <th scope="row" class="name">{{ g.key }}</th><td>{{ g.summary.fills }}</td><td>{{ g.summary.contracts | number: '1.0-0' }}</td>
+                    <td [class]="tone(g.summary.slippage)">{{ signed(g.summary.slippage) }}</td><td>{{ signed(g.summary.worst) }}</td>
+                    <td>{{ signed(g.summary.improvement) }}</td><td [class]="tone(g.summary.legSlippage)">{{ signed(g.summary.legSlippage) }}</td>
+                    <td>{{ wait(g.summary.medianWait) }}</td><td>{{ g.summary.fees == null ? '–' : (g.summary.fees | number: '1.2-2') }}</td>
+                    <td [class]="pnl(g.summary.net)">{{ signed(g.summary.net) }}</td>
+                  </tr>
+                }
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="card" aria-label="Fills">
+          <h3>Fill by fill <span class="muted">expected vs filled</span></h3>
+          <div class="scroll tall">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Time</th><th scope="col" class="name">Market</th><th scope="col">Side</th><th scope="col">Qty</th>
+                  <th scope="col" title="The book's best price when the order went in">Expected</th><th scope="col">Limit</th><th scope="col">Filled</th>
+                  <th scope="col">Slippage</th><th scope="col" title="Kalshi leg: its best price as it filled → its fill price">Kalshi leg</th>
+                  <th scope="col" title="Polymarket leg: its best price as it filled → its fill price">Poly leg</th><th scope="col">Waited</th><th scope="col">Net</th>
+                </tr>
+              </thead>
+              <tbody>
+                @for (e of listed(); track e.fill.trade_id ?? $index) {
+                  <tr>
+                    <td>{{ e.fill.at | date: 'MMM d, h:mm:ss a' }}</td>
+                    <th scope="row" class="name">{{ e.fill.symbol }}@if (e.fill.live) {<span class="live">live</span>}</th>
+                    <td [class]="e.side">{{ e.side === 'buy' ? 'Buy' : 'Sell' }}</td>
+                    <td>{{ e.quantity | number: '1.0-0' }}</td>
+                    <td>{{ e.arrival ?? '–' }}</td><td>{{ e.limit ?? '–' }}</td><td><strong>{{ e.price }}</strong></td>
+                    <td [class]="tone(e.slippage)">{{ signed(e.slippage) }}</td>
+                    @for (platform of ['Kalshi', 'Polymarket']; track platform) {
+                      @let leg = legOf(e, platform);
+                      <td [title]="leg ? leg.action + ' YES' : ''">
+                        @if (leg) {
+                          {{ leg.expected == null ? '–' : (leg.expected * 100 | number: '1.1-1') }} → {{ leg.price * 100 | number: '1.1-1' }}
+                          <span [class]="tone(leg.slippage)">({{ signed(leg.slippage) }})</span>
+                        } @else { – }
+                      </td>
+                    }
+                    <td>{{ wait(e.wait) }}</td>
+                    <td [class]="pnl(e.net)">{{ signed(e.net) }}</td>
+                  </tr>
+                }
+              </tbody>
+            </table>
+          </div>
+          @if (executions().length > listed().length) {
+            <p class="muted small">The newest {{ listed().length }} of {{ executions().length }} fills.</p>
+          }
+        </section>
+      }
+    </div>
+  `,
+  styles: `
+    .analytics { display: grid; gap: 1rem; margin-top: 1rem; font-size: 0.8125rem; }
+    .tools { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; }
+    .tools .muted { font-size: 0.75rem; }
+    .range { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+    .range button { padding: 0.25rem 0.75rem; border: 0; background: var(--surface); color: var(--muted); font: inherit; font-size: 0.75rem; font-weight: 600; cursor: pointer; }
+    .range button[aria-checked='true'] { background: var(--accent); color: var(--bg); }
+    .market-pick select { max-width: 22rem; padding: 0.25rem 0.5rem; border: 1px solid var(--line); border-radius: 6px; background: var(--surface);
+                          color: var(--text); font: inherit; font-size: 0.75rem; }
+    .market-pick select:disabled { opacity: 0.5; }
+    .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(10rem, 1fr)); gap: 0.75rem; }
+    .tile { display: grid; gap: 0.15rem; padding: 0.6rem 0.75rem; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+    .tile .label { color: var(--muted); font-size: 0.7rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+    .tile strong { font-size: 1.35rem; font-variant-numeric: tabular-nums; }
+    .tile .muted { font-size: 0.7rem; }
+    .row { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 1rem; }
+    .row.even { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+    .row.inner { align-items: start; }
+    @media (max-width: 1000px) { .row, .row.even { grid-template-columns: 1fr; } }
+    .part { margin: 0.5rem 0 -0.25rem; font-size: 0.95rem; }
+    .part .refresh { margin-left: 0.5rem; padding: 0.1rem 0.5rem; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); color: var(--text); font: inherit; font-size: 0.75rem; font-weight: 400; cursor: pointer; }
+    .part .note-inline { margin-left: 0.5rem; font-size: 0.75rem; font-weight: 400; }
+    .markout-tiles { display: flex; flex-wrap: wrap; align-items: stretch; gap: 0.75rem; margin-bottom: 0.75rem; }
+    .small-tile { min-width: 9rem; background: var(--bg); }
+    .small-tile strong { font-size: 1.1rem; }
+    .note { align-self: center; max-width: 24rem; }
+    .legend { display: flex; gap: 0.9rem; margin: 0 0 0.35rem; padding: 0; list-style: none; font-size: 0.7rem; color: var(--muted); }
+    .legend i { display: inline-block; width: 0.6rem; height: 0.6rem; margin-right: 0.3rem; border-radius: 2px; vertical-align: -0.05rem; }
+    .diverge { display: grid; gap: 4px; }
+    .drow { display: grid; grid-template-columns: minmax(6rem, 11rem) 1fr 4.5rem; align-items: center; gap: 0.5rem; font-size: 0.72rem; }
+    .dname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .dtrack { display: grid; grid-template-columns: 1fr 1fr; height: 0.85rem; }
+    .dhalf { display: flex; align-items: stretch; }
+    .dhalf.left { justify-content: flex-end; border-right: 1px solid var(--muted); }
+    .dbar { display: block; min-width: 2px; }
+    .dbar.win { background: #2a78d6; border-radius: 0 4px 4px 0; }
+    .dbar.loss { background: #e34948; border-radius: 4px 0 0 4px; }
+    .dvalue { text-align: right; font-variant-numeric: tabular-nums; }
+    .buckets { display: flex; align-items: stretch; gap: 0.5rem; height: 12rem; }
+    .bucket { flex: 1; display: grid; grid-template-rows: 1fr auto auto; min-width: 0; text-align: center; }
+    .pair { display: flex; align-items: flex-end; justify-content: center; gap: 2px; border-bottom: 1px solid var(--muted); }
+    .bar2 { display: block; width: 38%; max-width: 1.6rem; border-radius: 4px 4px 0 0; }
+    .bar2.win { background: #2a78d6; }
+    .bar2.loss { background: #e34948; }
+    .bar2.rate { width: 60%; max-width: 2.4rem; background: var(--muted); }
+    .bar2.fee, .fee-key { background: color-mix(in srgb, var(--muted) 55%, transparent); }
+    .bucket:hover .bar2 { opacity: 0.8; }
+    .blabel { margin-top: 0.2rem; color: var(--muted); font-size: 0.65rem; }
+    .bnet { font-size: 0.65rem; font-variant-numeric: tabular-nums; }
+    .card { padding: 0.75rem; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); min-width: 0; }
+    .card h3 { margin: 0 0 0.5rem; font-size: 0.875rem; }
+    .card h3 .muted { font-weight: 400; font-size: 0.75rem; }
+    .card h3.gap { margin-top: 1rem; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.75rem; font-variant-numeric: tabular-nums; }
+    th, td { padding: 0.2rem 0.5rem; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; }
+    thead th { color: var(--muted); font-weight: 600; position: sticky; top: 0; background: var(--surface); }
+    th[scope='row'] { font-weight: 400; text-align: left; }
+    .name { text-align: left; max-width: 22rem; overflow: hidden; text-overflow: ellipsis; }
+    .scroll { overflow: auto; max-height: 22rem; }
+    .scroll.tall { max-height: 32rem; }
+    .cost { color: #e34948; }
+    .gain { color: #2a78d6; }
+    .profit { color: var(--accent); }
+    .loss { color: #e34948; }
+    .buy { color: var(--bid-text); font-weight: 600; }
+    .sell { color: var(--sell-text); font-weight: 600; }
+    .live { margin-left: 0.35rem; padding: 0 0.3rem; border-radius: 3px; background: #e34948; color: #fff; font-size: 0.6rem; font-weight: 700; text-transform: uppercase; }
+    .bars { display: flex; align-items: flex-end; gap: 2px; height: 11rem; padding-top: 0.5rem; }
+    .bin { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 100%; min-width: 0; }
+    .bar { display: block; width: 100%; max-width: 2.5rem; min-height: 1px; border-radius: 4px 4px 0 0; background: var(--muted); }
+    .bar.cost { background: #e34948; }
+    .bar.gain { background: #2a78d6; }
+    .bin:hover .bar { opacity: 0.75; }
+    .tick { margin-top: 0.2rem; color: var(--muted); font-size: 0.6rem; }
+    .empty { margin: 0; }
+    .small { font-size: 0.7rem; margin: 0.4rem 0 0; }
+  `,
+})
+export class TradeAnalytics {
+  /** The fills on show (live or paper), oldest first. */
+  readonly fills = input<PaperFill[]>([]);
+  /** The orders on show (live or paper). */
+  readonly orders = input<PaperOrder[]>([]);
+  /** Live fills and orders are on show (else paper ones). */
+  readonly live = input(false);
+
+  protected readonly period = signal<'today' | 'all'>('today');
+  /** The fills in the period chosen. */
+  protected readonly periodFills = computed(() => this.fills().filter((f) => this.period() === 'all' || isToday(f.at)));
+  /** The markets with fills in the period, the most filled first: the market dropdown's choices. */
+  protected readonly marketOptions = computed(() => {
+    const counts = new Map<string, number>();
+    for (const f of this.periodFills()) {
+      counts.set(f.symbol, (counts.get(f.symbol) ?? 0) + 1);
+    }
+    return [...counts.entries()].map(([symbol, fills]) => ({ symbol, fills })).sort((a, b) => b.fills - a.fills || a.symbol.localeCompare(b.symbol));
+  });
+  /** The market chosen ('' for all of them); one with no fills in the period counts as all. */
+  protected readonly market = signal('');
+  private readonly chosenMarket = computed(() =>
+    this.marketOptions().some((m) => m.symbol === this.market()) ? this.market() : '',
+  );
+  protected readonly executions = computed<Execution[]>(() => {
+    const market = this.chosenMarket();
+    return this.periodFills().filter((f) => !market || f.symbol === market).map(execution);
+  });
+  protected readonly summary = computed(() => summarize(this.executions()));
+  protected readonly rate = computed(() =>
+    fillRate(this.orders().filter((o) => (this.period() === 'all' || isToday(o.placed)) && (!this.chosenMarket() || o.symbol === this.chosenMarket()))),
+  );
+  protected readonly markets = computed(() => groupBy(this.executions(), (e) => e.fill.symbol));
+  protected readonly sides = computed(() => groupBy(this.executions(), (e) => e.side));
+  protected readonly platforms = computed(() => legsByPlatform(this.executions()));
+  protected readonly bins = computed(() => histogram(this.executions()));
+  protected readonly maxBin = computed(() => Math.max(1, ...this.bins().map((b) => b.contracts)));
+  protected readonly binsLabel = computed(() => this.bins().filter((b) => b.contracts).map((b) => `${b.contracts} at ${b.from}¢`).join(', '));
+  // --- Wins, losses and speed ---
+  protected readonly win = WIN;
+  protected readonly loss = LOSS;
+  protected readonly slowMs = SLOW_MS;
+  protected readonly winLoss: LegendItem[] = [{ label: 'Won', color: WIN }, { label: 'Lost', color: LOSS }];
+  protected readonly platformLegend: LegendItem[] = [{ label: 'Kalshi', color: KALSHI }, { label: 'Polymarket', color: POLYMARKET }];
+  protected readonly pnlPoints = computed<XYPoint[]>(() =>
+    cumulative(this.executions()).map((c) => ({
+      x: c.at,
+      y: c.total,
+      color: c.net < 0 ? LOSS : WIN,
+      tip: [
+        c.e.fill.symbol,
+        `${c.e.side === 'buy' ? 'Buy' : 'Sell'} ${c.e.quantity} at ${c.e.price}¢ · net ${this.money(c.net)}`,
+        `Running total ${this.money(c.total)}`,
+      ].join('\n'),
+    })),
+  );
+  protected readonly marketNets = computed(() => netByMarket(this.executions()));
+  protected readonly Math = Math;
+  /** Every order and fill from the database (since the paper accounts' last reset): the screen
+   * itself only keeps the latest, too few to review. Null until read, or if it can't be. */
+  private readonly review = signal<{ orders: PaperOrder[]; fills: PaperFill[] } | null>(null);
+  protected readonly reviewing = signal(false);
+  private readonly reviewError = signal('');
+  private readonly picked = (live: boolean | undefined, at: string, symbol: string) =>
+    !!live === this.live() && (this.period() === 'all' || isToday(at)) && (!this.chosenMarket() || symbol === this.chosenMarket());
+  /** The fills reviewed: every one from the database for the period and market picked (the ones on show until it's read). */
+  private readonly reviewExecutions = computed(() => {
+    const all = this.review();
+    return all ? all.fills.filter((f) => this.picked(f.live, f.at, f.symbol)).map(execution) : this.executions();
+  });
+  private readonly periodOrders = computed(() =>
+    (this.review()?.orders ?? this.orders()).filter((o) => this.picked(o.live, o.placed, o.symbol)),
+  );
+  protected readonly reviewNote = computed(() =>
+    this.reviewError() || (this.review() ? `every fill and order since the last reset: ${this.reviewExecutions().length} fills, ${this.periodOrders().length} orders` : 'the fills on show'));
+  protected readonly busiest = computed(() => busiestMinutes(this.reviewExecutions()));
+  protected readonly tiny = computed(() => smallFills(this.reviewExecutions()));
+  protected readonly distance = computed(() => fillByDistance(this.periodOrders()));
+  protected readonly distanceRows = computed(() => this.distance().filter((b) => b.orders));
+  protected readonly distanceLabel = computed(() =>
+    'Fill rate by distance: ' + this.distanceRows().map((b) => `${b.label} ${Math.round((b.rate ?? 0) * 100)}%`).join(', '));
+  protected readonly prices = computed(() => byFillPrice(this.reviewExecutions()));
+  protected readonly maxPrice = computed(() => Math.max(0.01, ...this.prices().flatMap((b) => [Math.abs(b.net), b.fees])));
+  protected readonly priceLabel = computed(() =>
+    'Net and fees by fill price: ' + this.prices().filter((b) => b.fills).map((b) => `${b.label}¢ net ${this.money(b.net)}, fees ${this.money(b.fees)}`).join('; '));
+  protected readonly maxMarketNet = computed(() => Math.max(0.01, ...this.marketNets().map((m) => Math.abs(m.net))));
+  protected readonly waits = computed(() => byWait(this.executions()));
+  protected readonly maxWait = computed(() => Math.max(1, ...this.waits().flatMap((b) => [b.won, b.lost])));
+  protected readonly waitLabel = computed(() =>
+    this.waits().filter((b) => b.fills).map((b) => `${b.label}: ${b.won} won, ${b.lost} lost`).join('; '),
+  );
+  protected readonly slipPoints = computed<XYPoint[]>(() =>
+    this.executions()
+      .filter((e) => e.slippage != null && e.wait != null)
+      .map((e) => ({
+        x: Math.max(0.1, e.wait!),
+        y: e.slippage!,
+        color: e.fill.net_pnl < 0 ? LOSS : WIN,
+        tip: [e.fill.symbol, `Waited ${this.wait(e.wait)} · slippage ${this.signed(e.slippage)}`, `Net ${this.money(e.fill.net_pnl)}`].join('\n'),
+      })),
+  );
+  protected readonly hedgeList = computed(() => hedges(this.executions()));
+  protected readonly hedgePoints = computed<XYPoint[]>(() =>
+    this.hedgeList()
+      .filter((h) => h.latency != null && h.slippage != null)
+      .map((h) => ({
+        x: Math.max(1, h.latency!),
+        y: h.slippage!,
+        color: h.platform === 'Kalshi' ? KALSHI : POLYMARKET,
+        tip: [`${h.symbol} · ${h.platform}`, `Took ${this.ms(h.latency)} · slippage ${this.signed(h.slippage)} · ${h.status}`].join('\n'),
+      })),
+  );
+  protected readonly outcomes = computed(() => hedgeOutcomes(this.hedgeList()));
+  protected readonly slowHedges = computed(() =>
+    this.hedgeList()
+      .filter((h) => (h.latency ?? 0) > SLOW_MS || h.status !== 'filled')
+      .sort((a, b) => (b.latency ?? 0) - (a.latency ?? 0))
+      .slice(0, 12),
+  );
+  protected readonly timeTick = (v: number): string => {
+    const d = new Date(v);
+    return this.period() === 'today'
+      ? d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+      : d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+  };
+  protected readonly dollarTick = (v: number): string => `${v < 0 ? '−' : ''}$${Math.abs(v).toFixed(Math.abs(v) < 10 ? 2 : 0)}`;
+  protected readonly centTick = (v: number): string => `${v < 0 ? '−' : ''}${Math.abs(v)}¢`;
+  protected readonly secondsTick = (v: number): string => this.wait(v);
+  protected readonly msTick = (v: number): string => this.ms(v);
+
+  // --- Picked off ---
+  /** Each contract's past two days of prices (by symbol), as the trading screen's chart loads them. */
+  private readonly histories = signal<Map<string, PricePoint[]>>(new Map());
+  private readonly asked = new Set<string>();
+  protected readonly markoutMid = MARKOUT_MINUTES[1];
+  protected readonly midIndex = 1;
+  protected readonly markoutList = computed(() => markouts(this.executions(), this.histories()));
+  protected readonly markoutStats = computed(() => markoutSummary(this.markoutList()));
+  protected readonly markoutCurve = computed<XYPoint[]>(() => {
+    const stats = this.markoutStats().filter((m) => m.mean != null);
+    if (!stats.length) {
+      return [];
+    }
+    return [
+      { x: 0, y: 0, color: 'var(--muted)', tip: 'At the fill' },
+      ...stats.map((m) => ({
+        x: m.minutes,
+        y: m.mean!,
+        color: m.mean! < 0 ? LOSS : WIN,
+        tip: [`${m.minutes} min after: ${this.signed(m.mean)} on average`, `${Math.round((m.against ?? 0) * 100)}% of ${m.fills} fills went against us`].join('\n'),
+      })),
+    ];
+  });
+  protected readonly markoutMarkets = computed(() => {
+    const bySymbol = new Map<string, Markout[]>();
+    for (const k of this.markoutList().filter((m) => m.moves[this.midIndex] != null)) {
+      bySymbol.set(k.e.fill.symbol, [...(bySymbol.get(k.e.fill.symbol) ?? []), k]);
+    }
+    return [...bySymbol.entries()]
+      .map(([symbol, list]) => {
+        const s = markoutSummary(list)[this.midIndex];
+        return { symbol, fills: s.fills, mean: s.mean, against: s.against };
+      })
+      .sort((a, b) => (a.mean ?? 0) - (b.mean ?? 0))
+      .slice(0, 10);
+  });
+  protected readonly worstPicked = computed(() =>
+    this.markoutList()
+      .filter((k) => (k.moves[this.midIndex] ?? 0) < 0)
+      .sort((a, b) => a.moves[this.midIndex]! - b.moves[this.midIndex]!)
+      .slice(0, 8),
+  );
+  protected readonly historyNote = computed(() => {
+    const twoDays = Date.now() - 2 * 86400_000;
+    const old = this.executions().filter((e) => Date.parse(e.fill.at) < twoDays).length;
+    return old ? `${old} fills from more than two days ago are left out: only the past two days' prices are kept.` : '';
+  });
+  protected readonly minuteTick = (v: number): string => `${v}m`;
+
+  protected async loadReview(): Promise<void> {
+    this.reviewing.set(true);
+    try {
+      const response = await fetch('/api/predictions/trading/review');
+      const body = await response.json().catch(() => null);
+      if (!response.ok || body === null) {
+        throw new Error(body?.detail ?? `HTTP ${response.status}`);
+      }
+      this.review.set(body);
+      this.reviewError.set('');
+    } catch (error) {
+      this.reviewError.set(`Couldn't read every fill (${(error as Error).message}); showing the ones on show`);
+    } finally {
+      this.reviewing.set(false);
+    }
+  }
+
+  constructor() {
+    void this.loadReview();
+    // Load the price history of the contracts filled in the past two days (the most traded first).
+    effect(() => {
+      const twoDays = Date.now() - 2 * 86400_000;
+      const contracts = new Map<string, number>();
+      for (const e of this.executions()) {
+        if (Date.parse(e.fill.at) >= twoDays) {
+          contracts.set(e.fill.symbol, (contracts.get(e.fill.symbol) ?? 0) + e.quantity);
+        }
+      }
+      const wanted = [...contracts.entries()].sort((a, b) => b[1] - a[1]).map(([s]) => s).filter((s) => !this.asked.has(s)).slice(0, 25);
+      if (wanted.length) {
+        untracked(() => void this.loadHistories(wanted));
+      }
+    });
+  }
+
+  private async loadHistories(symbols: string[]): Promise<void> {
+    for (const symbol of symbols) {
+      this.asked.add(symbol);
+      try {
+        const response = await fetch(`/api/predictions/trading/history?symbol=${encodeURIComponent(symbol)}`);
+        if (!response.ok) {
+          continue;
+        }
+        const body = (await response.json()) as { points: PricePoint[] };
+        this.histories.update((h) => new Map(h).set(symbol, body.points));
+      } catch {
+        // no history: its fills just have no markouts
+      }
+    }
+  }
+
+  /** A move's colour: blue our way, red against us. */
+  protected moveTone(value: number | null | undefined): string {
+    const rounded = Math.round((value ?? 0) * 100);
+    return rounded > 0 ? 'gain' : rounded < 0 ? 'cost' : '';
+  }
+
+  protected money(value: number): string {
+    const rounded = Math.round(value * 100) / 100;
+    return `${rounded > 0 ? '+' : rounded < 0 ? '−' : ''}$${Math.abs(rounded).toFixed(2)}`;
+  }
+
+  protected ms(value: number | null): string {
+    if (value == null) {
+      return '–';
+    }
+    return value < 1000 ? `${Math.round(value)}ms` : `${Math.round(value / 100) / 10}s`;
+  }
+
+  protected readonly listed = computed(() => [...this.executions()].reverse().slice(0, ROWS));
+
+  protected signed(value: number | null | undefined): string {
+    if (value == null) {
+      return '–';
+    }
+    const rounded = Math.round(value * 100) / 100;
+    return `${rounded > 0 ? '+' : rounded < 0 ? '−' : ''}${Math.abs(rounded).toFixed(2)}¢`;
+  }
+
+  /** Slippage's colour: red for a cost, blue for better than expected. */
+  protected tone(value: number | null | undefined): string {
+    const rounded = Math.round((value ?? 0) * 100);
+    return rounded > 0 ? 'cost' : rounded < 0 ? 'gain' : '';
+  }
+
+  protected pnl(value: number | null | undefined): string {
+    const rounded = Math.round((value ?? 0) * 100);
+    return rounded > 0 ? 'profit' : rounded < 0 ? 'loss' : '';
+  }
+
+  protected wait(seconds: number | null): string {
+    if (seconds == null) {
+      return '–';
+    }
+    if (seconds < 1) {
+      return '<1s';
+    }
+    if (seconds < 120) {
+      return `${Math.round(seconds)}s`;
+    }
+    if (seconds < 7200) {
+      return `${Math.round(seconds / 60)}m`;
+    }
+    return `${Math.round(seconds / 360) / 10}h`;
+  }
+
+  protected legOf(e: Execution, platform: string) {
+    return e.legs.find((l) => l.platform === platform) ?? null;
+  }
+}

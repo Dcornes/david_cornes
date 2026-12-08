@@ -78,7 +78,7 @@ print(json.dumps([[m for m in names if m in sys.modules], sorted(app.main.app.op
         "ski": {"app.snow", "app.lifts", "snow_report", "lift_vertical"},
     }
     assert set(modules) == set().union(*(expected[page] for page in live), {"app.local_pages"} if live else set())
-    prefixes = {"markets": {"quotes"}, "predictions": {"predictions"}, "ski": {"snow", "lifts"}}
+    prefixes = {"markets": {"quotes"}, "predictions": {"predictions", "auth"}, "ski": {"snow", "lifts"}}
     assert {path.split("/")[2] for path in paths} == set().union({"health", "pages"}, *(prefixes[page] for page in live))
 
 
@@ -99,7 +99,7 @@ def test_the_live_ski_page_fetches_its_sources(monkeypatch) -> None:
     monkeypatch.setattr(local_pages, "run_while_watched", job("predictions"))
     monkeypatch.setattr(quotes, "run_market_data_on_demand", job("markets"))
     for module, name in ((lifts, "run_routes"), (predictions, "run_predictions"),
-                         (lifts, "load_gpx_days")):
+                         (lifts, "load_gpx_days"), (predictions, "keep_orders")):
         monkeypatch.setattr(module, name, job(name))
     # Put back afterwards.
     monkeypatch.setattr(snow.report, "enabled", False)
@@ -111,6 +111,6 @@ def test_the_live_ski_page_fetches_its_sources(monkeypatch) -> None:
         await asyncio.gather(*local_pages.start(["markets", "predictions", "ski"]))
 
     asyncio.run(main())
-    assert sorted(started) == ["load_gpx_days", "markets", "predictions", "run_routes"]
+    assert sorted(started) == ["keep_orders", "load_gpx_days", "markets", "predictions", "run_routes"]
     assert snow.report.enabled and lifts.lift_data.enabled and snow.forecasts_enabled
     assert lifts.snow_history.fetching  # SNOTEL and Bridger Bowl's reports for the heatmap

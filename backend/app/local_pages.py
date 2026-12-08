@@ -14,7 +14,7 @@ here: the website makes up its prices.)
 import asyncio
 import os
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 
 from app.streaming import run_while_watched
 
@@ -25,9 +25,10 @@ def add_routes(app: FastAPI, pages: list[str]) -> None:
 
         app.include_router(quotes.router)
     if "predictions" in pages:
-        from app import predictions
+        from app import auth, predictions
 
-        app.include_router(predictions.router)
+        # On the live site every prediction markets route needs signing in (app/auth.py).
+        app.include_router(predictions.router, dependencies=[Depends(auth.require_login)])
     if "ski" in pages:
         from app import lifts, snow, snow_seasons
 
@@ -47,6 +48,7 @@ def start(pages: list[str]) -> list[asyncio.Task]:
         from app import predictions
 
         jobs.append(run_while_watched(predictions.broadcaster, predictions.run_prices, "prediction market prices"))
+        jobs.append(predictions.keep_orders())  # the trading screen's saved orders (local only)
     if "ski" in pages:
         from app import lifts, snow, snow_seasons
 

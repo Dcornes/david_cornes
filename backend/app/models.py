@@ -4,8 +4,10 @@
 from datetime import date, datetime
 from decimal import Decimal
 
-from sqlalchemy import REAL, Boolean, Date, DateTime, Index, Integer, LargeBinary, Numeric, Text, false, func
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy import (
+    REAL, BigInteger, Boolean, Date, DateTime, ForeignKey, Index, Integer, LargeBinary, Numeric, SmallInteger, Text, false, func, text,
+)
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -93,3 +95,117 @@ class Exchange(Base):
     active: Mapped[bool] = mapped_column(Boolean, server_default=false())
     note: Mapped[str | None] = mapped_column(Text)  # e.g. 'KRW prices converted to USDT'
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class Order(Base):
+    """An order on the trading screen's spread books (migration 0011). `live`: a real order, not paper."""
+
+    __tablename__ = "orders"
+
+    client_order_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)  # client_order_ids
+    live: Mapped[bool] = mapped_column(Boolean, server_default=false())
+    symbol: Mapped[str] = mapped_column(Text)
+    book: Mapped[str] = mapped_column(Text)
+    side: Mapped[str] = mapped_column(Text)
+    limit_price: Mapped[Decimal] = mapped_column(Numeric(10, 4))
+    quantity: Mapped[Decimal] = mapped_column(Numeric(16, 2))
+    filled: Mapped[Decimal] = mapped_column(Numeric(16, 2))
+    status: Mapped[str] = mapped_column(Text)  # open, filled or cancelled
+    reason: Mapped[str | None] = mapped_column(Text)  # why it was cancelled: "user" or "game over"
+    ticker: Mapped[str | None] = mapped_column(Text)  # the game's Kalshi market
+    placed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    # its book's best price to trade against when placed (migration 0014): what slippage is measured from
+    arrival_price: Mapped[Decimal | None] = mapped_column(Numeric(10, 4))
+    # a reload order's clip (migration 0016): this many work at a time; null: all of it at once
+    clip_quantity: Mapped[Decimal | None] = mapped_column(Numeric(16, 2))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class Trade(Base):
+    """A fill of an order (joined on client_order_id); its legs are in kalshi_trades and polymarket_trades."""
+
+    __tablename__ = "trades"
+
+    trade_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    client_order_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("orders.client_order_id"), index=True)
+    live: Mapped[bool] = mapped_column(Boolean, server_default=false())
+    symbol: Mapped[str] = mapped_column(Text)
+    book: Mapped[str] = mapped_column(Text)
+    side: Mapped[str] = mapped_column(Text)
+    price: Mapped[Decimal] = mapped_column(Numeric(10, 4))
+    quantity: Mapped[Decimal] = mapped_column(Numeric(16, 2))
+    fees: Mapped[Decimal] = mapped_column(Numeric(14, 6))
+    fees_known: Mapped[bool] = mapped_column(Boolean)
+    gross_pnl: Mapped[Decimal] = mapped_column(Numeric(14, 6))
+    net_pnl: Mapped[Decimal] = mapped_column(Numeric(14, 6))
+    traded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class KalshiTrade(Base):
+    """A trade's Kalshi leg."""
+
+    __tablename__ = "kalshi_trades"
+
+    trade_id: Mapped[str] = mapped_column(Text, ForeignKey("trades.trade_id"), primary_key=True)
+    client_order_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("orders.client_order_id"), index=True)
+    live: Mapped[bool] = mapped_column(Boolean, server_default=false())
+    ticker: Mapped[str | None] = mapped_column(Text)
+    exchange_order_id: Mapped[str | None] = mapped_column(Text, index=True)  # Kalshi's order_id
+    exchange_trade_ids: Mapped[list[str] | None] = mapped_column(ARRAY(Text))  # its fill (trade) ids
+    status: Mapped[str] = mapped_column(Text, server_default="paper")  # paper, or a live leg's outcome
+    message: Mapped[str | None] = mapped_column(Text)  # the platform's error, or why it wasn't sent
+    action: Mapped[str] = mapped_column(Text)
+    limit_price: Mapped[Decimal | None] = mapped_column(Numeric(10, 4))  # a live leg's limit
+    price: Mapped[Decimal] = mapped_column(Numeric(10, 4))
+    quantity: Mapped[Decimal] = mapped_column(Numeric(16, 2))
+    best_price: Mapped[Decimal | None] = mapped_column(Numeric(10, 4))  # best ask (buy) or bid (sell) as it filled
+    best_quantity: Mapped[Decimal | None] = mapped_column(Numeric(16, 2))
+    position: Mapped[Decimal | None] = mapped_column(Numeric(16, 2))  # in the market, after the leg
+    fee: Mapped[Decimal | None] = mapped_column(Numeric(14, 6))
+    latency_ms: Mapped[int | None] = mapped_column(Integer)  # a live leg: fill seen to the platform's answer (0015)
+    traded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class PolymarketTrade(Base):
+    """A trade's Polymarket leg."""
+
+    __tablename__ = "polymarket_trades"
+
+    trade_id: Mapped[str] = mapped_column(Text, ForeignKey("trades.trade_id"), primary_key=True)
+    client_order_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("orders.client_order_id"), index=True)
+    live: Mapped[bool] = mapped_column(Boolean, server_default=false())
+    token_id: Mapped[str | None] = mapped_column(Text)
+    exchange_order_id: Mapped[str | None] = mapped_column(Text, index=True)  # Polymarket's order id
+    exchange_trade_ids: Mapped[list[str] | None] = mapped_column(ARRAY(Text))  # its fill (trade) ids
+    status: Mapped[str] = mapped_column(Text, server_default="paper")  # paper, or a live leg's outcome
+    message: Mapped[str | None] = mapped_column(Text)  # the platform's error, or why it wasn't sent
+    action: Mapped[str] = mapped_column(Text)
+    limit_price: Mapped[Decimal | None] = mapped_column(Numeric(10, 4))  # a live leg's limit
+    price: Mapped[Decimal] = mapped_column(Numeric(10, 4))
+    quantity: Mapped[Decimal] = mapped_column(Numeric(16, 2))
+    best_price: Mapped[Decimal | None] = mapped_column(Numeric(10, 4))  # best ask (buy) or bid (sell) as it filled
+    best_quantity: Mapped[Decimal | None] = mapped_column(Numeric(16, 2))
+    position: Mapped[Decimal | None] = mapped_column(Numeric(16, 2))  # in the market, after the leg
+    fee: Mapped[Decimal | None] = mapped_column(Numeric(14, 6))
+    latency_ms: Mapped[int | None] = mapped_column(Integer)  # a live leg: fill seen to the platform's answer (0015)
+    traded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class TradingReset(Base):
+    """When the trading screen's paper accounts were reset (migration 0012)."""
+
+    __tablename__ = "trading_resets"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    reset_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class TradingAdjustment(Base):
+    """Money added to or taken from a paper account on the trading screen (migration 0013)."""
+
+    __tablename__ = "trading_adjustments"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    platform: Mapped[str] = mapped_column(Text, nullable=False)
+    amount: Mapped[float] = mapped_column(Numeric(14, 2), nullable=False)
+    adjusted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())

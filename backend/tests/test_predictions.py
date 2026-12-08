@@ -4,9 +4,9 @@ import json
 from datetime import date
 
 import httpx
-from prediction_markets import compare, kalshi, kalshi_ws, polymarket, polymarket_ws  # noqa: F401
+from prediction_markets import compare, kalshi, kalshi_ws, polymarket_us as pm_us  # noqa: F401
 
-from app import predictions
+from app import polymarket_us, predictions
 
 
 def game(away: str, home: str, away_name: str, home_name: str, volume: float) -> compare.Matchup:
@@ -14,9 +14,17 @@ def game(away: str, home: str, away_name: str, home_name: str, volume: float) ->
     return compare.Matchup(
         kalshi.KalshiGame(ticker, "KXNFLGAME", f"{away} vs {home}", date(2026, 11, 29), away, home, {},
                           {away: f"{ticker}-{away}", home: f"{ticker}-{home}"}, volume, 0.5),
-        polymarket.PolymarketGame(f"nfl-{away.lower()}-{home.lower()}-2026-11-29", f"{away_name} vs. {home_name}", None,
-                                  {away: away_name, home: home_name}, {away: f"{away}-t", home: f"{home}-t"}),
+        pm_us.PolymarketUSGame(f"nfl-{away.lower()}-{home.lower()}-2026-11-29",
+                               f"aec-nfl-{away.lower()}-{home.lower()}-2026-11-29", f"{away_name} vs. {home_name}", None,
+                               {away: away_name, home: home_name}, away),
     )
+
+
+def book(bid: float, ask: float) -> pm_us.MarketBook:
+    """A Polymarket US book: YES bid and ask, 10 and 20 contracts."""
+    found = pm_us.MarketBook()
+    found.replace({"bids": [{"px": {"value": str(bid)}, "qty": "10"}], "offers": [{"px": {"value": str(ask)}, "qty": "20"}]})
+    return found
 
 
 SEA_SF = game("SEA", "SF", "Seahawks", "49ers", 900.0)
@@ -45,9 +53,9 @@ def stand_ins(monkeypatch, over: set[str] = frozenset(), kalshi_down: bool = Fal
     Returns the `skip` sets the searches were given."""
     searches: list[frozenset] = []
 
-    async def poly_stream(tokens, on_quote, url=None):
-        for token in tokens:
-            on_quote(token, quote(0.53, 0.54))
+    async def poly_stream(key, markets, on_book, url=None):
+        for market in markets:
+            on_book(market, book(0.53, 0.54))
         await asyncio.Event().wait()  # stays connected
 
     async def kalshi_stream(key, tickers, on_quote, url=None):
@@ -55,12 +63,13 @@ def stand_ins(monkeypatch, over: set[str] = frozenset(), kalshi_down: bool = Fal
             on_quote(ticker, quote(0.51, 0.52))
         await asyncio.Event().wait()
 
-    monkeypatch.setattr(polymarket_ws, "stream", poly_stream)
+    monkeypatch.setattr(pm_us, "stream", poly_stream)
+    monkeypatch.setattr(polymarket_us, "key", lambda: object())  # its websocket needs a key
     monkeypatch.setattr(kalshi_ws, "stream", kalshi_stream)
     monkeypatch.setattr(kalshi_ws.KalshiKey, "from_env", classmethod(lambda cls: object() if kalshi_key else None))
     monkeypatch.setattr(predictions, "POLL_SECONDS", 0.01)
 
-    async def find(client, count, skip=frozenset(), taken=frozenset()):
+    async def find(client, count, skip=frozenset(), taken=frozenset(), lookups=None, wanted=frozenset()):
         searches.append(skip)
         return [m for m in ALL if m.kalshi.event_ticker not in skip][:count]
 
@@ -214,15 +223,15 @@ def test_a_dropped_websocket_is_reconnected(monkeypatch) -> None:
     monkeypatch.setattr(predictions, "RECONNECT_SECONDS", (0.01, 0.02))
     attempts = {"count": 0}
 
-    async def flaky(tokens, on_quote, url=None):
+    async def flaky(key, markets, on_book, url=None):
         attempts["count"] += 1
         if attempts["count"] < 3:
             raise OSError("connection reset")
-        for token in tokens:
-            on_quote(token, quote(0.53, 0.54))
+        for market in markets:
+            on_book(market, book(0.53, 0.54))
         await asyncio.Event().wait()
 
-    monkeypatch.setattr(polymarket_ws, "stream", flaky)
+    monkeypatch.setattr(pm_us, "stream", flaky)
     source = run_until(predictions.GameBroadcaster(), lambda s: len(s.sent) == 3
                        and any(f["exchange"] == "Polymarket" and f["state"] == "live" for f in s.feeds))
     assert attempts["count"] == 3
@@ -254,6 +263,30 @@ def live_feeds(matchups: list[compare.Matchup]) -> tuple[predictions.GameBroadca
     source.min_interval = 0
     source.matchups = list(matchups)
     return source, predictions.GameFeeds(source, predictions.FeedHealth(source), matchups, None, None)
+
+
+def test_kalshi_streams_its_own_tickers_and_polymarket_its_own_markets(monkeypatch) -> None:
+    subscribed = {}
+
+    async def kalshi_stream(key, tickers, on_quote):
+        subscribed["Kalshi"] = tickers
+
+    async def pm_stream(key, markets, on_book):
+        subscribed["Polymarket"] = markets
+
+    async def stop(*args):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(kalshi_ws, "stream", kalshi_stream)
+    monkeypatch.setattr(pm_us, "stream", pm_stream)
+    monkeypatch.setattr(polymarket_us, "key", lambda: object())
+    monkeypatch.setattr(predictions.asyncio, "sleep", stop)
+    source = predictions.GameBroadcaster()
+    feeds = predictions.GameFeeds(source, predictions.FeedHealth(source), [SEA_SF], None, object())
+    for run in (feeds.kalshi, feeds.polymarket):
+        with contextlib.suppress(asyncio.CancelledError):
+            asyncio.run(run())
+    assert subscribed == {"Kalshi": ["KXNFLGAME-26NOV29SEASF-SEA"], "Polymarket": ["aec-nfl-sea-sf-2026-11-29"]}
 
 
 def test_a_dropped_platforms_old_prices_arent_compared_with_new_ones() -> None:
@@ -378,7 +411,7 @@ def test_fee_rates_are_sent_with_the_games(monkeypatch) -> None:
     source = run_until(predictions.GameBroadcaster(), lambda s: len(s.sent) == 3 and s.kalshi_rates)
     assert source.kalshi_rates == {"KXNFLGAME": 0.07, "KXNBAGAME": 0.07}
     games = dict(messages(source))["games"]
-    assert [g["fees"] for g in games] == [{"Kalshi": 0.07, "Polymarket": None}] * 3  # no Polymarket fees given
+    assert [g["fees"] for g in games] == [{"Kalshi": 0.07, "Polymarket": 0.0695}] * 3  # Polymarket US: its API taker rate
 
 
 def test_prices_stream_without_fees_if_kalshi_wont_give_them(monkeypatch) -> None:
@@ -423,3 +456,139 @@ def test_fees_are_retried_and_kept_after_an_error(monkeypatch) -> None:
     nba, both = {"KXNBAGAME": 0.07}, {"KXNFLGAME": 0.07, "KXNBAGAME": 0.07}
     assert seen == [{}, nba, both, both]  # the third request failed, and the rate was kept
     assert sent == [nba, both, {**both, "KXNFLGAME": 0.14}]  # only sent when a rate changed
+
+
+def test_polymarket_us_books_show_the_shown_teams_side() -> None:
+    other = compare.Matchup(SEA_SF.kalshi, pm_us.PolymarketUSGame("e", "m", "", None, {"SEA": "Seahawks", "SF": "49ers"}, "SF"))
+    source, feeds = live_feeds([SEA_SF])
+    feeds.polymarket_book(SEA_SF.polymarket.market, book(0.53, 0.54))  # the Seahawks are its YES
+    assert feeds.quotes["Polymarket"][SEA_SF.kalshi.event_ticker]["bid"] == 0.53
+    source, feeds = live_feeds([other])
+    feeds.polymarket_book("m", book(0.53, 0.54))  # the 49ers are its YES: the Seahawks' price is 1 - it
+    assert {k: feeds.quotes["Polymarket"][SEA_SF.kalshi.event_ticker][k] for k in ("bid", "ask")} == {"bid": 0.46, "ask": 0.47}
+
+
+def test_without_a_key_polymarket_us_books_are_polled(monkeypatch) -> None:
+    stand_ins(monkeypatch)
+    monkeypatch.setattr(polymarket_us, "key", lambda: None)
+
+    async def rest_book(client, market):
+        return book(0.55, 0.56)
+
+    monkeypatch.setattr(pm_us, "book", rest_book)
+    source = run_until(predictions.GameBroadcaster(), lambda s: len(s.sent) == 3)
+    snapshot = next(data for event, data in messages(source) if event is None)
+    assert next(q for q in snapshot["exchanges"] if q["exchange"] == "Polymarket")["bid"] == "0.55"
+
+
+def test_the_last_traded_spread_turns_polymarkets_other_side_around():
+    kalshi_last = {"price": 0.48, "quantity": 10, "at": "t"}
+    poly_last = {"price": 0.51, "quantity": 5, "at": "t"}
+    assert predictions.last_spread(kalshi_last, poly_last, True)["spread"] == -0.03
+    other = predictions.last_spread(kalshi_last, poly_last, False)
+    assert other["Polymarket"]["price"] == 0.49 and other["spread"] == -0.01
+    assert predictions.last_spread(None, poly_last, True)["spread"] is None
+
+
+def test_a_platform_down_for_long_cancels_every_working_order_and_alerts(monkeypatch):
+    import asyncio
+    from app.paper_trading import PaperTrader
+    monkeypatch.delenv("RENDER", raising=False)
+    monkeypatch.setattr(predictions, "DOWN_SECONDS", 0.05)
+    source = predictions.GameBroadcaster()
+    source.paper = PaperTrader()
+    source.paper.place("Cowboys win", "Kalshi-Polymarket", "buy", -0.1, 5)
+    sent = []
+    monkeypatch.setattr(source, "_broadcast", sent.append)
+
+    async def main():
+        source.platform_down("Kalshi", "connection closed")
+        source.platform_up("Kalshi")  # back in time: nothing cancelled
+        await asyncio.sleep(0.1)
+        assert len(source.paper.open_orders()) == 1 and source.alert is None
+        source.platform_down("Polymarket", "connection closed")
+        await asyncio.sleep(0.1)
+
+    asyncio.run(main())
+    assert not source.paper.open_orders() and source.alert["platform"] == "Polymarket" and source.alert["cancelled"] == 1
+    assert any("event: alert" in m for m in sent)
+
+
+def test_a_finished_game_stays_listed_for_a_day_as_expired(monkeypatch):
+    monkeypatch.delenv("RENDER", raising=False)
+    source = predictions.GameBroadcaster()
+    monkeypatch.setattr(source, "_broadcast", lambda message: None)
+    game = SEA_SF
+    source.matchups = [game]
+    ticker = game.kalshi.tickers[game.kalshi.away]
+    assert source.finish_games({game.kalshi.event_ticker: {"x": {"open": False}}})
+    [listed] = source.expired_games()
+    assert listed["expired"] and listed["symbol"].startswith(predictions.compare.symbol(game) + " · ")
+    assert source.expired_matchup(listed["symbol"]) is game and source.expired_matchup(game.kalshi.event_ticker) is game
+    monkeypatch.setattr(predictions.time, "time", lambda: 10**12)  # long after
+    assert source.expired_games() == [] and ticker
+
+
+def test_a_game_flips_to_the_other_teams_contract_and_back(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from app.paper_trading import PaperTrader
+    monkeypatch.delenv("RENDER", raising=False)
+    monkeypatch.setattr(predictions.broadcaster, "matchups", [SEA_SF])
+    monkeypatch.setattr(predictions.broadcaster, "extras", {})
+    monkeypatch.setattr(predictions.broadcaster, "known_pairs", {})
+    monkeypatch.setattr(predictions.broadcaster, "paper", PaperTrader())
+    monkeypatch.setattr(predictions.broadcaster, "_broadcast", lambda message: None)
+    app = FastAPI()
+    app.include_router(predictions.router)
+    client = TestClient(app)
+    first = predictions.compare.symbol(SEA_SF)
+    flipped = client.post("/api/predictions/trading/flip", json={"symbol": first}).json()
+    k, p = SEA_SF.kalshi, SEA_SF.polymarket
+    assert flipped["symbol"] == f"{p.names[k.home]} win" and flipped["group"] == k.event_ticker
+    markets = predictions.broadcaster.instruments()[flipped["symbol"]]
+    assert markets["Kalshi"] == k.tickers[k.home] and markets["polymarket_is_yes"] == (p.long == k.home)
+    back = client.post("/api/predictions/trading/flip", json={"symbol": flipped["symbol"]}).json()
+    assert back["symbol"] == first
+    assert client.post("/api/predictions/trading/flip", json={"symbol": "Nobody win"}).status_code == 422
+
+
+def test_a_spread_deviation_is_the_spread_s_mean_and_standard_deviation_in_cents():
+    points = [[0, 0.50, 0.49], [1, 0.50, 0.51], [2, 0.52, 0.50], [3, None, 0.5], [4, 0.5, 0.5]]
+    found = predictions.deviation(points)  # spreads 1, -1, 2, 0 cents
+    assert found["points"] == 4 and found["mean"] == 0.5 and found["low"] == -1 and found["high"] == 2
+    assert found["std"] == round((sum((s - 0.5) ** 2 for s in (1, -1, 2, 0)) / 4) ** 0.5, 3) and found["last"] == 0
+    assert predictions.deviation([[0, None, 0.5]]) is None
+
+
+def test_reach_counts_how_often_the_book_moved_far_enough_within_the_window():
+    minute = 60_000
+    # K mid 0.50 vs P mid 0.40: a 10-cent mid, the book 1 cent either side. Minute 30 the spread jumps
+    # 12 cents (its bid reaches mid + 10 for the starts before it), then falls straight back.
+    points = []
+    for m in range(200):
+        k = 0.62 if m == 30 else 0.50
+        points.append([m * minute, k, 0.40, k - 0.005, k + 0.005, 0.395, 0.405])
+    found = predictions.reach(points, cents=10, minutes=15)
+    # Starts 15..29 see minute 30 within 15 minutes (the start itself doesn't count); the start at
+    # minute 30 sees it fall back 11 cents a minute later (a bid there would have filled).
+    assert found["starts"] == 200 - 15 and found["bids"] == round(1 / (200 - 15), 4)
+    assert found["offers"] == round(15 / (200 - 15), 4)
+    assert predictions.reach(points[:10], cents=10, minutes=15) is None  # too little history
+
+
+def test_suggestions_add_the_most_traded_beside_the_ones_that_moved(monkeypatch):
+    candidates = [{"symbol": s, "group": "G", "kind": "Spread", "volume": v}
+                  for s, v in [("big", 900), ("mid", 500), ("small", 100), ("none", 0), ("moved", 50)]]
+
+    async def fake_candidates():
+        return candidates
+
+    async def fake_deviations(symbols):
+        return {"moved": {"std": 3.0, "points": 40}, "big": {"std": 1.0, "points": 5}}
+
+    monkeypatch.setattr(predictions, "spray_candidates", fake_candidates)
+    monkeypatch.setattr(predictions, "deviations", fake_deviations)
+    picked = asyncio.run(predictions.find_suggestions(12, traded=2))
+    assert [(p["symbol"], p["why"]) for p in picked] == [("moved", "moved"), ("big", "traded"), ("mid", "traded")]
+    assert picked[1]["deviation"] is None  # too little history to tell
