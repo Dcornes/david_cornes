@@ -1,6 +1,6 @@
 import { TestBed } from '@angular/core/testing';
 import { vi } from 'vitest';
-import { AutoState } from '../predictions-page/paper';
+import { AutoState, PaperFill } from '../predictions-page/paper';
 import { adjustedBreakeven, AutoTraderView } from './auto-trader';
 
 describe('adjustedBreakeven', () => {
@@ -42,5 +42,26 @@ describe('AutoTraderView', () => {
     const text = render('paper', false);
     expect(text).not.toContain('Still paper trading');
     expect(text).not.toContain('512.50');
+  });
+
+  it("lists a market's auto trades, newest first, for the P/L shown (paper or live)", () => {
+    const fixture = TestBed.createComponent(AutoTraderView);
+    const fill = (id: string, symbol: string, extra: Partial<PaperFill> = {}): PaperFill => ({
+      order_id: 1, trade_id: id, symbol, book: 'Kalshi-Polymarket', side: 'buy', price: -0.04, quantity: 10, auto: true,
+      legs: [{ platform: 'Kalshi', action: 'buy', price: 0.51 }, { platform: 'Polymarket', action: 'sell', price: 0.55 }],
+      fees: 0.18, fees_known: true, gross_pnl: 0.4, net_pnl: 0.22, total_pnl: 0, at: '2026-12-09T15:00:00Z', ...extra,
+    }) as PaperFill;
+    fixture.componentRef.setInput('fills', [
+      fill('a', 'Cowboys win'), fill('b', 'Lakers win'), fill('c', 'Cowboys win', { auto: false }),
+      fill('d', 'Cowboys win', { live: true }), fill('e', 'Cowboys win'),
+    ]);
+    const view = fixture.componentInstance as unknown as {
+      tradesOf: () => Map<string, PaperFill[]>; pnlMode: { set: (m: string) => void };
+      legText: (leg: PaperFill['legs'][number]) => string;
+    };
+    expect(view.tradesOf().get('Cowboys win')!.map((f) => f.trade_id)).toEqual(['e', 'a']); // not the manual one, nor live
+    view.pnlMode.set('live');
+    expect(view.tradesOf().get('Cowboys win')!.map((f) => f.trade_id)).toEqual(['d']);
+    expect(view.legText({ platform: 'Kalshi', action: 'buy', price: 0.515, status: 'partial' } as PaperFill['legs'][number])).toBe('B 51.5¢ (partial)');
   });
 });

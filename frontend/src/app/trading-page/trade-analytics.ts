@@ -166,7 +166,8 @@ const ROWS = 200;
           <section class="card" aria-label="Net P/L over time">
             <h3>Net P/L over time <span class="muted">running total; each dot a fill</span></h3>
             <app-xy-chart [points]="pnlPoints()" [legend]="winLoss" [line]="true" label="Running net P/L, each fill coloured by whether it won or lost"
-                          xLabel="Time" yLabel="Net P/L ($)" [xFormat]="timeTick" [yFormat]="dollarTick" />
+                          xLabel="Time" yLabel="Net P/L ($)" [xFormat]="timeTick" [yFormat]="dollarTick"
+                          [crosshair]="true" [crossFormat]="crossTime" />
           </section>
           <section class="card" aria-label="Net P/L by market">
             <h3>Net P/L by market <span class="muted">biggest wins and losses</span></h3>
@@ -372,7 +373,8 @@ const ROWS = 200;
               <thead>
                 <tr>
                   <th scope="col">Time</th><th scope="col" class="name">Market</th><th scope="col">Side</th><th scope="col">Qty</th>
-                  <th scope="col" title="The book's best price when the order went in">Expected</th><th scope="col">Limit</th><th scope="col">Filled</th>
+                  <th scope="col" title="Simulated latency: how long the paper order took to reach the book (the Paper latency switch)">Delay</th>
+                  <th scope="col" title="The book's best price when the order was sent">Expected</th><th scope="col">Limit</th><th scope="col">Filled</th>
                   <th scope="col">Slippage</th><th scope="col" title="Kalshi leg: its best price as it filled → its fill price">Kalshi leg</th>
                   <th scope="col" title="Polymarket leg: its best price as it filled → its fill price">Poly leg</th><th scope="col">Waited</th><th scope="col">Net P/L ($)</th>
                 </tr>
@@ -384,6 +386,7 @@ const ROWS = 200;
                     <th scope="row" class="name">{{ e.fill.symbol }}@if (e.fill.live) {<span class="live">live</span>}</th>
                     <td [class]="e.side">{{ e.side === 'buy' ? 'Buy' : 'Sell' }}</td>
                     <td>{{ e.quantity | number: '1.0-0' }}</td>
+                    <td>{{ ms(e.fill.delay_ms ?? null) }}</td>
                     <td>{{ e.arrival ?? '–' }}</td><td>{{ e.limit ?? '–' }}</td><td><strong>{{ e.price }}</strong></td>
                     <td [class]="tone(e.slippage)">{{ signed(e.slippage) }}</td>
                     @for (platform of ['Kalshi', 'Polymarket']; track platform) {
@@ -677,6 +680,12 @@ export class TradeAnalytics {
     return this.from() && this.from() === this.to()
       ? d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
       : d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+  };
+  /** The P/L chart's hover line: the time to the second, and the day too over more than one day. */
+  protected readonly crossTime = (v: number): string => {
+    const d = new Date(v);
+    const time = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' });
+    return this.from() && this.from() === this.to() ? time : `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${time}`;
   };
   protected readonly dollarTick = (v: number): string => `${v < 0 ? '−' : ''}$${Math.abs(v).toFixed(Math.abs(v) < 10 ? 2 : 0)}`;
   protected readonly centTick = (v: number): string => `${v < 0 ? '−' : ''}${Math.abs(v)}¢`;

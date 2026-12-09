@@ -3,8 +3,8 @@
 A live order is a spread order placed while live trading is on. It's matched against the order
 books like a paper order (app/paper_trading.py); each fill then sends its two legs at once, one to
 each platform, so the real trades follow the spread the screen saw. Each leg is an
-immediate-or-cancel limit order at the fill's price with a cushion (LIVE_CUSHION_CENTS, 2 by
-default, at most 10): a buy up to that much dearer, a sell up to that much cheaper. It fills now
+immediate-or-cancel limit order at the fill's price with a cushion (the trading screen's settings
+tab, or else LIVE_CUSHION_CENTS, or 2; at most 10): a buy up to that much dearer, a sell up to that much cheaper. It fills now
 within that, or the rest is cancelled; it never rests on the book. What each platform answered (its
 order id, fill ids, how many filled, the average price and fee, or the error) goes on the fill's
 leg and into the database (app/order_store.py), with how long it took (latency_ms: from the fill
@@ -73,12 +73,22 @@ READ_RETRIES = (1.0, 2.0)
 
 
 
-def cushion() -> float:
-    """How much worse than the fill's price a leg may fill, in dollars."""
+CUSHION_SETTING: float | None = None  # cents, from the trading screen's settings tab (auto_trader.Options)
+
+
+def default_cushion_cents() -> float:
+    """LIVE_CUSHION_CENTS, or 2: the cushion when the settings tab doesn't set one."""
     try:
         cents = float(os.environ.get("LIVE_CUSHION_CENTS", DEFAULT_CUSHION_CENTS))
     except ValueError:
         cents = DEFAULT_CUSHION_CENTS
+    return max(0.0, min(cents, MAX_CUSHION_CENTS))
+
+
+def cushion() -> float:
+    """How much worse than the fill's price a leg may fill, in dollars: the settings tab's, or else
+    default_cushion_cents."""
+    cents = default_cushion_cents() if CUSHION_SETTING is None else CUSHION_SETTING
     return max(0.0, min(cents, MAX_CUSHION_CENTS)) / 100
 
 

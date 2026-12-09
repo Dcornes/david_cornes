@@ -164,6 +164,7 @@ export interface GridInstrument {
                           <th scope="col">Order</th>
                           <th scope="col">Book</th>
                           <th scope="col">Side</th>
+                          <th scope="col" class="num" title="Simulated latency: how long the paper order took to reach the book (the Paper latency switch)">Delay</th>
                           <th scope="col" class="num">Spread</th>
                           <th scope="col" class="num">Qty</th>
                           <th scope="col" class="num">Kalshi</th>
@@ -187,6 +188,7 @@ export interface GridInstrument {
                             <td class="muted">{{ f.order_id }}</td>
                             <td>{{ f.book === 'Kalshi-Polymarket' ? 'K − P' : 'P − K' }}</td>
                             <td [class]="f.side">{{ f.side === 'buy' ? 'Buy' : 'Sell' }}</td>
+                            <td class="num muted">{{ f.delay_ms == null ? '–' : f.delay_ms + ' ms' }}</td>
                             <td class="num">{{ cents(f.price) }}</td>
                             <td class="num">{{ f.quantity | number: '1.0-2' }}</td>
                             <td class="num">{{ k ? (k.action === 'buy' ? 'B ' : 'S ') + plain(k.price) : '–' }}</td>

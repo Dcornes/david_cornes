@@ -63,7 +63,7 @@ def test_nothing_is_saved_without_a_database(monkeypatch) -> None:
 
 def test_saved_orders_and_fills_read_back_as_they_were() -> None:
     trader = PaperTrader()
-    trader.place("Cowboys win", "Polymarket-Kalshi", "buy", 0.05, 10, order_id=41, ticker="KX-DAL")
+    trader.place("Cowboys win", "Polymarket-Kalshi", "buy", 0.05, 10, order_id=41, ticker="KX-DAL", delay_ms=250)
     rest = trader.place("Cowboys win", "Kalshi-Polymarket", "sell", 0.50, 5, order_id=42, ticker="KX-DAL")
     fills = trader.match(snapshot((0.29, 100, 0.30, 100), (0.28, 100, 0.29, 100)), {"Kalshi": 0.07, "Polymarket": 0.0})
     kalshi_leg = next(leg for leg in fills[0]["legs"] if leg["platform"] == "Kalshi")
@@ -71,7 +71,8 @@ def test_saved_orders_and_fills_read_back_as_they_were() -> None:
     order_rows, trade_rows, leg_rows = order_store.rows(trader.orders, fills, {})
     # As the database gives them back: tuples in the SELECTs' column order.
     orders = [order_store.to_order((o["id"], o["symbol"], o["book"], o["side"], o["price"], o["quantity"], o["filled"],
-                                    o["status"], o["placed"], o["live"], o["ticker"], o["reason"], o["arrival"])) for o in order_rows]
+                                    o["status"], o["placed"], o["live"], o["ticker"], o["reason"], o["arrival"],
+                                    o["clip"], o["auto"], o["delay_ms"])) for o in order_rows]
     legs: dict = {}
     for platform, r in reversed(leg_rows):
         legs.setdefault(r["trade_id"], []).append(order_store.to_leg(platform, (
@@ -80,9 +81,10 @@ def test_saved_orders_and_fills_read_back_as_they_were() -> None:
             r["position"], r["latency_ms"])))
     back = [order_store.to_fill((t["trade_id"], t["client_order_id"], t["live"], t["symbol"], t["book"], t["side"],
                                  t["price"], t["quantity"], t["fees"], t["fees_known"], t["gross_pnl"], t["net_pnl"], t["at"],
-                                 t["limit"], t["arrival"], t["placed"], False, "KX-DAL"),
+                                 t["limit"], t["arrival"], t["placed"], False, "KX-DAL", t["delay_ms"]),
                                 legs) for t in trade_rows]
     assert [vars(o) for o in orders] == [vars(o) for o in trader.orders] and orders[1].id == rest.id
+    assert fills[0]["delay_ms"] == 250 and back[0]["delay_ms"] == 250  # how long the page held it back
     assert back == [{k: v for k, v in f.items() if k != "total_pnl"} for f in fills]  # legs in the book's order too
 
     again = PaperTrader()
@@ -166,3 +168,45 @@ def test_the_orders_on_show_are_cancelled_together_in_one_save(monkeypatch) -> N
     body = client.post("/api/predictions/paper/orders/cancel", json={"ids": [1, 3, 99]}).json()
     assert body["cancelled"] == [1, 3] and saved == [[(1, "cancelled", "user"), (3, "cancelled", "user")]]
     assert [o.id for o in trader.open_orders()] == [2]
+
+
+def test_paper_latency_waits_after_noting_the_price_the_order_was_sent_at(monkeypatch) -> None:
+    monkeypatch.setattr(order_store, "order_ids", lambda count: [11] * count)
+    monkeypatch.setattr(order_store, "save", lambda orders, fills=(), instruments=None: None)
+    monkeypatch.setattr(predictions.broadcaster, "latest", {"Cowboys win": snapshot((0.29, 100, 0.30, 100), (0.28, 100, 0.29, 100))})
+    monkeypatch.setattr(predictions.broadcaster, "match", lambda symbol, latest: None)
+    monkeypatch.setattr(predictions.broadcaster, "options", predictions.auto_trader.Options(True, 300))
+    real_sleep, waited = predictions.asyncio.sleep, []
+
+    async def sleep(seconds):
+        if seconds:  # the latency: the book moves while the order is on its way
+            waited.append(seconds)
+            predictions.broadcaster.latest["Cowboys win"] = snapshot((0.35, 100, 0.36, 100), (0.28, 100, 0.29, 100))
+        await real_sleep(0)
+
+    monkeypatch.setattr(predictions.asyncio, "sleep", sleep)
+    trader = PaperTrader()
+    body = {"symbol": "Cowboys win", "book": "Kalshi-Polymarket", "side": "buy", "price": -0.1, "quantity": 5}
+    assert local_client(monkeypatch, trader).post("/api/predictions/paper/orders", json=body).status_code == 200
+    order = trader.orders[0]
+    assert waited == [0.3] and order.delay_ms == 300
+    assert order.arrival == 0.02  # Kalshi's ask less Polymarket's bid when it was sent (0.30 - 0.28), not after (0.36 - 0.28)
+
+
+def test_the_settings_tab_sets_checks_and_saves_its_options(monkeypatch) -> None:
+    saved: list = []
+    monkeypatch.setattr(predictions.auto_trader, "save_options", saved.append)
+    monkeypatch.setattr(predictions.broadcaster, "options", predictions.auto_trader.Options())
+    monkeypatch.setattr(live_orders, "CUSHION_SETTING", None)
+    monkeypatch.delenv("LIVE_CUSHION_CENTS", raising=False)
+    client = local_client(monkeypatch, PaperTrader())
+    assert live_orders.cushion() == 0.02  # the default
+    body = {"paper_delay_on": True, "paper_delay_ms": 400, "cushion_cents": 1}
+    options = client.put("/api/predictions/trading/options", json=body).json()["options"]
+    assert options == {"paper_delay_on": True, "paper_delay_ms": 400, "cushion_cents": 1.0, "cushion_default": 2.0}
+    assert saved == [predictions.auto_trader.Options(True, 400, 1.0)] and live_orders.cushion() == 0.01
+    assert predictions.broadcaster.options.delay(live=False) == 400 and predictions.broadcaster.options.delay(live=True) == 0
+    for bad in ({"paper_delay_ms": 70_000}, {"cushion_cents": 11}, {"cushion_cents": -1}):
+        assert client.put("/api/predictions/trading/options", json={**body, **bad}).status_code == 422
+    client.put("/api/predictions/trading/options", json={**body, "cushion_cents": None})
+    assert live_orders.cushion() == 0.02  # back to the default

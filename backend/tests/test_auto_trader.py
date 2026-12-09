@@ -28,6 +28,12 @@ def test_it_trades_only_past_breakeven_plus_the_edge() -> None:
     assert auto_trader.decide(rule, high, paper_depth(high), RATES) == ("sell", 0.04)
 
 
+def test_it_wont_trade_on_part_of_a_contract() -> None:
+    rule = Settings(10, 0.02)  # sell at +0.04 or higher
+    thin = snapshot((0.49, 100, 0.51, 100), (0.44, 0.5, 0.45, 0.5))  # +4¢, but Polymarket shows half a contract
+    assert auto_trader.decide(rule, thin, paper_depth(thin), RATES) is None  # it couldn't fill: an order trades whole ones
+
+
 def test_the_adjusted_breakeven_rounds_out_to_a_whole_cent() -> None:
     assert auto_trader.adjusted_breakeven(0.0322) == 0.04
     assert auto_trader.adjusted_breakeven(0.03) == 0.03  # already whole: stays
@@ -154,6 +160,50 @@ def test_paper_trades_paper_orders_and_keeps_their_pnl(source, monkeypatch) -> N
     tally = source.auto.tallies["paper"]["Cowboys win"]
     assert tally.contracts == 10 and tally.gross == pytest.approx(0.4)  # 4¢ a contract
     assert tally.net == pytest.approx(tally.gross - tally.fees) and source.auto.tallies["live"] == {}
+
+
+def test_paper_latency_holds_an_auto_trade_back_then_tries_the_prices_then(source, monkeypatch) -> None:
+    source.auto.mode = "paper"
+    source.options = auto_trader.Options(True, 50)
+    monkeypatch.setattr(source, "live_status", lambda: {"on": False, "available": True, "reasons": []})
+    gone = snapshot((0.49, 100, 0.51, 100), (0.50, 100, 0.51, 100))  # the 4¢ went while it was on its way
+
+    async def run():
+        source.publish(far())
+        source.publish(far())  # on its way: not sent again
+        assert source.paper.orders == [] and "on its way" in source.auto.note("Cowboys win").note
+        source.latest["Cowboys win"] = gone
+        await asyncio.sleep(0.1)
+
+    asyncio.run(run())
+    [order] = source.paper.orders
+    assert order.delay_ms == 50 and order.arrival == pytest.approx(-0.04)  # the price when it was sent (51 − 55), not after
+    assert order.filled == 0 and order.status == "cancelled"
+    assert source.auto.note("Cowboys win").note == "Prices moved before it traded"
+
+
+def test_paper_latency_still_fills_if_the_prices_stay(source, monkeypatch) -> None:
+    source.auto.mode = "paper"
+    source.options = auto_trader.Options(True, 20)
+    monkeypatch.setattr(source, "live_status", lambda: {"on": False, "available": True, "reasons": []})
+
+    async def run():
+        source.publish(far())
+        await asyncio.sleep(0.06)
+
+    asyncio.run(run())
+    assert source.paper.orders[0].filled == 10 and source.paper.orders[0].delay_ms == 20
+
+
+def test_live_auto_trades_are_never_held_back(source) -> None:
+    source.options = auto_trader.Options(True, 5000)
+
+    async def run():
+        source.publish(far())
+        await settle(source)
+
+    asyncio.run(run())
+    assert source.paper.orders[0].live and source.paper.orders[0].delay_ms is None and source.sent
 
 
 def test_a_market_it_doesnt_trade_is_left_alone(source) -> None:

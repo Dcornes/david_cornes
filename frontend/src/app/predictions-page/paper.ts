@@ -52,6 +52,16 @@ export interface PaperLeg {
   position?: number | null;
 }
 
+/** The trading screen's settings tab: paper latency (new paper orders reach the paper book this many milliseconds later,
+ * while on) and the live cushion (cents worse than the price seen a live leg may fill; null: the default). */
+export interface TradingOptions {
+  paper_delay_on: boolean;
+  paper_delay_ms: number;
+  cushion_cents: number | null;
+  /** The cushion when none is set (LIVE_CUSHION_CENTS on the server, or 2). */
+  cushion_default: number;
+}
+
 export interface PaperFill {
   order_id: number;
   trade_id?: string;
@@ -66,6 +76,10 @@ export interface PaperFill {
   limit?: number | null;
   arrival?: number | null;
   placed?: string | null;
+  /** Placed by the auto trader. */
+  auto?: boolean;
+  /** A paper order sent with simulated latency: how long it took to reach the book, milliseconds (null: none). */
+  delay_ms?: number | null;
   legs: PaperLeg[];
   fees: number;
   fees_known: boolean;
@@ -98,6 +112,8 @@ export interface PaperState {
   exchange_balances?: Record<string, ExchangeBalance>;
   /** The trading screen's auto trader (local server, see backend/app/auto_trader.py). */
   auto?: AutoState;
+  /** The trading screen's settings tab (see backend/app/auto_trader.py Options). */
+  options?: TradingOptions;
   /** Finished markets the paper accounts were paid out on since their last reset (local server). */
   settlements?: Settlement[];
 }

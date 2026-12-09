@@ -29,9 +29,9 @@ _writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="order-store")
 
 UPSERT_ORDER = """
     INSERT INTO orders (client_order_id, live, symbol, book, side, limit_price, quantity,
-                        filled, status, reason, ticker, placed_at, arrival_price, clip_quantity, auto, updated_at)
+                        filled, status, reason, ticker, placed_at, arrival_price, clip_quantity, auto, delay_ms, updated_at)
     VALUES (%(id)s, %(live)s, %(symbol)s, %(book)s, %(side)s, %(price)s,
-            %(quantity)s, %(filled)s, %(status)s, %(reason)s, %(ticker)s, %(placed)s, %(arrival)s, %(clip)s, %(auto)s, now())
+            %(quantity)s, %(filled)s, %(status)s, %(reason)s, %(ticker)s, %(placed)s, %(arrival)s, %(clip)s, %(auto)s, %(delay_ms)s, now())
     ON CONFLICT (client_order_id) DO UPDATE
     SET filled = EXCLUDED.filled, status = EXCLUDED.status, reason = EXCLUDED.reason, updated_at = now()
 """
@@ -46,7 +46,7 @@ INSERT_TRADE = """
 
 LOAD_ORDERS = """
     SELECT client_order_id, symbol, book, side, limit_price, quantity, filled, status, placed_at,
-           live, ticker, reason, arrival_price, clip_quantity, auto
+           live, ticker, reason, arrival_price, clip_quantity, auto, delay_ms
     FROM orders
     WHERE status = 'open' OR client_order_id IN (
         SELECT client_order_id FROM orders WHERE status <> 'open' ORDER BY client_order_id DESC LIMIT %(keep)s)
@@ -56,7 +56,7 @@ LOAD_ORDERS = """
 LOAD_TRADES = """
     SELECT t.trade_id, t.client_order_id, t.live, t.symbol, t.book, t.side, t.price, t.quantity, t.fees,
            t.fees_known, t.gross_pnl, t.net_pnl, t.traded_at, o.limit_price, o.arrival_price, o.placed_at, o.auto,
-           o.ticker
+           o.ticker, o.delay_ms
     FROM trades t JOIN orders o USING (client_order_id)
     WHERE t.live OR traded_at > coalesce((SELECT max(reset_at) FROM trading_resets), '-infinity')
     ORDER BY t.traded_at, t.trade_id
@@ -64,7 +64,7 @@ LOAD_TRADES = """
 
 REVIEW_ORDERS = """
     SELECT client_order_id, symbol, book, side, limit_price, quantity, filled, status, placed_at,
-           live, ticker, reason, arrival_price, clip_quantity, auto
+           live, ticker, reason, arrival_price, clip_quantity, auto, delay_ms
     FROM orders
     WHERE live OR placed_at > coalesce((SELECT max(reset_at) FROM trading_resets), '-infinity')
     ORDER BY client_order_id
@@ -261,6 +261,7 @@ def to_order(row: tuple) -> paper_trading.Order:
     order = paper_trading.Order(order_id, symbol, book, side, float(price), float(quantity), float(filled),
                                 status, iso(placed), bool(live), ticker, reason, number(arrival), number(clip))
     order.auto = bool(rest[2]) if len(rest) > 2 else False
+    order.delay_ms = int(rest[3]) if len(rest) > 3 and rest[3] is not None else None
     return order
 
 
@@ -280,13 +281,14 @@ def to_leg(platform: str, row: tuple) -> dict:
 
 def to_fill(row: tuple, legs: dict[str, list[dict]]) -> dict:
     trade_id, order_id, live, symbol, book, side, price, quantity, fees, fees_known, gross, net, at, *order_row = row
-    # the fill's order: its limit, arrival price, when placed, and whether the auto trader placed it
-    limit, arrival, placed, auto, ticker = (order_row + [None] * 5)[:5]
+    # the fill's order: its limit, arrival price, when placed, whether the auto trader placed it, its
+    # market, and how long the page held it back first (simulated latency)
+    limit, arrival, placed, auto, ticker, delay = (order_row + [None] * 6)[:6]
     order = {platform: i for i, platform in enumerate(paper_trading.BOOKS.get(book, ()))}
     return {"order_id": order_id, "client_order_id": order_id, "trade_id": trade_id, "live": bool(live),
             "symbol": symbol, "book": book, "side": side, "price": float(price), "quantity": float(quantity),
             "limit": number(limit), "arrival": number(arrival), "placed": iso(placed) if placed else None, "auto": bool(auto),
-            "ticker": ticker, "legs": sorted(legs.get(trade_id, []), key=lambda leg: order.get(leg["platform"], 9)),
+            "delay_ms": None if delay is None else int(delay), "ticker": ticker, "legs": sorted(legs.get(trade_id, []), key=lambda leg: order.get(leg["platform"], 9)),
             "fees": float(fees), "fees_known": bool(fees_known), "gross_pnl": float(gross), "net_pnl": float(net),
             "at": iso(at)}
 

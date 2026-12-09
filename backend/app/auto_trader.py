@@ -159,8 +159,10 @@ def decide(settings: Settings, snapshot: dict, depth: dict, rates: dict[str, flo
         return None
     threshold = round(adjusted_breakeven(fee) + settings.edge, 4)
     steps = paper_trading.book_steps(depth, BOOK)
-    ask = steps["ask"][0][0] if steps["ask"] else None
-    bid = steps["bid"][0][0] if steps["bid"] else None
+    # The best price with at least one whole contract there: an order trades whole contracts (see
+    # PaperTrader.match), so a part-contract at the top (Polymarket US shows sizes like 0.5) can't fill.
+    ask = next((step[0] for step in steps["ask"] if step[1] >= 1 - 1e-9), None)
+    bid = next((step[0] for step in steps["bid"] if step[1] >= 1 - 1e-9), None)
     if ask is not None and ask <= -threshold + 1e-9:
         return "buy", -threshold
     if bid is not None and bid >= threshold - 1e-9:
@@ -219,6 +221,60 @@ def load() -> tuple[Settings | None, dict[str, dict[str, Tally]]]:
                 int(fills), float(contracts), float(gross), float(fees), float(net))
     settings = Settings(int(row[0]), float(row[1]), float(row[2]), int(row[3])) if row else None
     return settings, tallies
+
+
+LOAD_OPTIONS = "SELECT paper_delay_on, paper_delay_ms, live_cushion_cents FROM auto_trading_settings WHERE id = 1"
+SAVE_OPTIONS = """
+    INSERT INTO auto_trading_settings (id, paper_delay_on, paper_delay_ms, live_cushion_cents, updated_at)
+    VALUES (1, %(paper_delay_on)s, %(paper_delay_ms)s, %(cushion_cents)s, now())
+    ON CONFLICT (id) DO UPDATE
+    SET paper_delay_on = EXCLUDED.paper_delay_on, paper_delay_ms = EXCLUDED.paper_delay_ms,
+        live_cushion_cents = EXCLUDED.live_cushion_cents, updated_at = now()
+"""
+MAX_DELAY_MS = 5000
+
+
+@dataclass
+class Options:
+    """The trading screen's settings tab (saved with the auto trader's settings):
+    - paper latency: with it on, each new paper order (the page's and the auto trader's) reaches
+      the paper book `paper_delay_ms` later, and fills against the prices then. Live orders are
+      never held back: they have real latency;
+    - the live cushion: how much worse than the price seen each live leg may fill, in cents (see
+      live_orders.cushion). None: LIVE_CUSHION_CENTS, or 2."""
+    paper_delay_on: bool = False
+    paper_delay_ms: int = 250
+    cushion_cents: float | None = None
+
+    def delay(self, live: bool) -> int:
+        """Milliseconds to hold a new order back: none for a live one, or with paper latency off."""
+        return self.paper_delay_ms if self.paper_delay_on and not live else 0
+
+
+def check_options(paper_delay_on: bool, paper_delay_ms, cushion_cents) -> Options:
+    """Options, checked (raises ValueError)."""
+    from app import live_orders
+    if paper_delay_ms != int(paper_delay_ms) or not 0 <= paper_delay_ms <= MAX_DELAY_MS:
+        raise ValueError(f"the paper latency must be a whole number of milliseconds, 0 to {MAX_DELAY_MS}")
+    if cushion_cents is not None and not 0 <= cushion_cents <= live_orders.MAX_CUSHION_CENTS:
+        raise ValueError(f"the cushion must be 0 to {live_orders.MAX_CUSHION_CENTS} cents")
+    return Options(bool(paper_delay_on), int(paper_delay_ms), None if cushion_cents is None else round(float(cushion_cents), 2))
+
+
+def load_options() -> Options:
+    if not stored():
+        return Options()
+    with db.pooled_connection() as connection:
+        row = connection.execute(LOAD_OPTIONS).fetchone()
+    if not row:
+        return Options()
+    return Options(bool(row[0]), int(row[1]), None if row[2] is None else float(row[2]))
+
+
+def save_options(options: Options) -> None:
+    if stored():
+        with db.pooled_connection() as connection:
+            connection.execute(SAVE_OPTIONS, asdict(options))
 
 
 def save(settings: Settings) -> None:

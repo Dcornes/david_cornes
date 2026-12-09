@@ -119,6 +119,8 @@ class Order(Base):
     # a reload order's clip (migration 0016): this many work at a time; null: all of it at once
     clip_quantity: Mapped[Decimal | None] = mapped_column(Numeric(16, 2))
     auto: Mapped[bool] = mapped_column(Boolean, server_default=false())  # placed by the auto trader (migration 0018)
+    # a paper order held back this long before it reached the paper book, simulating latency (migration 0020)
+    delay_ms: Mapped[int | None] = mapped_column(Integer)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -222,6 +224,12 @@ class AutoTradingSettings(Base):
     edge: Mapped[float] = mapped_column(Numeric(6, 4), nullable=False, server_default="0.01")  # dollars beyond breakeven
     min_volume: Mapped[float] = mapped_column(Numeric(16, 2), nullable=False, server_default="0")  # Kalshi contracts traded
     top: Mapped[int] = mapped_column(Integer, nullable=False, server_default="25")  # the most traded markets, at most
+    # the trading screen's settings tab (migration 0020): paper latency (new paper orders, the page's and the auto
+    # trader's, held back this long)
+    paper_delay_on: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=false())
+    paper_delay_ms: Mapped[int] = mapped_column(Integer, nullable=False, server_default="250")
+    # the live cushion (migration 0020): cents worse than the price seen a live leg may fill; null: LIVE_CUSHION_CENTS, or 2
+    live_cushion_cents: Mapped[Decimal | None] = mapped_column(Numeric(4, 2))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 

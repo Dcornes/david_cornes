@@ -118,6 +118,9 @@ class GameBroadcaster(QuoteBroadcaster):
         self._list_client: httpx.AsyncClient | None = None  # keep_listings's, for lists listed again in the background
         self._refreshing: set[str] = set()
         self.auto = auto_trader.AutoTrader()  # trades markets by itself past a threshold (app/auto_trader.py)
+        self.options = auto_trader.Options()  # the settings tab: paper latency and the live cushion
+        self._auto_waiting: set[str] = set()  # markets whose auto trade is on its way (paper latency)
+        self._delayed: set[asyncio.Task] = set()
 
     def publish(self, snapshot: dict) -> None:
         """Publish a contract's new prices, fill any paper orders they reach, and let the auto
@@ -135,7 +138,7 @@ class GameBroadcaster(QuoteBroadcaster):
         against the books at once, and cancel whatever didn't fill. A live trade's market then
         waits for the platforms' answers (auto_answered) before it can trade again."""
         auto = self.auto
-        if not auto.armed(symbol):
+        if not auto.armed(symbol) or symbol in self._auto_waiting:
             return
         decision = auto_trader.decide(auto.settings, snapshot, self.depth(symbol, MATCH_DEPTH), self.fee_rates(symbol))
         if decision is None:
@@ -157,6 +160,39 @@ class GameBroadcaster(QuoteBroadcaster):
                     activity.note = note
                     self.publish_paper()
                 return
+        arrival = paper_trading.touch(snapshot, auto_trader.BOOK, side)  # the price it was sent at
+        delay = self.options.delay(live)
+        if not delay:
+            self.auto_execute(symbol, snapshot, side, price, quantity, live, arrival)
+            return
+        self._auto_waiting.add(symbol)  # paper latency: it reaches the book later, and tries the prices then
+        activity.note = f"{'Buying' if side == 'buy' else 'Selling'} at {price:+.4g}: on its way ({delay} ms)"
+        self.publish_paper()
+        task = asyncio.get_running_loop().create_task(self.auto_after(symbol, side, price, quantity, arrival, delay))
+        self._delayed.add(task)
+        task.add_done_callback(self._delayed.discard)
+
+    async def auto_after(self, symbol: str, side: str, price: float, quantity: float, arrival: float | None,
+                         delay: int) -> None:
+        """A paper auto trade with simulated latency: after the wait, try the book as it is then
+        (unless the auto trader was switched off or to live meanwhile)."""
+        try:
+            await asyncio.sleep(delay / 1000)
+        finally:
+            self._auto_waiting.discard(symbol)
+        snapshot = self.latest.get(symbol)
+        if not self.auto.on or self.auto.mode != "paper" or snapshot is None:
+            self.auto.note(symbol).note = "Not sent: the auto trader stopped while it was on its way"
+            self.publish_paper()
+            return
+        self.auto_execute(symbol, snapshot, side, price, quantity, False, arrival, delay)
+
+    def auto_execute(self, symbol: str, snapshot: dict, side: str, price: float, quantity: float, live: bool,
+                     arrival: float | None, delay: int = 0) -> None:
+        """Place the auto trader's order, fill it against the books at once, and cancel whatever
+        didn't fill."""
+        auto = self.auto
+        activity = auto.note(symbol)
         try:
             order_id = order_store.order_ids(1)[0]
         except Exception:
@@ -166,7 +202,7 @@ class GameBroadcaster(QuoteBroadcaster):
             return
         ticker = self.instruments().get(symbol, {}).get("Kalshi")
         order = self.paper.place(symbol, auto_trader.BOOK, side, price, quantity, order_id, live=live, ticker=ticker,
-                                 arrival=paper_trading.touch(snapshot, auto_trader.BOOK, side), auto=True)
+                                 arrival=arrival, auto=True, delay_ms=delay or None)
         if live:
             auto.pending[symbol] = order.id
         else:
@@ -325,7 +361,9 @@ class GameBroadcaster(QuoteBroadcaster):
         live = self.live_status()
         if self.auto.on and self.auto.mode == "live" and not live["on"]:
             self.auto.stop("Live trading is off")  # a paper auto trader carries on
-        return self.paper.state() | {"live": live, "exchange_balances": self.exchange_balances, "auto": self.auto.state()}
+        return self.paper.state() | {"live": live, "exchange_balances": self.exchange_balances, "auto": self.auto.state(),
+                                     "options": dataclasses.asdict(self.options)
+                                     | {"cushion_default": live_orders.default_cushion_cents()}}
 
     def cancel(self, orders: list[paper_trading.Order]) -> None:
         """Save and show cancelled orders."""
@@ -764,17 +802,26 @@ class GameBroadcaster(QuoteBroadcaster):
         if settings:
             self.auto.settings = settings
         self.auto.tallies = tallies
+        try:
+            self.set_options(await asyncio.to_thread(auto_trader.load_options))
+        except Exception:
+            log.exception("Couldn't read back the settings tab's settings")
+
+    def set_options(self, options: auto_trader.Options) -> None:
+        self.options = options
+        live_orders.CUSHION_SETTING = options.cushion_cents
 
     def tradeable(self) -> list[dict]:
         """The markets the auto trader can trade: those in the trading screen's market picker (the
         games on show, every game's extra markets listed, and Bitcoin's), not finished, with their
-        Kalshi volume."""
+        Kalshi volume and when each starts (a game) or settles (Bitcoin's)."""
         games = [{"symbol": g["symbol"], "title": g.get("title", ""), "group": g.get("id"), "kind": "Winner",
-                  "fees": g.get("fees") or {}, "volume": g.get("volume") or 0} for g in self.games()]
+                  "fees": g.get("fees") or {}, "volume": g.get("volume") or 0, "start": g.get("start")} for g in self.games()]
         seen = {g["symbol"] for g in games}
         now = datetime.now(timezone.utc).isoformat()
         extras_listed = [{"symbol": p.symbol, "title": p.title, "group": p.group, "kind": p.kind,
-                          "fees": {"Kalshi": p.kalshi_rate, "Polymarket": p.polymarket_rate}, "volume": p.volume}
+                          "fees": {"Kalshi": p.kalshi_rate, "Polymarket": p.polymarket_rate}, "volume": p.volume,
+                          "start": p.start}
                          for p in self.known_pairs.values()
                          if not p.expired and p.symbol not in seen
                          # Bitcoin's hourly markets: only those still to settle
@@ -1309,10 +1356,15 @@ async def place_orders(requests: list[PaperOrderRequest]) -> list[int]:
     except Exception as error:  # the database is there but didn't answer: don't reuse an id
         log.exception("Couldn't get a client order id")
         raise HTTPException(503, "Couldn't get an order id from the database; try again") from error
+    # The price each order was sent at (what slippage is measured from), before any simulated latency
+    arrivals = [paper_trading.touch(broadcaster.latest.get(r.symbol), r.book, r.side) for r in requests]
+    delay = broadcaster.options.delay(live)
+    if delay:  # paper latency: the order reaches the book this much later, and fills against the prices then
+        await asyncio.sleep(delay / 1000)
     orders = [trader.place(r.symbol, r.book, r.side, r.price, r.quantity, order_id, live=live,
-                           ticker=instruments.get(r.symbol, {}).get("Kalshi"),
-                           arrival=paper_trading.touch(broadcaster.latest.get(r.symbol), r.book, r.side), clip=r.clip)
-              for r, order_id in zip(requests, ids)]
+                           ticker=instruments.get(r.symbol, {}).get("Kalshi"), arrival=arrival, clip=r.clip,
+                           delay_ms=delay or None)
+              for r, order_id, arrival in zip(requests, ids, arrivals)]
     order_store.save(orders)
     for symbol in dict.fromkeys(r.symbol for r in requests):
         latest = broadcaster.latest.get(symbol)
@@ -1430,6 +1482,32 @@ async def cancel_paper_order(order_id: int) -> dict:
     if order is None:
         raise HTTPException(404, "No open order with that id")
     broadcaster.cancel([order])
+    return broadcaster.paper_state()
+
+
+class OptionsRequest(BaseModel):
+    paper_delay_on: bool
+    paper_delay_ms: int  # milliseconds
+    cushion_cents: float | None = None  # None: LIVE_CUSHION_CENTS, or 2
+
+
+@router.put("/trading/options")
+async def set_trading_options(request: OptionsRequest) -> dict:
+    """The settings tab: paper latency (new paper orders, the page's and the auto trader's, reach
+    the paper book this much later, and fill against the prices then) and the live cushion (how much
+    worse than the price seen each live leg may fill)."""
+    paper_trader()
+    try:
+        options = auto_trader.check_options(request.paper_delay_on, request.paper_delay_ms, request.cushion_cents)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    try:
+        await asyncio.to_thread(auto_trader.save_options, options)
+    except Exception as error:
+        log.exception("Couldn't save the settings tab's settings")
+        raise HTTPException(503, "Couldn't save the settings to the database") from error
+    broadcaster.set_options(options)
+    broadcaster.publish_paper()
     return broadcaster.paper_state()
 
 

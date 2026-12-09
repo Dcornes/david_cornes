@@ -1,7 +1,8 @@
 import { DatePipe, DecimalPipe } from '@angular/common';
 import { Component, computed, DestroyRef, effect, inject, input, OnInit, output, signal } from '@angular/core';
 import { MarketSnapshot } from '../shared/markets/market-stream';
-import { AutoSettings, AutoState, AutoTally, LiveStatus, spreadBook } from '../predictions-page/paper';
+import { AutoSettings, AutoState, AutoTally, LiveStatus, PaperFill, PaperLeg, spreadBook } from '../predictions-page/paper';
+import { BTC } from './market-picker';
 import { Funds } from './spray-table';
 import { breakevenFee, quoteOf } from './trading-stats';
 
@@ -14,6 +15,8 @@ export interface AutoMarket {
   fees: Record<string, number | null>;
   /** Kalshi's volume (contracts traded). */
   volume: number;
+  /** When its event starts (a game), or when it settles (Bitcoin's markets); ISO time, null if unknown. */
+  start?: string | null;
 }
 
 /** Breakeven rounded out to a whole cent: 0.0322 to sell at becomes 0.04, and −0.0322 to buy at −0.04
@@ -141,8 +144,11 @@ type SortKey = keyof typeof SORTS;
       @if (loading()) {
         <p class="muted">Loading the markets…</p>
       } @else {
-        <div class="scroll">
+        <div class="scroll" [style.--table-min]="tableWidth + 'rem'">
           <table>
+            <colgroup>
+              @for (c of columns; track c.key) { <col [style.width.rem]="c.width" /> }
+            </colgroup>
             <thead>
               <tr>
                 @for (c of columns; track c.key) {
@@ -158,9 +164,10 @@ type SortKey = keyof typeof SORTS;
               @for (r of shown(); track r.market.symbol) {
                 @let threshold = r.threshold;
                 @let act = state()?.activity?.[r.market.symbol];
-                <tr [class.armed]="r.traded">
-                  <th scope="row" class="name">
-                    <button type="button" class="link" (click)="open.emit(r.market.symbol)" [title]="'Show ' + r.market.symbol + ' on the trading screen'">{{ r.market.symbol }}</button>
+                <tr [class.armed]="r.traded" [class.picked]="picked() === r.market.symbol" [attr.aria-selected]="picked() === r.market.symbol"
+                  (click)="pick(r.market.symbol)">
+                  <th scope="row" class="name" [title]="r.market.symbol + ' · ' + r.market.kind + startLine(r.market)">
+                    <button type="button" class="link" (click)="open.emit(r.market.symbol)" [title]="'Show ' + r.market.symbol + ' on the trading screen' + startLine(r.market)">{{ r.market.symbol }}</button>
                     <span class="muted kind">{{ r.market.kind }}</span>
                   </th>
                   <td>{{ r.market.volume | number: '1.0-0' }}</td>
@@ -174,12 +181,56 @@ type SortKey = keyof typeof SORTS;
                   <td [class.pos]="(r.tally?.gross ?? 0) > 0" [class.neg]="(r.tally?.gross ?? 0) < 0">{{ r.tally ? (r.tally.gross | number: '1.2-2') : '' }}</td>
                   <td>{{ r.tally ? (r.tally.fees | number: '1.2-2') : '' }}</td>
                   <td [class.pos]="(r.tally?.net ?? 0) > 0" [class.neg]="(r.tally?.net ?? 0) < 0">{{ r.tally ? (r.tally.net | number: '1.2-2') : '' }}</td>
-                  <td class="name status">
+                  <td class="name status" [title]="act?.pending ? 'waiting for both platforms' : (act?.note ?? '')">
                     @if (act?.pending) { <span class="pending">waiting for both platforms</span> }
                     @else if (act?.note) { {{ act!.note }} }
                     @if (act?.last_at) { <span class="muted"> · {{ act!.last_at | date: 'h:mm:ss a' }}</span> }
                   </td>
                 </tr>
+                @if (picked() === r.market.symbol) {
+                  @let trades = tradesOf().get(r.market.symbol) ?? [];
+                  <tr class="trades-row">
+                    <td colspan="13">
+                      @if (trades.length) {
+                        <table class="trades">
+                          <thead>
+                            <tr>
+                              <th scope="col" class="name">Time</th><th scope="col">Side</th><th scope="col">Qty</th>
+                              <th scope="col" title="The K − P spread it traded at">Spread</th>
+                              <th scope="col" title="The book's best price when the order was sent">Sent at</th>
+                              <th scope="col">Kalshi leg</th><th scope="col">Polymarket leg</th>
+                              <th scope="col" title="Paper latency: how long the order took to reach the book">Delay</th>
+                              <th scope="col">Fees</th><th scope="col">Net P/L</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            @for (f of trades; track f.trade_id ?? $index) {
+                              <tr>
+                                <td class="name">{{ f.at | date: 'MMM d, h:mm:ss a' }}</td>
+                                <td [class.pos]="f.side === 'buy'" [class.neg]="f.side === 'sell'">{{ f.side === 'buy' ? 'Buy' : 'Sell' }}</td>
+                                <td>{{ f.quantity | number: '1.0-2' }}</td>
+                                <td>{{ price(f.price) }}</td>
+                                <td>{{ price(f.arrival ?? null) }}</td>
+                                @for (platform of platforms; track platform) {
+                                  @let leg = legOf(f, platform);
+                                  <td [title]="leg?.message ?? ''">{{ leg ? legText(leg) : '–' }}</td>
+                                }
+                                <td>{{ f.delay_ms == null ? '–' : f.delay_ms + ' ms' }}</td>
+                                <td>{{ f.fees | number: '1.2-2' }}</td>
+                                <td [class.pos]="f.net_pnl > 0" [class.neg]="f.net_pnl < 0">{{ f.net_pnl | number: '1.2-2' }}</td>
+                              </tr>
+                            }
+                          </tbody>
+                        </table>
+                        @if (trades.length >= tradesShown) {
+                          <p class="muted more">The latest {{ tradesShown }} shown.</p>
+                        }
+                      } @else {
+                        <p class="muted none">No {{ pnlMode() }} auto trades of this market among the recent fills. The page keeps the latest {{ maxFills }}.</p>
+                      }
+                    </td>
+                  </tr>
+                }
               } @empty {
                 <tr><td colspan="13" class="muted">{{ search() || onlyTraded() ? 'No markets match.' : 'No markets yet: the market picker lists them once the games load.' }}</td></tr>
               }
@@ -235,13 +286,18 @@ type SortKey = keyof typeof SORTS;
     .tools select { padding: 0.1rem 0.3rem; border: 1px solid var(--line); border-radius: 4px; background: var(--surface); color: var(--text); font: inherit; }
     .error { color: #e34948; }
     .scroll { overflow: auto; max-height: 70vh; border: 1px solid var(--line); border-radius: 8px; }
-    table { width: 100%; border-collapse: collapse; font-size: 0.75rem; font-variant-numeric: tabular-nums; }
-    th, td { padding: 0.25rem 0.5rem; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; }
+    /* Fixed column widths (see columns): the table doesn't reflow as prices, notes and markets change; what doesn't
+       fit is cut short with an ellipsis (hover for all of it), and a narrow window scrolls sideways. */
+    table { width: 100%; min-width: var(--table-min); table-layout: fixed; border-collapse: collapse; font-size: 0.75rem; font-variant-numeric: tabular-nums; }
+    th, td { padding: 0.25rem 0.5rem; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     thead th { position: sticky; top: 0; z-index: 1; background: var(--surface); color: var(--muted); font-weight: 600; }
     tfoot th, tfoot td { position: sticky; bottom: 0; background: var(--surface); font-weight: 700; border-top: 1px solid var(--line); }
     th[scope='row'] { font-weight: 400; }
     .name { text-align: left; }
     tr.armed { background: color-mix(in srgb, var(--accent) 8%, transparent); }
+    tbody tr { cursor: pointer; }
+    tbody tr:hover { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+    tbody tr.picked, tbody tr.picked:hover { background: color-mix(in srgb, var(--accent) 26%, transparent); box-shadow: inset 3px 0 0 var(--accent); }
     .sort { padding: 0; border: 0; background: none; color: inherit; font: inherit; font-weight: 600; cursor: pointer; white-space: nowrap; }
     .sort:hover { color: var(--text); }
     .sort:focus-visible { outline: 2px solid var(--accent); }
@@ -254,8 +310,17 @@ type SortKey = keyof typeof SORTS;
     .hit { color: var(--accent); font-weight: 700; }
     .pos { color: #2e9e5b; }
     .neg { color: #e34948; }
-    .status { max-width: 26rem; overflow: hidden; text-overflow: ellipsis; }
+
     .pending { color: #d4a017; }
+    /* A clicked market's auto trades, in rows beneath it */
+    tr.trades-row, tr.trades-row:hover { background: color-mix(in srgb, var(--accent) 6%, transparent); cursor: default; }
+    tr.trades-row > td { padding: 0.3rem 0.5rem 0.6rem 1.5rem; text-align: left; box-shadow: inset 3px 0 0 var(--accent); }
+    table.trades { width: auto; min-width: 0; table-layout: auto; }
+    table.trades th, table.trades td { padding: 0.15rem 0.6rem; overflow: visible; }
+    table.trades thead th { position: static; background: none; }
+    table.trades tbody tr { cursor: default; }
+    table.trades tbody tr:hover { background: none; }
+    .none, .more { margin: 0.2rem 0; font-size: 0.72rem; }
   `,
 })
 export class AutoTraderView implements OnInit {
@@ -292,6 +357,53 @@ export class AutoTraderView implements OnInit {
     return !!e && (e.quantity !== c.quantity || e.edge !== c.edge || e.min_volume !== c.min_volume || e.top !== c.top);
   });
   protected readonly selected = computed(() => new Set(this.state()?.selected ?? []));
+  /** The row clicked: highlighted, with its auto trades in rows beneath it; clicking it again closes it. */
+  protected readonly picked = signal<string | null>(null);
+  /** Every fill on the page (the latest MAX_FILLS): a clicked market's auto trades come from these. */
+  readonly fills = input<PaperFill[]>([]);
+  protected readonly platforms = ['Kalshi', 'Polymarket'];
+  protected readonly maxFills = 500; // the server sends the latest 500 fills (paper_trading.MAX_FILLS)
+  protected readonly tradesShown = 50;
+  /** Each market's auto trades (paper or live, as the P/L shown), newest first, at most tradesShown. */
+  protected readonly tradesOf = computed(() => {
+    const live = this.pnlMode() === 'live';
+    const bySymbol = new Map<string, PaperFill[]>();
+    for (let i = this.fills().length - 1; i >= 0; i--) {
+      const f = this.fills()[i];
+      if (!f.auto || !!f.live !== live) {
+        continue;
+      }
+      const list = bySymbol.get(f.symbol) ?? [];
+      if (list.length < this.tradesShown) {
+        list.push(f);
+        bySymbol.set(f.symbol, list);
+      }
+    }
+    return bySymbol;
+  });
+
+  /** The market cell's hover line: when its event starts (Bitcoin's: when it settles), in this computer's time. */
+  protected startLine(market: AutoMarket): string {
+    if (!market.start) {
+      return '\nStart time not known';
+    }
+    const when = new Date(market.start).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' });
+    return `\n${market.group === BTC ? 'Settles' : 'Starts'} ${when}`;
+  }
+
+  protected legOf(fill: PaperFill, platform: string): PaperLeg | undefined {
+    return fill.legs.find((leg) => leg.platform === platform);
+  }
+
+  /** A leg: bought or sold YES at its price in cents, and for a live leg anything but filled (e.g. partial). */
+  protected legText(leg: PaperLeg): string {
+    const text = `${leg.action === 'buy' ? 'B' : 'S'} ${(leg.price * 100).toFixed(1).replace(/\.0$/, '')}¢`;
+    return leg.status && leg.status !== 'paper' && leg.status !== 'filled' ? `${text} (${leg.status})` : text;
+  }
+
+  protected pick(symbol: string): void {
+    this.picked.update((current) => (current === symbol ? null : symbol));
+  }
   protected readonly offWhy = computed(() => {
     if (this.current().quantity < 1) {
       return 'Set a quantity first.';
@@ -354,20 +466,26 @@ export class AutoTraderView implements OnInit {
     });
   });
 
-  protected readonly columns: { key: SortKey; label: string; title?: string }[] = [
-    { key: 'symbol', label: 'Market' },
-    { key: 'volume', label: 'Volume', title: "Kalshi's volume (contracts traded)" },
-    { key: 'now', label: 'K − P now', title: 'The Kalshi − Polymarket book now: bid / ask (sorts by the middle)' },
-    { key: 'breakeven', label: 'Breakeven', title: "Both platforms' fees for a contract at the mids" },
-    { key: 'adjusted', label: 'Adj. breakeven', title: 'Breakeven rounded out to a whole cent: up when selling at a positive price, down when buying at a negative one' },
-    { key: 'buys', label: 'Buys at', title: 'It buys once the ask is at or below this' },
-    { key: 'sells', label: 'Sells at', title: 'It sells once the bid is at or above this' },
-    { key: 'fills', label: 'Fills', title: "Its auto trades' fills" },
-    { key: 'contracts', label: 'Contracts' },
-    { key: 'gross', label: 'Gross P/L' },
-    { key: 'fees', label: 'Fees' },
-    { key: 'net', label: 'Net P/L' },
-    { key: 'status', label: 'Status' },
+  /** The columns' widths added up: the table's narrowest. */
+  protected get tableWidth(): number {
+    return this.columns.reduce((sum, c) => sum + c.width, 0);
+  }
+
+  /** Each column, with its fixed width in rem (the table never resizes to its contents). */
+  protected readonly columns: { key: SortKey; label: string; title?: string; width: number }[] = [
+    { key: 'symbol', label: 'Market', width: 19 },
+    { key: 'volume', label: 'Volume', title: "Kalshi's volume (contracts traded)", width: 6 },
+    { key: 'now', label: 'K − P now', title: 'The Kalshi − Polymarket book now: bid / ask (sorts by the middle)', width: 8.5 },
+    { key: 'breakeven', label: 'Breakeven', title: "Both platforms' fees for a contract at the mids", width: 6.5 },
+    { key: 'adjusted', label: 'Adj. breakeven', title: 'Breakeven rounded out to a whole cent: up when selling at a positive price, down when buying at a negative one', width: 7.5 },
+    { key: 'buys', label: 'Buys at', title: 'It buys once the ask is at or below this', width: 5.5 },
+    { key: 'sells', label: 'Sells at', title: 'It sells once the bid is at or above this', width: 5.5 },
+    { key: 'fills', label: 'Fills', title: "Its auto trades' fills", width: 4 },
+    { key: 'contracts', label: 'Contracts', width: 6 },
+    { key: 'gross', label: 'Gross P/L', width: 6 },
+    { key: 'fees', label: 'Fees', width: 4.5 },
+    { key: 'net', label: 'Net P/L', width: 5.5 },
+    { key: 'status', label: 'Status', width: 22 },
   ];
   /** The column sorted by and which way (none: the markets it trades first, most traded first). */
   protected readonly sort = signal<{ key: SortKey; up: boolean } | null>(null);

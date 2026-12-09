@@ -388,3 +388,9 @@ def test_held_markets_that_kalshi_has_finalized_are_settled(monkeypatch) -> None
     asyncio.run(source.settle_finished(httpx.AsyncClient(transport=httpx.MockTransport(handle))))
     assert [(s["symbol"], s["value"]) for s in saved] == [("Cowboys win", 0.0)]
     assert not trader.holds("Cowboys win") and trader.holds("Lakers win") and trader.holds("Bears win")
+
+
+def test_a_live_order_keeps_no_simulated_delay() -> None:
+    trader = PaperTrader()
+    assert trader.place("Cowboys win", "Kalshi-Polymarket", "buy", 0.0, 1, delay_ms=250).delay_ms == 250
+    assert trader.place("Cowboys win", "Kalshi-Polymarket", "buy", 0.0, 1, live=True, delay_ms=250).delay_ms is None
