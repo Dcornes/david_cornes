@@ -37,6 +37,11 @@ describe('execution analytics', () => {
     expect(e.improvement).toBe(1);
   });
 
+  it('counts a paper order’s simulated delay in its wait', () => {
+    const at = '2026-12-07T18:00:00Z';
+    expect(execution(fill({ placed: at, at, delay_ms: 250 })).wait).toBe(0.25);
+  });
+
   it('leaves out what wasn’t recorded', () => {
     const e = execution(fill({ arrival: null, limit: undefined, placed: undefined }));
     expect([e.slippage, e.improvement, e.wait]).toEqual([null, null, null]);

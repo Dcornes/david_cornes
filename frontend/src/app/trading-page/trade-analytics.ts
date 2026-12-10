@@ -391,7 +391,7 @@ const ROWS = 200;
                     <td [class]="tone(e.slippage)">{{ signed(e.slippage) }}</td>
                     @for (platform of ['Kalshi', 'Polymarket']; track platform) {
                       @let leg = legOf(e, platform);
-                      <td [title]="leg ? leg.action + ' YES' : ''">
+                      <td [class]="leg ? 'leg-' + leg.action : ''" [title]="leg ? leg.action + ' YES' : ''">
                         @if (leg) {
                           {{ leg.expected == null ? '–' : (leg.expected * 100 | number: '1.1-1') }} → {{ leg.price * 100 | number: '1.1-1' }}
                           <span [class]="tone(leg.slippage)">({{ signed(leg.slippage) }})</span>
@@ -482,6 +482,8 @@ const ROWS = 200;
     .loss { color: #e34948; }
     .buy { color: var(--bid-text); font-weight: 600; }
     .sell { color: var(--sell-text); font-weight: 600; }
+    .leg-buy { color: var(--bid-text); }
+    .leg-sell { color: var(--down); }
     .live { margin-left: 0.35rem; padding: 0 0.3rem; border-radius: 3px; background: #e34948; color: #fff; font-size: 0.6rem; font-weight: 700; text-transform: uppercase; }
     .bars { display: flex; align-items: flex-end; gap: 2px; height: 11rem; padding-top: 0.5rem; }
     .bin { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 100%; min-width: 0; }
@@ -847,10 +849,13 @@ export class TradeAnalytics {
       return '–';
     }
     if (seconds < 1) {
-      return '<1s';
+      return `${Math.round(seconds * 1000)}ms`;
+    }
+    if (seconds < 10) {
+      return `${(Math.round(seconds * 100) / 100).toFixed(2)}s`;
     }
     if (seconds < 120) {
-      return `${Math.round(seconds)}s`;
+      return `${(Math.round(seconds * 10) / 10).toFixed(1)}s`;
     }
     if (seconds < 7200) {
       return `${Math.round(seconds / 60)}m`;

@@ -76,7 +76,8 @@ export function execution(fill: PaperFill): Execution {
     improvement: limit == null ? null : cents(sign * (limit - kp.price)),
     legSlippage: known.length === legs.length && legs.length ? Math.round(known.reduce((s, l) => s + l.slippage!, 0) * 100) / 100 : null,
     legs,
-    wait: Number.isFinite(placed) && Number.isFinite(at) ? Math.max(0, (at - placed) / 1000) : null,
+    // a paper order's simulated delay came before it was placed, so it counts towards its wait too
+    wait: Number.isFinite(placed) && Number.isFinite(at) ? Math.max(0, (at - placed) / 1000) + (fill.delay_ms ?? 0) / 1000 : null,
     fees: fill.quantity ? cents(fill.fees / fill.quantity) : 0,
     net: fill.quantity ? cents(fill.net_pnl / fill.quantity) : 0,
   };
