@@ -18,6 +18,7 @@ import { TradeAnalytics } from './trade-analytics';
 import { AutoTraderView } from './auto-trader';
 import { PositionsView } from './positions-view';
 import { SettingsView } from './settings-view';
+import { LatencyView } from './latency-view';
 import { dayKey } from './analytics-stats';
 import { XYChart, XYPoint } from './xy-chart';
 import { CandleSeries, ChartLevel, ChartOrder, LineSeries, TimeChart } from './time-chart';
@@ -117,7 +118,7 @@ interface Ticket {
  * platform's paper account. Nothing is sent to either platform.
  */
 @Component({
-  imports: [AutoTraderView, DatePipe, DecimalPipe, DepthLadder, FormsModule, MarketPicker, OrdersGrid, PositionsView, RouterLink, SettingsView, SiteNav, SprayTable, TimeChart, TimeZonePipe, TradeAnalytics, XYChart],
+  imports: [AutoTraderView, DatePipe, DecimalPipe, DepthLadder, FormsModule, LatencyView, MarketPicker, OrdersGrid, PositionsView, RouterLink, SettingsView, SiteNav, SprayTable, TimeChart, TimeZonePipe, TradeAnalytics, XYChart],
   providers: [MarketStream],
   selector: 'app-trading-page',
   styleUrls: ['../shared/markets/markets.css', './trading-page.css'],
@@ -281,7 +282,7 @@ export class TradingPage implements OnInit, OnDestroy {
   }
 
   /** The screen's view: the trading panels, the spray table, or the analytics of the fills. */
-  protected readonly view = signal<'trading' | 'spray' | 'analytics' | 'auto' | 'positions' | 'settings'>('trading');
+  protected readonly view = signal<'trading' | 'spray' | 'analytics' | 'auto' | 'positions' | 'latency' | 'settings'>('trading');
   /** The markets still trading, for the positions tab: the games on show and every extra market listed in the market
    * picker or streamed (not the expired ones). */
   protected readonly liveMarkets = computed(() => {

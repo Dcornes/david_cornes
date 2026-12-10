@@ -51,7 +51,7 @@ import httpx
 from prediction_markets import kalshi_ws
 from prediction_markets import polymarket_us as pm_us
 
-from app import paper_trading, polymarket_us, rate_limits
+from app import latency, paper_trading, polymarket_us, rate_limits
 from app.rate_limits import KALSHI_COST
 
 log = logging.getLogger(__name__)
@@ -206,14 +206,16 @@ async def send_kalshi(client: httpx.AsyncClient, key: kalshi_ws.KalshiKey, ticke
     started = time.monotonic()
     try:
         response = await rate_limits.limited(client, rate_limits.KALSHI_WRITE, "POST", KALSHI_API + KALSHI_ORDERS,
-                                 lambda: key.signed("POST", SIGNED_PREFIX + KALSHI_ORDERS), cost=KALSHI_COST,
-                                 retries=KALSHI_ORDER_RETRIES, json=body)
+                                 lambda: latency.timed("sign:Kalshi", key.signed, "POST", SIGNED_PREFIX + KALSHI_ORDERS),
+                                 cost=KALSHI_COST, retries=KALSHI_ORDER_RETRIES, json=body)
     except httpx.HTTPError as error:
         timing["ms"] = (time.monotonic() - started) * 1000
+        latency.record("round_trip:Kalshi", timing["ms"])
         # It may have reached Kalshi before the connection failed.
         return failed(f"No answer from Kalshi ({error.__class__.__name__}); it may have been placed: check Kalshi.",
                       limit_price=limit, status="unknown")
     timing["ms"] = (time.monotonic() - started) * 1000
+    latency.record("round_trip:Kalshi", timing["ms"])
     if response.is_error:
         return failed(f"Kalshi refused it: HTTP {response.status_code} {response.text}", limit_price=limit)
     try:
@@ -242,7 +244,7 @@ async def kalshi_balance(key: kalshi_ws.KalshiKey, client: httpx.AsyncClient | N
     balance channel): {"available", "portfolio_value" (dollars), "at" (when Kalshi last changed it,
     ms), "error"}."""
     own = client is None
-    client = client or httpx.AsyncClient(timeout=TIMEOUT)
+    client = client or rate_limits.client(timeout=TIMEOUT)
     try:
         response = await rate_limits.limited(client, rate_limits.KALSHI_BALANCE, "GET", KALSHI_API + KALSHI_BALANCE,
                                  lambda: key.signed("GET", SIGNED_PREFIX + KALSHI_BALANCE))
@@ -360,12 +362,15 @@ async def send_polymarket(client: httpx.AsyncClient, signer: pm_us.PolymarketUSK
     started = time.monotonic()
     try:
         response = await rate_limits.limited(client, rate_limits.POLYMARKET, "POST", pm_us.API + PM_ORDERS,
-                                 lambda: signer.signed("POST", PM_ORDERS), retries=POLYMARKET_ORDER_RETRIES, json=body)
+                                 lambda: latency.timed("sign:Polymarket", signer.signed, "POST", PM_ORDERS),
+                                 retries=POLYMARKET_ORDER_RETRIES, json=body)
     except httpx.HTTPError as error:
         timing["ms"] = (time.monotonic() - started) * 1000
+        latency.record("round_trip:Polymarket", timing["ms"])
         return failed(f"No answer from Polymarket US ({error.__class__.__name__}); it may have been placed: check it.",
                       limit_price=limit, status="unknown")
     timing["ms"] = (time.monotonic() - started) * 1000
+    latency.record("round_trip:Polymarket", timing["ms"])
     if response.is_error:
         return failed(f"Polymarket US refused it: HTTP {response.status_code} {response.text}", limit_price=limit)
     try:
@@ -404,7 +409,7 @@ async def send(fill: dict, instruments: dict[str, dict[str, str | None]], key: k
         waited = 0.0
     timings = [{} for _ in fill["legs"]]
     own = client is None
-    client = client or httpx.AsyncClient(timeout=TIMEOUT)
+    client = client or rate_limits.client(timeout=TIMEOUT)
     try:
         jobs = []
         for leg, timing in zip(fill["legs"], timings):

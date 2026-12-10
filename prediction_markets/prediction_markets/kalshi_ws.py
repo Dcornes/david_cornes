@@ -18,6 +18,7 @@ import websockets
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519, padding
 
+from . import tls
 from .books import Levels, quote
 
 URL = "wss://api.elections.kalshi.com/trade-api/ws/v2"
@@ -89,7 +90,7 @@ async def stream(key: KalshiKey, tickers: list[str], on_quote: Callable[[str, di
     can't be trusted after a gap."""
     books: dict[str, YesBook] = {}
     last_seq: dict[int, int] = {}
-    async with websockets.connect(url, additional_headers=key.headers()) as ws:
+    async with websockets.connect(url, additional_headers=key.headers(), ssl=tls.context()) as ws:
         await ws.send(json.dumps({"id": 1, "cmd": "subscribe",
                                   "params": {"channels": ["orderbook_delta"], "market_tickers": tickers}}))
         async for raw in ws:

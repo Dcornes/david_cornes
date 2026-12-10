@@ -21,6 +21,7 @@ from collections.abc import Callable
 
 import httpx
 import websockets
+from prediction_markets import tls
 from prediction_markets.polymarket_us import PolymarketUSKey
 
 from app import rate_limits
@@ -67,7 +68,7 @@ def balance(entries: list[dict]) -> dict | None:
 async def read_balance(key: PolymarketUSKey, client: httpx.AsyncClient | None = None) -> dict | None:
     """The balance over REST, or None if it couldn't be had."""
     own = client is None
-    client = client or httpx.AsyncClient(timeout=TIMEOUT)
+    client = client or rate_limits.client(timeout=TIMEOUT)
     try:
         response = await rate_limits.limited(client, rate_limits.POLYMARKET, "GET", API + BALANCES_PATH,
                                              lambda: key.signed("GET", BALANCES_PATH),
@@ -101,7 +102,7 @@ async def handle(message: dict, key: PolymarketUSKey, on_balance: Callable[[dict
 
 async def stream_balance(key: PolymarketUSKey, on_balance: Callable[[dict], None]) -> None:
     """Follow the balance until the connection drops."""
-    async with websockets.connect(PRIVATE_WS, additional_headers=key.signed("GET", PRIVATE_PATH)) as ws:
+    async with websockets.connect(PRIVATE_WS, additional_headers=key.signed("GET", PRIVATE_PATH), ssl=tls.context()) as ws:
         await ws.send(json.dumps(SUBSCRIBE))
         async for text in ws:
             await handle(json.loads(text), key, on_balance)

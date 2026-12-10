@@ -17,8 +17,10 @@ while a read (reserve > 0) waits until it would leave that many tokens for order
 """
 
 import asyncio
+import functools
 import logging
 import os
+import ssl
 import threading
 import time
 from collections.abc import Callable
@@ -120,11 +122,24 @@ async def _kalshi_public_response(response: httpx.Response) -> None:
         KALSHI_PUBLIC.back_off(1.0)
 
 
+@functools.cache
+def ssl_context() -> ssl.SSLContext:
+    """One TLS setup (trusted certificates loaded) for every HTTP client. Building one takes about
+    300 ms on this machine, and httpx builds a new one for each client unless given this: the
+    latency tab's stall watcher found every event loop stall of 0.25-1.2 s was a client being made."""
+    return httpx.create_ssl_context()
+
+
+def client(**options) -> httpx.AsyncClient:
+    """httpx.AsyncClient with the shared TLS setup (ssl_context)."""
+    return httpx.AsyncClient(verify=ssl_context(), **options)
+
+
 def public_client(**options) -> httpx.AsyncClient:
     """An HTTP client whose unsigned requests to Kalshi keep within KALSHI_PUBLIC (and hold every
     such request back a second when Kalshi says 429)."""
-    return httpx.AsyncClient(event_hooks={"request": [_kalshi_public_request], "response": [_kalshi_public_response]},
-                             **options)
+    return client(event_hooks={"request": [_kalshi_public_request], "response": [_kalshi_public_response]},
+                  **options)
 
 
 async def limited(client: httpx.AsyncClient, bucket: TokenBucket, method: str, url: str,

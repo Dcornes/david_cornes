@@ -25,10 +25,10 @@ from datetime import datetime, timezone
 import httpx
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
-from prediction_markets import compare, extras, kalshi, kalshi_ws, polymarket_us as pm_us
+from prediction_markets import compare, extras, kalshi, kalshi_ws, tls, polymarket_us as pm_us
 from pydantic import BaseModel
 
-from app import auto_trader, game_scores, live_orders, order_sender, order_store, paper_trading, polymarket_us, rate_limits, spread_history
+from app import auto_trader, game_scores, latency, live_orders, order_sender, order_store, paper_trading, polymarket_us, rate_limits, spread_history
 from app.streaming import QuoteBroadcaster, event_stream, price_changed, run_while_watched, sse
 
 log = logging.getLogger(__name__)
@@ -121,16 +121,22 @@ class GameBroadcaster(QuoteBroadcaster):
         self.options = auto_trader.Options()  # the settings tab: paper latency and the live cushion
         self._auto_waiting: set[str] = set()  # markets whose auto trade is on its way (paper latency)
         self._delayed: set[asyncio.Task] = set()
+        self._tick: float | None = None  # when the price being published arrived (perf_counter)
 
     def publish(self, snapshot: dict) -> None:
         """Publish a contract's new prices, fill any paper orders they reach, and let the auto
         trader trade it if they're far enough past breakeven."""
-        super().publish(snapshot)
-        symbol = snapshot["symbol"]
-        if paper_trading.enabled() and self.paper.has_open(symbol):
-            self.match(symbol, snapshot)
-        if self.auto.on and paper_trading.enabled():
-            self.auto_trade(symbol, snapshot)
+        self._tick = time.perf_counter()  # for latency's "price_to_send" (match)
+        try:
+            super().publish(snapshot)
+            symbol = snapshot["symbol"]
+            if paper_trading.enabled() and self.paper.has_open(symbol):
+                self.match(symbol, snapshot)
+            if self.auto.on and paper_trading.enabled():
+                self.auto_trade(symbol, snapshot)
+        finally:
+            latency.record("tick", (time.perf_counter() - self._tick) * 1000)
+            self._tick = None
 
     def auto_trade(self, symbol: str, snapshot: dict) -> None:
         """If the auto trader may trade this market and its K − P book is past breakeven plus the
@@ -140,6 +146,28 @@ class GameBroadcaster(QuoteBroadcaster):
         auto = self.auto
         if not auto.armed(symbol) or symbol in self._auto_waiting:
             return
+        with latency.Timer("check"):
+            checked = self.auto_check(symbol, snapshot)
+        if checked is None:
+            return
+        side, price, quantity, live = checked
+        arrival = paper_trading.touch(snapshot, auto_trader.BOOK, side)  # the price it was sent at
+        delay = self.options.delay(live)
+        if not delay:
+            self.auto_execute(symbol, snapshot, side, price, quantity, live, arrival)
+            return
+        activity = auto.note(symbol)
+        self._auto_waiting.add(symbol)  # paper latency: it reaches the book later, and tries the prices then
+        activity.note = f"{'Buying' if side == 'buy' else 'Selling'} at {price:+.4g}: on its way ({delay} ms)"
+        self.publish_paper()
+        task = asyncio.get_running_loop().create_task(self.auto_after(symbol, side, price, quantity, arrival, delay))
+        self._delayed.add(task)
+        task.add_done_callback(self._delayed.discard)
+
+    def auto_check(self, symbol: str, snapshot: dict) -> tuple[str, float, float, bool] | None:
+        """The auto trader's pre-trade check: whether the prices are past its threshold and both
+        legs fit the balances. (side, price, quantity, live) to trade, or None."""
+        auto = self.auto
         decision = auto_trader.decide(auto.settings, snapshot, self.depth(symbol, MATCH_DEPTH), self.fee_rates(symbol))
         if decision is None:
             return
@@ -159,18 +187,8 @@ class GameBroadcaster(QuoteBroadcaster):
                 if activity.note != note:
                     activity.note = note
                     self.publish_paper()
-                return
-        arrival = paper_trading.touch(snapshot, auto_trader.BOOK, side)  # the price it was sent at
-        delay = self.options.delay(live)
-        if not delay:
-            self.auto_execute(symbol, snapshot, side, price, quantity, live, arrival)
-            return
-        self._auto_waiting.add(symbol)  # paper latency: it reaches the book later, and tries the prices then
-        activity.note = f"{'Buying' if side == 'buy' else 'Selling'} at {price:+.4g}: on its way ({delay} ms)"
-        self.publish_paper()
-        task = asyncio.get_running_loop().create_task(self.auto_after(symbol, side, price, quantity, arrival, delay))
-        self._delayed.add(task)
-        task.add_done_callback(self._delayed.discard)
+                return None
+        return side, price, quantity, live
 
     async def auto_after(self, symbol: str, side: str, price: float, quantity: float, arrival: float | None,
                          delay: int) -> None:
@@ -193,6 +211,9 @@ class GameBroadcaster(QuoteBroadcaster):
         didn't fill."""
         auto = self.auto
         activity = auto.note(symbol)
+        if live and auto.over_limit():  # a runaway loop is stopped, not left to send (Knight Capital)
+            self.publish_paper()
+            return
         try:
             order_id = order_store.order_ids(1)[0]
         except Exception:
@@ -276,6 +297,8 @@ class GameBroadcaster(QuoteBroadcaster):
                     task = asyncio.get_running_loop().create_task(self.send_live(fill, sending, instruments))
                     self._sending.add(task)
                     task.add_done_callback(self._sending.discard)
+                if self._tick is not None:  # the price arrived to its fill made (and its legs queued, if live)
+                    latency.record("price_to_send", (time.perf_counter() - self._tick) * 1000)
             self.save_fills(fills)
             self.publish_paper()
         return fills
@@ -1205,17 +1228,19 @@ async def keep_orders(source: GameBroadcaster = broadcaster, every: float = CHEC
         return
     await source.restore_orders()
     await source.restore_auto()
+    await asyncio.to_thread(warm_tls)  # built once off the event loop, not in the middle of it later
     await source.refresh_balances()  # once at the start, so Kalshi's isn't blank until an order is sent
     source.publish_paper()
     # Polymarket US's balance, as it pushes it (only with its API key)
     balance = asyncio.create_task(polymarket_us.follow_balance(source.polymarket_balance, source.polymarket_balance_lost))
-    scores = extra = listings = lag = suggesting = None
+    scores = extra = listings = lag = stalls = suggesting = None
     try:
         async with rate_limits.public_client(timeout=10, headers={"User-Agent": "davidcornes.com prediction markets"}) as client:
             scores = asyncio.create_task(source.keep_scores(client))  # the games' live scores
             extra = asyncio.create_task(stream_extras(source, client))  # the extra markets picked
             listings = asyncio.create_task(source.keep_listings(client))  # every game's extra markets, kept ready
             lag = asyncio.create_task(watch_lag())
+            stalls = asyncio.create_task(latency.WATCH.heartbeat())  # what held the loop up (app/latency.py)
             suggesting = asyncio.create_task(keep_suggestions())  # the spray table's suggested pool, kept ready
             while True:
                 await source.watch_order_extras(client)
@@ -1223,10 +1248,17 @@ async def keep_orders(source: GameBroadcaster = broadcaster, every: float = CHEC
                 await source.settle_finished(client)
                 await asyncio.sleep(every)
     finally:
-        tasks = [t for t in (balance, scores, extra, listings, lag, suggesting) if t]
+        tasks = [t for t in (balance, scores, extra, listings, lag, stalls, suggesting) if t]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def warm_tls() -> None:
+    """Build the shared TLS setups (rate_limits.ssl_context, prediction_markets.tls) now: each takes
+    tens to hundreds of ms, which would otherwise hold up the event loop the first time."""
+    rate_limits.ssl_context()
+    tls.context()
 
 
 async def watch_lag(every: float = 0.25) -> None:
@@ -1509,6 +1541,21 @@ async def set_trading_options(request: OptionsRequest) -> dict:
     broadcaster.set_options(options)
     broadcaster.publish_paper()
     return broadcaster.paper_state()
+
+
+@router.get("/trading/latency")
+def trading_latency() -> dict:
+    """The latency tab: where an order's time goes (app/latency.py), since the server started."""
+    paper_trader()
+    return latency.snapshot() | {"live_limit": auto_trader.MAX_LIVE_PER_MINUTE}
+
+
+@router.post("/trading/latency/reset")
+def reset_trading_latency() -> dict:
+    """Start the latency tab's measurements again (nothing else changes)."""
+    paper_trader()
+    latency.reset()
+    return latency.snapshot() | {"live_limit": auto_trader.MAX_LIVE_PER_MINUTE}
 
 
 class LiveRequest(BaseModel):

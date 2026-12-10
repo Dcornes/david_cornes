@@ -1,0 +1,238 @@
+"""Latency measurement for the trading screen: where an order's time goes, measured honestly.
+
+Following the method in the research report (reports/Bucher HFT ideas for arbitrage bot.md): log-binned
+histograms rather than averages, percentiles (p50, p90, p99, p99.9) and the worst, and the event loop's
+stalls attributed to the code path that was running, not just counted.
+
+- record(metric, ms): one measurement. Metrics used:
+  - "tick": handling one new price (publish: paper matching and the auto trader's decision);
+  - "check": the auto trader's pre-trade check (its decision and the balance checks);
+  - "price_to_send": a new price arriving (publish) to its fill made and, if live, its legs
+    queued for the order sender;
+  - "queue_wait": a live fill queued to the order sender starting on it;
+  - "sign:Kalshi" / "sign:Polymarket": signing a live leg's request;
+  - "round_trip:Kalshi" / "round_trip:Polymarket": a live leg sent to its platform's answer;
+  - "loop_stall": the event loop held up past STALL_MS (see StallWatch);
+  - "gc_pause": Python's garbage collector stopping everything for a full (oldest generation) collection.
+- StallWatch: a thread that notices when the event loop's heartbeat is late, samples the loop
+  thread's stack while it's stuck, and tallies the stalls by code path.
+- snapshot(): everything, for GET /api/predictions/trading/latency.
+
+All in memory, since the server started (or reset()). Thread-safe: the order sender's thread records too.
+"""
+
+import gc
+import math
+import os
+import sys
+import threading
+import time
+import traceback
+from collections import deque
+from pathlib import Path
+
+# Bins: 4 a doubling (each about 19% wider than the last), from 0.01 ms to about 41 s
+LOW_MS = 0.01
+BINS_PER_DOUBLING = 4
+BIN_COUNT = 4 * 22
+RECENT = 2000  # raw samples kept per metric, for the percentiles
+STALL_MS = 100.0  # the event loop held up this long counts as a stall
+BEAT_SECONDS = 0.02  # the heartbeat's period
+APP_DIR = os.path.normcase(str(Path(__file__).resolve().parent.parent))  # backend/: frames from our code, for the stall paths
+PACKAGE_MARK = "prediction_markets"
+THIS_FILE = os.path.normcase(str(Path(__file__).resolve()))
+
+
+def bin_of(ms: float) -> int:
+    if ms <= LOW_MS:
+        return 0
+    return min(BIN_COUNT - 1, int(math.log2(ms / LOW_MS) * BINS_PER_DOUBLING))
+
+
+def bin_edges(i: int) -> tuple[float, float]:
+    return LOW_MS * 2 ** (i / BINS_PER_DOUBLING), LOW_MS * 2 ** ((i + 1) / BINS_PER_DOUBLING)
+
+
+def percentile(sorted_values: list[float], p: float) -> float | None:
+    """The p-th percentile (0-100) by nearest rank, or None without values."""
+    if not sorted_values:
+        return None
+    rank = max(1, math.ceil(p / 100 * len(sorted_values)))
+    return sorted_values[min(rank, len(sorted_values)) - 1]
+
+
+class Metric:
+    def __init__(self) -> None:
+        self.bins = [0] * BIN_COUNT
+        self.count = 0
+        self.total = 0.0
+        self.worst = 0.0
+        self.recent: deque[float] = deque(maxlen=RECENT)
+
+    def add(self, ms: float) -> None:
+        self.bins[bin_of(ms)] += 1
+        self.count += 1
+        self.total += ms
+        self.worst = max(self.worst, ms)
+        self.recent.append(ms)
+
+    def summary(self) -> dict:
+        values = sorted(self.recent)
+        used = [i for i, n in enumerate(self.bins) if n]
+        bins = []
+        if used:
+            for i in range(used[0], used[-1] + 1):
+                low, high = bin_edges(i)
+                bins.append({"low": round(low, 4), "high": round(high, 4), "count": self.bins[i]})
+        return {"count": self.count, "worst": round(self.worst, 3),
+                "p50": percentile(values, 50), "p90": percentile(values, 90),
+                "p99": percentile(values, 99), "p999": percentile(values, 99.9),
+                "recent": len(values), "bins": bins}
+
+
+_lock = threading.Lock()
+_metrics: dict[str, Metric] = {}
+_started = time.time()
+
+
+def record(metric: str, ms: float) -> None:
+    with _lock:
+        _metrics.setdefault(metric, Metric()).add(ms)
+
+
+def timed(metric: str, fn, *args, **kwargs):
+    """fn(*args, **kwargs), recording how long it took."""
+    started = time.perf_counter()
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        record(metric, (time.perf_counter() - started) * 1000)
+
+
+class Timer:
+    """with Timer("metric"): ... records how long the block took."""
+
+    def __init__(self, metric: str) -> None:
+        self.metric = metric
+
+    def __enter__(self) -> "Timer":
+        self.started = time.perf_counter()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        record(self.metric, (time.perf_counter() - self.started) * 1000)
+
+
+def stack_path(frame, depth: int = 4) -> str:
+    """The innermost frames of our own code (backend/app or the prediction_markets package) in a
+    stack, outermost first: "predictions.py:publish > paper_trading.py:match". Library frames
+    are skipped, except the innermost one, which says what it was waiting in (e.g. json.decoder)."""
+    frames = traceback.extract_stack(frame)
+    def own(name: str) -> bool:
+        if name.startswith("<"):  # <frozen runpy>, <string>
+            return False
+        name = os.path.normcase(os.path.abspath(name))
+        return ((name.startswith(APP_DIR) or PACKAGE_MARK in name)
+                and "site-packages" not in name and name != THIS_FILE)
+    ours = [f for f in frames if own(f.filename)]
+    parts = [f"{Path(f.filename).name}:{f.name}" for f in ours[-depth:]]
+    if frames and frames[-1] not in ours:
+        inner = frames[-1]
+        parts.append(f"[{Path(inner.filename).stem}.{inner.name}]")
+    return " > ".join(parts) or "(no app code on the stack)"
+
+
+class StallWatch:
+    """Watches an asyncio loop's heartbeat from a thread of its own. When a beat is late by more
+    than STALL_MS, it samples the loop thread's stack (what's running instead of the loop) and,
+    once the loop is back, records the stall's length against that code path."""
+
+    def __init__(self, stall_ms: float = STALL_MS) -> None:
+        self.stall_ms = stall_ms
+        self.beat = time.perf_counter()
+        self.loop_thread: int | None = None
+        self.paths: dict[str, dict] = {}
+        self.recent: deque[dict] = deque(maxlen=50)
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    async def heartbeat(self) -> None:
+        """Run on the event loop: beat every BEAT_SECONDS, and start the watching thread."""
+        import asyncio
+        self.loop_thread = threading.get_ident()
+        self.beat = time.perf_counter()
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._watch, name="stall-watch", daemon=True)
+            self._thread.start()
+        try:
+            while True:
+                await asyncio.sleep(BEAT_SECONDS)
+                self.beat = time.perf_counter()
+        finally:
+            self._stop.set()
+
+    def _watch(self) -> None:
+        sampled: str | None = None
+        stalled_since: float | None = None
+        while not self._stop.wait(0.01):
+            now = time.perf_counter()
+            late_ms = (now - self.beat - BEAT_SECONDS) * 1000
+            if late_ms > self.stall_ms:
+                if stalled_since is None:
+                    stalled_since = self.beat
+                    frame = sys._current_frames().get(self.loop_thread)  # the loop thread, stuck
+                    sampled = stack_path(frame) if frame is not None else "(loop thread not found)"
+            elif stalled_since is not None:
+                ms = (self.beat - stalled_since - BEAT_SECONDS) * 1000
+                self.note(sampled or "(unknown)", max(ms, self.stall_ms))
+                stalled_since, sampled = None, None
+
+    def note(self, path: str, ms: float) -> None:
+        record("loop_stall", ms)
+        with _lock:
+            entry = self.paths.setdefault(path, {"path": path, "count": 0, "total_ms": 0.0, "worst_ms": 0.0})
+            entry["count"] += 1
+            entry["total_ms"] += ms
+            entry["worst_ms"] = max(entry["worst_ms"], ms)
+            self.recent.appendleft({"at": time.time(), "ms": round(ms, 1), "path": path})
+
+    def summary(self) -> dict:
+        with _lock:
+            paths = sorted(self.paths.values(), key=lambda e: e["total_ms"], reverse=True)[:20]
+            return {"stall_ms": self.stall_ms,
+                    "paths": [{**e, "total_ms": round(e["total_ms"], 1), "worst_ms": round(e["worst_ms"], 1)} for e in paths],
+                    "recent": list(self.recent)[:20]}
+
+
+WATCH = StallWatch()
+_gc_started: float | None = None
+
+
+def _gc_callback(phase: str, info: dict) -> None:
+    global _gc_started
+    if info.get("generation") != 2:
+        return
+    if phase == "start":
+        _gc_started = time.perf_counter()
+    elif _gc_started is not None:
+        record("gc_pause", (time.perf_counter() - _gc_started) * 1000)
+        _gc_started = None
+
+
+if _gc_callback not in gc.callbacks:
+    gc.callbacks.append(_gc_callback)
+
+
+def snapshot() -> dict:
+    with _lock:
+        metrics = {name: m.summary() for name, m in _metrics.items()}
+    return {"since": _started, "metrics": metrics, "stalls": WATCH.summary()}
+
+
+def reset() -> None:
+    global _started
+    with _lock:
+        _metrics.clear()
+        WATCH.paths.clear()
+        WATCH.recent.clear()
+        _started = time.time()

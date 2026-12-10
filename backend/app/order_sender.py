@@ -25,6 +25,7 @@ import concurrent.futures
 import copy
 import logging
 import threading
+import time
 from collections.abc import Awaitable, Callable
 from typing import TypeVar
 
@@ -32,7 +33,7 @@ import httpx
 from prediction_markets import kalshi_ws
 from prediction_markets import polymarket_us as pm_us
 
-from app import live_orders, rate_limits
+from app import latency, live_orders, rate_limits
 
 log = logging.getLogger(__name__)
 
@@ -82,7 +83,12 @@ class OrderSender:
         """Queue a live fill's legs; the future's result is a copy of the fill with what each
         platform answered on its legs (see apply_legs)."""
         sent = copy.deepcopy(fill)
-        return self.submit(lambda client: live_orders.send(sent, instruments, key, client))
+        queued = time.perf_counter()
+
+        def job(client: httpx.AsyncClient) -> Awaitable[dict]:
+            latency.record("queue_wait", (time.perf_counter() - queued) * 1000)
+            return live_orders.send(sent, instruments, key, client)
+        return self.submit(job)
 
     def stop(self, timeout: float = STOP_SECONDS) -> None:
         """Finish the queued jobs, then end the thread."""
@@ -111,7 +117,7 @@ class OrderSender:
         # Connections kept open a while between orders (httpx closes idle ones after 5 s by default)
         limits = httpx.Limits(max_connections=50, max_keepalive_connections=10, keepalive_expiry=WARM_SECONDS * 2.5)
         running: set[asyncio.Task] = set()
-        async with httpx.AsyncClient(timeout=live_orders.TIMEOUT, limits=limits) as client:
+        async with rate_limits.client(timeout=live_orders.TIMEOUT, limits=limits) as client:
             warm = asyncio.create_task(self._keep_warm(client)) if self.warm_seconds else None
             self._ready.set()
             while (item := await self._queue.get()) is not None:

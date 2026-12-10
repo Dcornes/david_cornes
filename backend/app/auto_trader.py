@@ -27,8 +27,10 @@ Its trades' P/L is kept by market, paper and live apart. It's off whenever the s
 """
 
 import logging
+import os
 import math
 import time
+from collections import deque
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 
@@ -40,6 +42,8 @@ BOOK = "Kalshi-Polymarket"
 MAX_QUANTITY = 10_000
 MAX_EDGE = 0.5  # dollars
 MAX_TOP = 100  # markets traded (and streamed) at once, at most
+# Live orders a minute, across every market, past which it stops itself (AUTO_MAX_LIVE_PER_MINUTE overrides)
+MAX_LIVE_PER_MINUTE = int(os.environ.get("AUTO_MAX_LIVE_PER_MINUTE") or 30)
 PAPER_GAP_SECONDS = 1.0  # a paper market's next trade, at the soonest (about a live trade's round trip)
 
 
@@ -90,6 +94,7 @@ class AutoTrader:
     pending: dict[str, int] = field(default_factory=dict)  # symbol -> its live order waiting for the platforms
     unanswered: dict[int, int] = field(default_factory=dict)  # order id -> its fills not answered yet
     paper_at: dict[str, float] = field(default_factory=dict)  # symbol -> its last paper trade (monotonic)
+    sent: deque = field(default_factory=deque)  # when its recent live orders went (monotonic), for over_limit
 
     def state(self) -> dict:
         return {"on": self.on, "mode": self.mode, "reason": self.reason, "settings": asdict(self.settings),
@@ -108,6 +113,19 @@ class AutoTrader:
         if not self.on or self.settings.quantity < 1 or symbol not in self.selected or symbol in self.pending:
             return False
         return self.mode == "live" or time.monotonic() - self.paper_at.get(symbol, -math.inf) >= PAPER_GAP_SECONDS
+
+    def over_limit(self, now: float | None = None) -> bool:
+        """Count a live order about to go; if that makes more than MAX_LIVE_PER_MINUTE in the last
+        minute, stop instead (the circuit breaker a loop gone wrong runs into: Knight Capital's
+        router sent 4 million orders in 45 minutes). True if it stopped."""
+        now = time.monotonic() if now is None else now
+        while self.sent and now - self.sent[0] >= 60:
+            self.sent.popleft()
+        if len(self.sent) >= MAX_LIVE_PER_MINUTE:
+            self.stop(f"More than {MAX_LIVE_PER_MINUTE} live orders in a minute: stopped in case something is wrong")
+            return True
+        self.sent.append(now)
+        return False
 
     def note(self, symbol: str) -> Activity:
         return self.activity.setdefault(symbol, Activity())

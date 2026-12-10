@@ -9,6 +9,8 @@ import asyncio
 
 import httpx
 
+from app import rate_limits
+
 _clients: dict[tuple[str | None, float], httpx.AsyncClient] = {}
 _loop: asyncio.AbstractEventLoop | None = None
 
@@ -24,7 +26,7 @@ def shared_client(user_agent: str | None = None, timeout: float = 20) -> httpx.A
     key = (user_agent, timeout)
     if key not in _clients:
         headers = {"User-Agent": user_agent} if user_agent else None
-        _clients[key] = httpx.AsyncClient(timeout=timeout, headers=headers)
+        _clients[key] = rate_limits.client(timeout=timeout, headers=headers)
     return _clients[key]
 
 

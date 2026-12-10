@@ -12,6 +12,7 @@ from collections.abc import Callable
 
 import websockets
 
+from . import tls
 from .books import Levels, quote
 
 URL = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
@@ -55,7 +56,7 @@ async def stream(tokens: list[str], on_quote: Callable[[str, dict], None], url: 
     TokenBook, for the levels beyond the best ones. Returns or raises when the
     connection ends (the caller reconnects)."""
     books: dict[str, TokenBook] = {}
-    async with websockets.connect(url) as ws:
+    async with websockets.connect(url, ssl=tls.context()) as ws:
         await ws.send(json.dumps({"assets_ids": tokens, "type": "market"}))
 
         async def ping() -> None:
