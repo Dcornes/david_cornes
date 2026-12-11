@@ -461,8 +461,8 @@
 }
 
 .live-switch.on {
-  border-color: var(--down);
-  color: var(--down);
+  border-color: var(--bid-text);
+  color: var(--bid-text);
 }
 
 .live-why,

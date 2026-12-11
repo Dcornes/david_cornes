@@ -512,6 +512,50 @@ def test_a_platform_down_for_long_cancels_every_working_order_and_alerts(monkeyp
     asyncio.run(main())
     assert not source.paper.open_orders() and source.alert["platform"] == "Polymarket" and source.alert["cancelled"] == 1
     assert any("event: alert" in m for m in sent)
+    assert source.halted == {"Polymarket": "its prices stopped: connection closed"}
+
+
+def test_a_platform_whose_books_froze_is_halted_with_the_auto_trader_off_until_they_move(monkeypatch):
+    import pytest
+    from fastapi import HTTPException
+    from app.paper_trading import PaperTrader
+    monkeypatch.delenv("RENDER", raising=False)
+    source = predictions.GameBroadcaster()
+    source.paper = PaperTrader()
+    source.paper.place("Cowboys win", "Kalshi-Polymarket", "buy", -0.1, 5)
+    sent = []
+    monkeypatch.setattr(source, "_broadcast", sent.append)
+    monkeypatch.setattr(predictions, "broadcaster", source)
+    source.auto.on = True
+
+    source.book_seen("Polymarket")
+    frozen_at = source._book_seen["Polymarket"]
+    for _ in range(predictions.FROZEN_OTHER_UPDATES):
+        source.book_seen("Kalshi")
+    source.check_frozen(frozen_at + predictions.FROZEN_SECONDS - 1)  # not quiet long enough yet
+    assert not source.halted and source.auto.on
+
+    source.check_frozen(frozen_at + predictions.FROZEN_SECONDS)
+    assert "Polymarket" in source.halted and "Kalshi" not in source.halted
+    assert not source.paper.open_orders() and not source.auto.on
+    assert source.alert["auto_stopped"] and "Polymarket is down" in source.auto.reason
+    with pytest.raises(HTTPException) as refused:
+        predictions.set_auto_trading(predictions.LiveRequest(on=True))
+    assert refused.value.status_code == 409
+
+    source.platform_up("Polymarket")  # a message alone (a halted exchange may resend its books)
+    assert "Polymarket" in source.halted
+    source.book_seen("Polymarket")  # its books move again
+    assert not source.halted and not source.auto.on  # back, but the auto trader waits to be switched on
+
+
+def test_a_quiet_platform_isnt_halted_when_the_other_is_quiet_too(monkeypatch):
+    monkeypatch.delenv("RENDER", raising=False)
+    source = predictions.GameBroadcaster()
+    source.book_seen("Polymarket")
+    source.book_seen("Kalshi")
+    source.check_frozen(source._book_seen["Polymarket"] + predictions.FROZEN_SECONDS * 10)
+    assert not source.halted
 
 
 def test_a_finished_game_stays_listed_for_a_day_as_expired(monkeypatch):

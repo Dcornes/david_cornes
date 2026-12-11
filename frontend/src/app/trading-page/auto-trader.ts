@@ -263,16 +263,13 @@ type SortKey = keyof typeof SORTS;
     .track { position: relative; flex: none; width: 2.9rem; height: 1.5rem; border-radius: 999px; background: color-mix(in srgb, var(--muted) 45%, transparent); transition: background 0.15s; }
     .knob { position: absolute; top: 0.15rem; left: 0.15rem; width: 1.2rem; height: 1.2rem; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgb(0 0 0 / 40%); transition: transform 0.15s; }
     .toggle.on .track { background: #2e9e5b; }
-    .toggle.on.live .track { background: #e34948; }
     .toggle.on .knob { transform: translateX(1.4rem); }
     .toggle:has(input:focus-visible) .track { outline: 2px solid var(--accent); outline-offset: 2px; }
     .toggle-text { display: grid; line-height: 1.15; }
     .toggle-text strong { font-size: 0.85rem; letter-spacing: 0.02em; }
     .toggle-text small { color: var(--muted); font-size: 0.7rem; }
     .toggle.on { border-color: #2e9e5b; }
-    .toggle.on strong { color: #2e9e5b; }
-    .toggle.on.live { border-color: #e34948; }
-    .toggle.on.live strong, .toggle.on.live small { color: #e34948; }
+    .toggle.on strong, .toggle.on.live small { color: #2e9e5b; }
     .stopped { color: #e34948; font-weight: 600; }
     .funds { display: inline-flex; gap: 0.9rem; margin-left: auto; font-variant-numeric: tabular-nums; }
     .funds + .funds { margin-left: 0; }

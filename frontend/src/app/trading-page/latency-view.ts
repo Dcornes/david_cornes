@@ -1,4 +1,4 @@
-import { Component, computed, DestroyRef, inject, signal } from '@angular/core';
+import { Component, computed, DestroyRef, effect, inject, input, signal } from '@angular/core';
 
 /** One measured step (backend/app/latency.py): counts in log bins, and percentiles of the recent values (ms). */
 export interface LatencyMetric {
@@ -20,6 +20,8 @@ export interface StallPath {
 }
 
 export interface LatencyState {
+  /** Whose order steps these are: the mode asked for. Handling prices and stalls are the whole server's. */
+  mode?: 'paper' | 'live';
   since: number;
   metrics: Record<string, LatencyMetric>;
   stalls: { stall_ms: number; paths: StallPath[]; recent: { at: number; ms: number; path: string }[] };
@@ -82,7 +84,7 @@ export function decades(low: number, high: number): number[] {
       <div class="bar">
         <span class="muted">
           @if (state(); as s) {
-            Since {{ sinceText() }}. Refreshes every 5 s. Live orders are capped at {{ s.live_limit }} a minute: past that the auto trader stops itself.
+            {{ live() ? 'Live' : 'Paper' }} orders' steps (handling prices and stalls are the whole server's), since {{ sinceText() }}. Refreshes every 5 s. Live orders are capped at {{ s.live_limit }} a minute: past that the auto trader stops itself.
           } @else {
             Loading…
           }
@@ -279,8 +281,16 @@ export class LatencyView {
     return since ? new Date(since * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : '';
   });
 
+  /** Live mode shows live orders' steps; paper mode, paper orders'. */
+  readonly live = input(false);
+  private readonly mode = computed(() => (this.live() ? 'live' : 'paper'));
+
   constructor() {
-    void this.load();
+    effect(() => {
+      this.mode(); // a new mode: its numbers at once, the old mode's off the screen
+      this.state.set(null);
+      void this.load();
+    });
     const timer = setInterval(() => void this.load(), REFRESH_MS);
     inject(DestroyRef).onDestroy(() => clearInterval(timer));
   }
@@ -291,7 +301,11 @@ export class LatencyView {
 
   private async load(): Promise<void> {
     try {
-      const response = await fetch('/api/predictions/trading/latency');
+      const mode = this.mode();
+      const response = await fetch('/api/predictions/trading/latency?mode=' + mode);
+      if (mode !== this.mode()) {
+        return; // the mode changed while it loaded
+      }
       if (!response.ok) {
         this.error.set(`Couldn't load the measurements (HTTP ${response.status})`);
         return;
@@ -306,7 +320,7 @@ export class LatencyView {
   protected async reset(): Promise<void> {
     this.busy.set(true);
     try {
-      const response = await fetch('/api/predictions/trading/latency/reset', { method: 'POST' });
+      const response = await fetch('/api/predictions/trading/latency/reset?mode=' + this.mode(), { method: 'POST' });
       if (response.ok) {
         this.state.set(await response.json());
       }

@@ -209,9 +209,14 @@ class MarketBook:
 
     def __init__(self) -> None:
         self.bids, self.asks = Levels(), Levels()
+        self.at: str | None = None  # the exchange's time of the book's last change (transactTime)
+        self.moved = True  # whether the last replace was a change on the exchange, not the same book sent again
 
     def replace(self, data: dict) -> None:
         """From a full book (marketData)."""
+        at = data.get("transactTime")
+        self.moved = at is None or at != self.at
+        self.at = at
         self.bids.replace((amount(level["px"]), level["qty"]) for level in data.get("bids") or [])
         self.asks.replace((amount(level["px"]), level["qty"]) for level in data.get("offers") or [])
 

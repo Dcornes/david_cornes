@@ -12,12 +12,13 @@ export const MAX_CUSHION_CENTS = 10;
   template: `
     <div class="settings-tab">
       @if (options(); as o) {
+        @if (!live()) {
         <section class="setting" aria-labelledby="latency-title">
           <h2 id="latency-title">Paper latency</h2>
           <p class="muted">
             New paper orders (yours and the auto trader’s) reach the paper book this much later, and fill against the prices
             then, as a real order reaches an exchange. Slippage is measured from the price when it was sent. Live orders are
-            never held back: they have real latency.
+            never held back: they have real latency, and turning live trading on switches this off.
           </p>
           <div class="controls">
             <label class="switch" [class.on]="o.paper_delay_on">
@@ -32,7 +33,7 @@ export const MAX_CUSHION_CENTS = 10;
             <span class="muted">0 to {{ maxLatency }} ms. Around 100–300 ms is typical from a home connection.</span>
           </div>
         </section>
-
+        } @else {
         <section class="setting" aria-labelledby="cushion-title">
           <h2 id="cushion-title">Live cushion</h2>
           <p class="muted">
@@ -52,6 +53,8 @@ export const MAX_CUSHION_CENTS = 10;
             </span>
           </div>
         </section>
+        }
+        <p class="muted">{{ live() ? 'Live mode: paper latency is set in paper mode.' : 'Paper mode: the live cushion is set in live mode.' }}</p>
         @if (error()) {
           <p class="error" role="alert">{{ error() }}</p>
         }
@@ -75,6 +78,8 @@ export const MAX_CUSHION_CENTS = 10;
 })
 export class SettingsView {
   readonly options = input<TradingOptions | null>(null);
+  /** Live mode shows the live cushion; paper mode, the paper latency. */
+  readonly live = input(false);
   /** The server's new state once a change is saved. */
   readonly changed = output<PaperState>();
 

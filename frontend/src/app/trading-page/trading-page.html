@@ -61,9 +61,10 @@
 
   @if (alert(); as a) {
     <div class="platform-alert" role="alert">
-      <strong>{{ a.platform }} is down.</strong>
-      Its prices stopped ({{ a.message }}), so {{ a.cancelled === 1 ? 'the 1 working order was' : 'all ' + a.cancelled + ' working orders were' }} cancelled
-      at {{ a.at | date: 'h:mm:ss a' }}.
+      <strong>{{ a.platform }} is down</strong>: {{ a.message }}.
+      {{ a.cancelled === 1 ? 'The 1 working order was' : 'All ' + a.cancelled + ' working orders were' }} cancelled
+      at {{ a.at | date: 'h:mm:ss a' }}@if (a.auto_stopped) {, and the auto trader was switched off}.
+      No new orders until its prices move again.
       <button type="button" (click)="dismissAlert()">Dismiss</button>
     </div>
   }
@@ -156,7 +157,7 @@
     </button>
     <button type="button" role="tab" [attr.aria-selected]="view() === 'latency'" (click)="view.set('latency')">Latency</button>
     <button type="button" role="tab" [attr.aria-selected]="view() === 'settings'" (click)="view.set('settings')">
-      Settings@if (paper()?.options?.paper_delay_on) { <span class="auto-on" title="Paper latency is on">{{ paper()!.options!.paper_delay_ms }} ms</span> }
+      Settings@if (!isLive() && paper()?.options?.paper_delay_on) { <span class="auto-on" title="Paper latency is on">{{ paper()!.options!.paper_delay_ms }} ms</span> }
     </button>
   </nav>
 
@@ -169,9 +170,9 @@
     <app-auto-trader [state]="paper()?.auto ?? null" [snapshots]="snapshots()" [paperFunds]="paperFunds()" [liveFunds]="exchangeFunds()" [live]="liveTrading()"
                      [fills]="paper()?.fills ?? []" (open)="viewMarket($event)" />
   } @else if (view() === 'latency') {
-    <app-latency-view />
+    <app-latency-view [live]="isLive()" />
   } @else if (view() === 'settings') {
-    <app-settings-view [options]="paper()?.options ?? null" (changed)="paper.set($event)" />
+    <app-settings-view [options]="paper()?.options ?? null" [live]="isLive()" (changed)="paper.set($event)" />
   } @else if (view() === 'positions') {
     <app-positions-view [fills]="fills()" [settlements]="paper()?.settlements ?? []" [live]="isLive()" [markets]="liveMarkets()" [snapshots]="snapshots()" (open)="viewMarket($event)" />
   }

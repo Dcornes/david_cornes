@@ -86,7 +86,7 @@ class OrderSender:
         queued = time.perf_counter()
 
         def job(client: httpx.AsyncClient) -> Awaitable[dict]:
-            latency.record("queue_wait", (time.perf_counter() - queued) * 1000)
+            latency.record("queue_wait", (time.perf_counter() - queued) * 1000, "live")
             return live_orders.send(sent, instruments, key, client)
         return self.submit(job)
 

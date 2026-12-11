@@ -206,16 +206,16 @@ async def send_kalshi(client: httpx.AsyncClient, key: kalshi_ws.KalshiKey, ticke
     started = time.monotonic()
     try:
         response = await rate_limits.limited(client, rate_limits.KALSHI_WRITE, "POST", KALSHI_API + KALSHI_ORDERS,
-                                 lambda: latency.timed("sign:Kalshi", key.signed, "POST", SIGNED_PREFIX + KALSHI_ORDERS),
+                                 lambda: latency.timed("sign:Kalshi", key.signed, "POST", SIGNED_PREFIX + KALSHI_ORDERS, mode="live"),
                                  cost=KALSHI_COST, retries=KALSHI_ORDER_RETRIES, json=body)
     except httpx.HTTPError as error:
         timing["ms"] = (time.monotonic() - started) * 1000
-        latency.record("round_trip:Kalshi", timing["ms"])
+        latency.record("round_trip:Kalshi", timing["ms"], "live")
         # It may have reached Kalshi before the connection failed.
         return failed(f"No answer from Kalshi ({error.__class__.__name__}); it may have been placed: check Kalshi.",
                       limit_price=limit, status="unknown")
     timing["ms"] = (time.monotonic() - started) * 1000
-    latency.record("round_trip:Kalshi", timing["ms"])
+    latency.record("round_trip:Kalshi", timing["ms"], "live")
     if response.is_error:
         return failed(f"Kalshi refused it: HTTP {response.status_code} {response.text}", limit_price=limit)
     try:
@@ -362,15 +362,15 @@ async def send_polymarket(client: httpx.AsyncClient, signer: pm_us.PolymarketUSK
     started = time.monotonic()
     try:
         response = await rate_limits.limited(client, rate_limits.POLYMARKET, "POST", pm_us.API + PM_ORDERS,
-                                 lambda: latency.timed("sign:Polymarket", signer.signed, "POST", PM_ORDERS),
+                                 lambda: latency.timed("sign:Polymarket", signer.signed, "POST", PM_ORDERS, mode="live"),
                                  retries=POLYMARKET_ORDER_RETRIES, json=body)
     except httpx.HTTPError as error:
         timing["ms"] = (time.monotonic() - started) * 1000
-        latency.record("round_trip:Polymarket", timing["ms"])
+        latency.record("round_trip:Polymarket", timing["ms"], "live")
         return failed(f"No answer from Polymarket US ({error.__class__.__name__}); it may have been placed: check it.",
                       limit_price=limit, status="unknown")
     timing["ms"] = (time.monotonic() - started) * 1000
-    latency.record("round_trip:Polymarket", timing["ms"])
+    latency.record("round_trip:Polymarket", timing["ms"], "live")
     if response.is_error:
         return failed(f"Polymarket US refused it: HTTP {response.status_code} {response.text}", limit_price=limit)
     try:

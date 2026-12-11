@@ -1,7 +1,7 @@
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app import live_orders, order_store, predictions
+from app import auto_trader, live_orders, order_store, predictions
 from app.paper_trading import PaperTrader
 
 
@@ -210,3 +210,20 @@ def test_the_settings_tab_sets_checks_and_saves_its_options(monkeypatch) -> None
         assert client.put("/api/predictions/trading/options", json={**body, **bad}).status_code == 422
     client.put("/api/predictions/trading/options", json={**body, "cushion_cents": None})
     assert live_orders.cushion() == 0.02  # back to the default
+
+
+def test_turning_live_trading_on_switches_the_paper_latency_off(monkeypatch) -> None:
+    saved: list = []
+    monkeypatch.setattr(live_orders, "blockers", lambda key: [])
+    monkeypatch.setattr(predictions, "kalshi_key", lambda: None)
+    monkeypatch.setattr(auto_trader, "save_options", saved.append)
+    monkeypatch.setattr(predictions.broadcaster, "options", auto_trader.Options(paper_delay_on=True, paper_delay_ms=300))
+    monkeypatch.setattr(predictions.broadcaster, "live_on", False)
+
+    async def no_refresh(**kwargs) -> None:
+        return None
+    monkeypatch.setattr(predictions.broadcaster, "refresh_balances", no_refresh)
+    response = local_client(monkeypatch, PaperTrader()).post("/api/predictions/live", json={"on": True})
+    assert response.status_code == 200
+    assert predictions.broadcaster.options.paper_delay_on is False and predictions.broadcaster.options.paper_delay_ms == 300
+    assert [o.paper_delay_on for o in saved] == [False]

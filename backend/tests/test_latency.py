@@ -74,3 +74,15 @@ def test_full_garbage_collections_are_timed():
     import gc
     gc.collect(2)
     assert latency.snapshot()["metrics"]["gc_pause"]["count"] >= 1
+
+
+def test_each_mode_shows_its_own_order_steps_and_the_whole_servers():
+    latency.reset()
+    latency.record("tick", 1.0)
+    latency.record("check", 0.3, "paper")
+    latency.record("check", 0.5, "live")
+    latency.timed("sign:Kalshi", lambda: None, mode="live")
+    paper, live = latency.snapshot("paper")["metrics"], latency.snapshot("live")["metrics"]
+    assert set(paper) == {"tick", "check"} and paper["check"]["worst"] == 0.3
+    assert set(live) == {"tick", "check", "sign:Kalshi"} and live["check"]["worst"] == 0.5
+    assert {"paper/check", "live/check"} <= set(latency.snapshot()["metrics"])

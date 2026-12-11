@@ -95,32 +95,38 @@ _metrics: dict[str, Metric] = {}
 _started = time.time()
 
 
-def record(metric: str, ms: float) -> None:
+MODES = ("paper", "live")
+
+
+def record(metric: str, ms: float, mode: str | None = None) -> None:
+    """One measurement. mode ("paper" or "live"): an order's step, kept apart for each mode (the tab
+    shows the mode the screen is in); None: the whole server's (handling prices, stalls), shown in both."""
     with _lock:
-        _metrics.setdefault(metric, Metric()).add(ms)
+        _metrics.setdefault(f"{mode}/{metric}" if mode else metric, Metric()).add(ms)
 
 
-def timed(metric: str, fn, *args, **kwargs):
+def timed(metric: str, fn, *args, mode: str | None = None, **kwargs):
     """fn(*args, **kwargs), recording how long it took."""
     started = time.perf_counter()
     try:
         return fn(*args, **kwargs)
     finally:
-        record(metric, (time.perf_counter() - started) * 1000)
+        record(metric, (time.perf_counter() - started) * 1000, mode)
 
 
 class Timer:
     """with Timer("metric"): ... records how long the block took."""
 
-    def __init__(self, metric: str) -> None:
+    def __init__(self, metric: str, mode: str | None = None) -> None:
         self.metric = metric
+        self.mode = mode
 
     def __enter__(self) -> "Timer":
         self.started = time.perf_counter()
         return self
 
     def __exit__(self, *exc) -> None:
-        record(self.metric, (time.perf_counter() - self.started) * 1000)
+        record(self.metric, (time.perf_counter() - self.started) * 1000, self.mode)
 
 
 def stack_path(frame, depth: int = 4) -> str:
@@ -223,10 +229,18 @@ if _gc_callback not in gc.callbacks:
     gc.callbacks.append(_gc_callback)
 
 
-def snapshot() -> dict:
+def snapshot(mode: str | None = None) -> dict:
+    """Everything measured. mode: the whole server's metrics plus that mode's order steps (named
+    without the mode); None: every metric, order steps named "paper/check", "live/round_trip:Kalshi"."""
     with _lock:
-        metrics = {name: m.summary() for name, m in _metrics.items()}
-    return {"since": _started, "metrics": metrics, "stalls": WATCH.summary()}
+        metrics = {}
+        for name, m in _metrics.items():
+            own, _, step = name.rpartition("/")
+            if mode is None or not own:
+                metrics[name] = m.summary()
+            elif own == mode:
+                metrics[step] = m.summary()
+    return {"mode": mode, "since": _started, "metrics": metrics, "stalls": WATCH.summary()}
 
 
 def reset() -> None:

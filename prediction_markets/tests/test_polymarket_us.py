@@ -58,3 +58,14 @@ def test_college_teams_match_by_display_code_or_school_and_are_named_by_school()
     assert polymarket_us.parse_game(plain, date(2026, 12, 11), "MERC2", "MSU", {"MERC2": "Mercer", "MSU": "Montana St."}, "cbb").long == "MERC2"
     # outside college leagues, codes only
     assert polymarket_us.parse_game(COLLEGE, date(2026, 12, 11), "MER", "MTST", {"MER": "Mercer", "MTST": "Montana St."}, "nfl") is None
+
+
+def test_a_book_sent_again_unchanged_on_the_exchange_hasnt_moved() -> None:
+    book = polymarket_us.MarketBook()
+    data = {"bids": [], "offers": [], "transactTime": "2026-12-10T22:52:05Z"}
+    book.replace(data)
+    assert book.moved
+    book.replace(data)  # the same book again (a halted exchange)
+    assert not book.moved
+    book.replace(data | {"transactTime": "2026-12-10T23:27:03Z"})
+    assert book.moved

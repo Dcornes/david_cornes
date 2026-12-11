@@ -85,6 +85,7 @@ interface PlatformAlert {
   platform: string;
   message: string;
   cancelled: number;
+  auto_stopped?: boolean;
   at: string;
 }
 
