@@ -60,7 +60,7 @@ if live:
         for task in sys.modules["app.local_pages"].start(live):
             task.cancel()
     asyncio.run(start())
-names = ("app.quotes", "app.predictions", "app.snow", "app.lifts", "app.local_pages",
+names = ("app.quotes", "trading.routes", "app.snow", "app.lifts", "app.local_pages",
          "market_data", "prediction_markets", "snow_report", "lift_vertical")
 print(json.dumps([[m for m in names if m in sys.modules], sorted(app.main.app.openapi()["paths"]),
                   TestClient(app.main.app).get("/api/pages").json()]))
@@ -74,7 +74,7 @@ print(json.dumps([[m for m in names if m in sys.modules], sorted(app.main.app.op
     live = [page for page, mode in modes.items() if mode == "live"]
     expected = {
         "markets": {"app.quotes", "market_data"},
-        "predictions": {"app.predictions", "prediction_markets"},
+        "predictions": {"trading.routes", "prediction_markets"},
         "ski": {"app.snow", "app.lifts", "snow_report", "lift_vertical"},
     }
     assert set(modules) == set().union(*(expected[page] for page in live), {"app.local_pages"} if live else set())
@@ -87,7 +87,8 @@ def test_the_website_can_ask_how_each_page_is_on() -> None:
 
 
 def test_the_live_ski_page_fetches_its_sources(monkeypatch) -> None:
-    from app import lifts, local_pages, predictions, quotes, snow
+    from app import lifts, local_pages, quotes, snow
+    from trading import price_feeds
 
     started = []
 
@@ -98,8 +99,8 @@ def test_the_live_ski_page_fetches_its_sources(monkeypatch) -> None:
 
     monkeypatch.setattr(local_pages, "run_while_watched", job("predictions"))
     monkeypatch.setattr(quotes, "run_market_data_on_demand", job("markets"))
-    for module, name in ((lifts, "run_routes"), (predictions, "run_predictions"),
-                         (lifts, "load_gpx_days"), (predictions, "keep_orders")):
+    for module, name in ((lifts, "run_routes"), (price_feeds, "run_predictions"),
+                         (lifts, "load_gpx_days"), (price_feeds, "keep_orders")):
         monkeypatch.setattr(module, name, job(name))
     # Put back afterwards.
     monkeypatch.setattr(snow.report, "enabled", False)

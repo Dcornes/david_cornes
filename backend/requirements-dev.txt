@@ -5,4 +5,9 @@
 -e ../snow
 # Lift vertical vs ride time (installed from ../lifts)
 -e ../lifts
+# The trading screen's backend and what it uses (installed from ../trading, ../prediction_markets
+# and ../market_compare)
+-e ../market_compare
+-e ../prediction_markets
+-e ../trading
 pytest>=8

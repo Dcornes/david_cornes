@@ -6,7 +6,8 @@ import time
 
 import httpx
 
-from app import order_sender, rate_limits
+from app import rate_limits
+from trading import order_sender
 from app.rate_limits import TokenBucket
 
 

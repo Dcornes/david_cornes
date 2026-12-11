@@ -1,6 +1,6 @@
 import { Component, computed, DestroyRef, effect, inject, input, signal } from '@angular/core';
 
-/** One measured step (backend/app/latency.py): counts in log bins, and percentiles of the recent values (ms). */
+/** One measured step (trading/trading/latency.py): counts in log bins, and percentiles of the recent values (ms). */
 export interface LatencyMetric {
   count: number;
   worst: number;

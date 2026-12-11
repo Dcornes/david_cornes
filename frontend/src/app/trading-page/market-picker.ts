@@ -8,7 +8,7 @@ import { GameScore, scoreLine, timeLine } from './game-score';
 export type TradedGame = GameInfo & { volume?: number };
 
 /** Another market on both platforms: a game's spread, total or player prop, or Bitcoin's hourly
- * price (app/predictions.py's /trading/extras). */
+ * price (trading/trading/research_routes.py's /trading/extras). */
 export type ExtraMarket = GameInfo & { volume: number; group: string; kind: string; expired?: boolean };
 
 /** A group's extra markets: listed, being listed, or why they couldn't be. */

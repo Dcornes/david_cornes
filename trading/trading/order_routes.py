@@ -1,0 +1,408 @@
+"""The trading screen's order routes: paper and live orders, the trading options, latency, the
+exchanges' orders, positions and fills, and the auto trader.
+"""
+
+import asyncio
+import dataclasses
+import logging
+
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
+
+from trading import auto_trader, broadcaster as bc, common, latency, live_orders, order_store, paper_trading
+from trading.broadcaster import paper_trader
+from trading.common import PLATFORMS
+
+log = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/api/predictions", tags=["predictions"])
+
+
+class PaperOrderRequest(BaseModel):
+    symbol: str
+    book: str  # "Kalshi-Polymarket" or "Polymarket-Kalshi"
+    side: str  # "buy" or "sell"
+    price: float  # dollars; can be below zero
+    quantity: float  # the most to trade
+    clip: float | None = None  # a reload order: this many working at a time (see paper_trading.Order.clip)
+
+
+MAX_BATCH = 1000  # orders placed in one go (a spray across many markets)
+
+
+async def place_orders(requests: list[PaperOrderRequest]) -> list[int]:
+    """Place paper (or, with live trading on, live) limit orders, each on its own contract, after
+    checking all of them: none is placed if any couldn't be. Each fills against the current prices
+    at once if they reach it. Returns their ids."""
+    trader = paper_trader()
+    if bc.broadcaster.halted:
+        raise HTTPException(409, down_message())
+    instruments = bc.broadcaster.instruments()
+    for request in requests:
+        known = bc.broadcaster.known_pairs.get(request.symbol)
+        if bc.broadcaster.expired_matchup(request.symbol) or (known and known.expired):
+            raise HTTPException(409, f"{request.symbol} has finished: it can't be traded")
+        try:
+            paper_trading.check(request.book, request.side, request.price, request.quantity,
+                                None if request.clip is None or request.clip >= request.quantity else request.clip)
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+    for symbol in dict.fromkeys(r.symbol for r in requests):  # stream any extra market sprayed to
+        pair = bc.broadcaster.known_pairs.get(symbol)
+        if pair and not pair.expired and symbol not in bc.broadcaster.extras:
+            bc.broadcaster.watch(pair)
+    instruments = bc.broadcaster.instruments()
+    live = bc.broadcaster.live_status()["on"]
+    if live:  # both legs of every order must fit: each fill costs up to $1 a contract on each platform
+        total = sum(min(r.quantity, r.clip or r.quantity) for r in requests)  # a reload order holds one clip
+        for platform in PLATFORMS:
+            balance = bc.broadcaster.exchange_balances.get(platform) or {}
+            if balance.get("available") is None:
+                raise HTTPException(409, f"{platform}'s available balance isn't known yet, so a live order can't be checked against it")
+            if balance["available"] < total:
+                raise HTTPException(409, f"{platform} has ${balance['available']:.2f} available: not enough for "
+                                         f"{total:g} contracts ($1 each), so one leg could fill alone")
+    try:
+        ids = await asyncio.to_thread(order_store.order_ids, len(requests))
+    except Exception as error:  # the database is there but didn't answer: don't reuse an id
+        log.exception("Couldn't get a client order id")
+        raise HTTPException(503, "Couldn't get an order id from the database; try again") from error
+    # The price each order was sent at (what slippage is measured from), before any simulated latency
+    arrivals = [paper_trading.touch(bc.broadcaster.latest.get(r.symbol), r.book, r.side) for r in requests]
+    delay = bc.broadcaster.options.delay(live)
+    if delay:  # paper latency: the order reaches the book this much later, and fills against the prices then
+        await asyncio.sleep(delay / 1000)
+    orders = [trader.place(r.symbol, r.book, r.side, r.price, r.quantity, order_id, live=live,
+                           ticker=instruments.get(r.symbol, {}).get("Kalshi"), arrival=arrival, clip=r.clip,
+                           delay_ms=delay or None)
+              for r, order_id, arrival in zip(requests, ids, arrivals)]
+    order_store.save(orders)
+    for symbol in dict.fromkeys(r.symbol for r in requests):
+        latest = bc.broadcaster.latest.get(symbol)
+        if latest:
+            bc.broadcaster.match(symbol, latest)
+    bc.broadcaster.publish_paper()
+    return [o.id for o in orders]
+
+
+@router.post("/paper/orders")
+async def place_paper_order(request: PaperOrderRequest) -> dict:
+    """Place a paper limit order on a spread book (see trading/paper_trading.py). It fills against the
+    current prices at once if they reach it; nothing is sent to either platform."""
+    ids = await place_orders([request])
+    return bc.broadcaster.paper_state() | {"placed": ids[0]}
+
+
+class BatchOrderRequest(BaseModel):
+    orders: list[PaperOrderRequest]  # each on its own contract (symbol), so one batch can span markets
+
+
+@router.post("/paper/orders/batch")
+async def place_paper_orders(request: BatchOrderRequest) -> dict:
+    """Place several orders at once (the trading screen's range orders), all or none."""
+    if not request.orders:
+        raise HTTPException(422, "No orders")
+    if len(request.orders) > MAX_BATCH:
+        raise HTTPException(422, f"At most {MAX_BATCH} orders at once")
+    ids = await place_orders(request.orders)
+    return bc.broadcaster.paper_state() | {"placed": ids}
+
+
+@router.delete("/paper/orders")
+async def cancel_all_paper_orders(symbol: str | None = None) -> dict:
+    """Cancel every open order (or just a contract's)."""
+    trader = paper_trader()
+    cancelled = trader.cancel_all("user", symbol)
+    bc.broadcaster.cancel(cancelled)
+    return bc.broadcaster.paper_state() | {"cancelled": [o.id for o in cancelled]}
+
+
+class CancelRequest(BaseModel):
+    ids: list[int]  # the orders to cancel; any no longer open are skipped
+
+
+@router.post("/paper/orders/cancel")
+async def cancel_paper_orders(request: CancelRequest) -> dict:
+    """Cancel several orders at once (the page's "Cancel all", or a contract's): one database
+    write and one update to the page, rather than one of each per order."""
+    trader = paper_trader()
+    cancelled = trader.cancel_many(request.ids)
+    bc.broadcaster.cancel(cancelled)
+    return bc.broadcaster.paper_state() | {"cancelled": [o.id for o in cancelled]}
+
+
+class AmendRequest(BaseModel):
+    price: float  # the new limit, dollars
+
+
+@router.patch("/paper/orders/{order_id}")
+async def amend_paper_order(order_id: int, request: AmendRequest) -> dict:
+    """Move an open order to a new limit (dragged on the spread chart). It fills at once if the
+    book already reaches the new limit."""
+    trader = paper_trader()
+    try:
+        order = trader.amend(order_id, request.price)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    if order is None:
+        raise HTTPException(404, "No open order with that id")
+    order_store.save([order])
+    latest = bc.broadcaster.latest.get(order.symbol)
+    if latest:
+        bc.broadcaster.match(order.symbol, latest)
+    bc.broadcaster.publish_paper()
+    return bc.broadcaster.paper_state()
+
+
+@router.post("/paper/reset")
+async def reset_paper() -> dict:
+    """Reset the paper accounts: cancel the open paper orders and start the balances and P/L
+    afresh. Live orders, fills and the real accounts aren't touched. Old paper fills stay in the
+    database but aren't read back after this (see order_store.load)."""
+    trader = paper_trader()
+    cancelled = trader.reset()
+    await asyncio.to_thread(order_store.record_reset)
+    bc.broadcaster.auto.tallies["paper"].clear()  # its paper P/L starts afresh too
+    bc.broadcaster.cancel(cancelled)
+    bc.broadcaster.publish_paper()
+    return bc.broadcaster.paper_state() | {"cancelled": [o.id for o in cancelled]}
+
+
+class AdjustRequest(BaseModel):
+    platform: str  # Kalshi or Polymarket
+    amount: float  # dollars to add (below zero: to take out)
+
+
+@router.post("/paper/adjust")
+async def adjust_paper(request: AdjustRequest) -> dict:
+    """Add money to a paper account, or take it out. Paper only: the real accounts aren't touched."""
+    trader = paper_trader()
+    try:
+        adjustment = trader.adjust(request.platform, request.amount)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    await asyncio.to_thread(order_store.record_adjustment, adjustment["platform"], adjustment["amount"])
+    bc.broadcaster.publish_paper()
+    return bc.broadcaster.paper_state()
+
+
+@router.delete("/paper/orders/{order_id}")
+async def cancel_paper_order(order_id: int) -> dict:
+    trader = paper_trader()
+    order = trader.cancel(order_id)
+    if order is None:
+        raise HTTPException(404, "No open order with that id")
+    bc.broadcaster.cancel([order])
+    return bc.broadcaster.paper_state()
+
+
+class OptionsRequest(BaseModel):
+    paper_delay_on: bool
+    paper_delay_ms: int  # milliseconds
+    cushion_cents: float | None = None  # None: LIVE_CUSHION_CENTS, or 2
+    # skip risky prices (auto_trader.too_risky); None: off
+    fast_move_cents: float | None = None
+    fast_seconds: float = 2.0
+    max_past_cents: float | None = None
+    # the auto trader's order type, and resting orders' settings (trading/resting.py)
+    order_type: str = "ioc"
+    rest_edge_cents: float = 3.0
+    worst_hedge_cents: float = 2.0
+    unhedged_cap: int = 0
+    rest_markets: int = 3
+    min_rest_ms: int = 2000
+    settle_stop_seconds: int = 60
+    market_hedge: bool = False  # live: a leg that doesn't fill is sent again at market (live_orders.hedge_at_market)
+    market_hedge_cents: float | None = None  # its worst price, cents past the price seen; None: no cap
+    rest_hold_cents: float | None = None  # resting: leave an order be until Kalshi moves more than this; None: off
+    instrument_groups: list[str] | None = None  # the groups the auto trader is active in (auto_trader.INSTRUMENT_GROUPS); None: all
+
+
+@router.put("/trading/options")
+async def set_trading_options(request: OptionsRequest) -> dict:
+    """The settings tab: paper latency (new paper orders, the page's and the auto trader's, reach
+    the paper book this much later, and fill against the prices then) and the live cushion (how much
+    worse than the price seen each live leg may fill)."""
+    paper_trader()
+    try:
+        options = auto_trader.check_options(request.paper_delay_on, request.paper_delay_ms, request.cushion_cents,
+                                            request.fast_move_cents, request.fast_seconds, request.max_past_cents,
+                                            request.order_type, request.rest_edge_cents, request.worst_hedge_cents,
+                                            request.unhedged_cap, request.rest_markets, request.min_rest_ms,
+                                            request.settle_stop_seconds, request.market_hedge,
+                                            request.market_hedge_cents, request.instrument_groups,
+                                            request.rest_hold_cents)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    try:
+        await asyncio.to_thread(auto_trader.save_options, options)
+    except Exception as error:
+        log.exception("Couldn't save the settings tab's settings")
+        raise HTTPException(503, "Couldn't save the settings to the database") from error
+    bc.broadcaster.set_options(options)
+    bc.broadcaster.publish_paper()
+    return bc.broadcaster.paper_state()
+
+
+@router.get("/trading/latency")
+def trading_latency(mode: str | None = None) -> dict:
+    """The latency tab: where an order's time goes (trading/latency.py), since the server started. mode
+    ("paper" or "live", by default the mode the screen is in): that mode's orders' steps, with the
+    whole server's (handling prices, stalls)."""
+    paper_trader()
+    return latency.snapshot(latency_mode(mode)) | {"live_limit": auto_trader.MAX_LIVE_PER_MINUTE}
+
+
+def latency_mode(mode: str | None) -> str:
+    if mode is None:
+        return "live" if bc.broadcaster.live_on else "paper"
+    if mode not in latency.MODES:
+        raise HTTPException(422, "mode must be paper or live")
+    return mode
+
+
+@router.post("/trading/latency/reset")
+def reset_trading_latency(mode: str | None = None) -> dict:
+    """Start the latency tab's measurements again, paper's and live's (nothing else changes)."""
+    paper_trader()
+    latency.reset()
+    return latency.snapshot(latency_mode(mode)) | {"live_limit": auto_trader.MAX_LIVE_PER_MINUTE}
+
+
+class LiveRequest(BaseModel):
+    on: bool
+
+
+@router.get("/live")
+def live_trading() -> dict:
+    """Whether live trading is on, whether it can be, and if not why (see trading/live_orders.py)."""
+    paper_trader()
+    return bc.broadcaster.live_status()
+
+
+@router.post("/live")
+async def set_live_trading(request: LiveRequest) -> dict:
+    """Turn live trading on or off for new orders, re-reading both real account balances when it
+    goes on. Refused (409) while it isn't allowed."""
+    paper_trader()
+    if request.on:
+        reasons = live_orders.blockers(common.kalshi_key())
+        if reasons:
+            raise HTTPException(409, " ".join(reasons))
+        await bc.broadcaster.refresh_balances(polymarket=True)
+        if bc.broadcaster.options.paper_delay_on:
+            # live orders have real latency: switch the simulated one off with it
+            options = dataclasses.replace(bc.broadcaster.options, paper_delay_on=False)
+            try:
+                await asyncio.to_thread(auto_trader.save_options, options)
+            except Exception:
+                log.exception("Couldn't save the paper latency switched off")
+            bc.broadcaster.set_options(options)
+    bc.broadcaster.live_on = request.on
+    bc.broadcaster.publish_paper()
+    return bc.broadcaster.live_status()
+
+
+@router.get("/trading/positions/exchanges")
+async def exchange_positions() -> dict:
+    """The real accounts' positions, read from Kalshi and Polymarket US now (local server only):
+    {"positions": {symbol: {"Kalshi": YES contracts, "Polymarket": ...}}, "unmatched": positions in
+    markets not known here, by platform and id, "errors": platform -> why it couldn't be read}."""
+    paper_trader()
+    return await bc.broadcaster.exchange_positions()
+
+
+@router.get("/trading/orders/exchanges")
+async def exchange_orders() -> dict:
+    """The real accounts' open orders, read from Kalshi and Polymarket US now (local server only),
+    wherever they were placed: {"orders": [...], "errors": platform -> why they couldn't be read}."""
+    paper_trader()
+    return await bc.broadcaster.exchange_orders()
+
+
+@router.get("/trading/fills/exchanges")
+async def exchange_fills(days: float = 7) -> dict:
+    """The real accounts' fills over the last few days, read from Kalshi and Polymarket US now
+    (local server only), wherever the orders were placed."""
+    paper_trader()
+    return await bc.broadcaster.exchange_fills(max(0.01, min(days, 90)))
+
+
+class ExchangeCancelRequest(BaseModel):
+    platform: str  # Kalshi or Polymarket
+    order_id: str
+    market: str | None = None  # its Kalshi ticker (routes the cancel to its shard) or Polymarket US market
+
+
+@router.post("/trading/orders/exchanges/cancel")
+async def cancel_exchange_order(request: ExchangeCancelRequest) -> dict:
+    """Cancel one of the real accounts' open orders on its platform."""
+    paper_trader()
+    if request.platform not in PLATFORMS:
+        raise HTTPException(422, f"platform must be one of {', '.join(PLATFORMS)}")
+    return await bc.broadcaster.cancel_exchange_order(request.platform, request.order_id, request.market)
+
+
+@router.get("/trading/auto")
+async def auto_trading() -> dict:
+    """The auto trader (trading/auto_trader.py): on or off (paper or live, and why it stopped), its
+    settings, the markets it trades and its P/L by market, and every market it could trade in the
+    instrument groups on (the settings tab). On the
+    event loop (async), as picking its markets again can pull resting orders, which sends cancels."""
+    paper_trader()
+    markets = bc.broadcaster.tradeable()
+    bc.broadcaster.auto_select(markets, trade=False)  # with the markets listed now
+    groups = set(bc.broadcaster.options.instrument_groups)
+    return bc.broadcaster.auto.state() | {"markets": [m for m in markets if auto_trader.instrument_group(m) in groups]}
+
+
+def down_message() -> str:
+    return "; ".join(f"{platform} is down ({why})" for platform, why in bc.broadcaster.halted.items()) + \
+        ": no new orders until its prices move again"
+
+
+@router.post("/trading/auto")
+async def set_auto_trading(request: LiveRequest) -> dict:  # on the event loop: pulling resting orders starts tasks there
+    """Turn the auto trader on or off. It trades live if live trading is on now, else paper, and
+    stays that way until switched off."""
+    paper_trader()
+    auto = bc.broadcaster.auto
+    if request.on and bc.broadcaster.halted:
+        raise HTTPException(409, down_message())
+    if request.on and not auto.on:
+        auto.mode = "live" if bc.broadcaster.live_status()["on"] else "paper"
+    if not request.on:
+        bc.broadcaster.rester.pull_all("the auto trader was switched off")
+    auto.on, auto.reason = request.on, None
+    if request.on:
+        bc.broadcaster.auto_select()
+    bc.broadcaster.publish_paper()
+    return auto.state()
+
+
+class AutoSettingsRequest(BaseModel):
+    quantity: float  # contracts a trade (whole)
+    edge: float  # dollars wanted beyond breakeven
+    min_volume: float = 0  # a market's Kalshi volume, at least
+    top: int = 25  # the most traded markets, at most
+
+
+@router.put("/trading/auto/settings")
+async def set_auto_settings(request: AutoSettingsRequest) -> dict:
+    """Set the auto trader's settings (for every market it trades), and pick its markets again."""
+    paper_trader()
+    try:
+        settings = auto_trader.check_settings(request.quantity, request.edge, request.min_volume, request.top)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    try:
+        await asyncio.to_thread(auto_trader.save, settings)
+    except Exception as error:
+        log.exception("Couldn't save the auto trader's settings")
+        raise HTTPException(503, "Couldn't save the settings to the database") from error
+    if settings.quantity != bc.broadcaster.auto.settings.quantity:
+        bc.broadcaster.rester.pull_all("the quantity changed")
+    bc.broadcaster.auto.settings = settings
+    bc.broadcaster.auto_select()
+    bc.broadcaster.publish_paper()
+    return bc.broadcaster.auto.state()

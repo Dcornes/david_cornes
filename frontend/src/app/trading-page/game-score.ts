@@ -1,4 +1,4 @@
-/** A game's live score, from Kalshi's live data (app/game_scores.py on the server). */
+/** A game's live score, from Kalshi's live data (trading/trading/game_scores.py on the server). */
 export interface GameScore {
   status: string; // scheduled, inprogress, closed...
   away: string;

@@ -2,7 +2,7 @@ import asyncio
 
 import httpx
 
-from app import game_scores
+from trading import game_scores
 
 
 def test_a_football_game_shows_quarter_clock_and_down() -> None:

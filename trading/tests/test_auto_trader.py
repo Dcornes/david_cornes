@@ -5,8 +5,8 @@ import concurrent.futures
 
 import pytest
 
-from app import auto_trader, order_sender, order_store, predictions
-from app.auto_trader import Settings
+from trading import auto_trader, broadcaster as bc, common, order_sender, order_store, paper_trading, polymarket_us
+from trading.auto_trader import Settings
 from tests.test_paper_trading import snapshot
 
 RATES = {"Kalshi": 0.07, "Polymarket": 0.0}  # Kalshi at a 50¢ mid: 1.75¢ a contract
@@ -58,7 +58,7 @@ def test_it_trades_the_most_traded_markets_above_the_volume() -> None:
 
 
 def paper_depth(s: dict) -> dict:
-    from app import paper_trading
+    from trading import paper_trading
     return paper_trading.top_depth(s)
 
 
@@ -66,10 +66,10 @@ def paper_depth(s: dict) -> dict:
 def source(monkeypatch):
     """A broadcaster with live trading on, money on both platforms, and a fake order sender that
     answers each leg as `answers` says."""
-    monkeypatch.setattr(predictions.paper_trading, "enabled", lambda: True)
+    monkeypatch.setattr(paper_trading, "enabled", lambda: True)
     # just keep the latest prices: the streaming to screens isn't what's tested here
-    monkeypatch.setattr(predictions.QuoteBroadcaster, "publish", lambda self, s: self.latest.__setitem__(s["symbol"], s))
-    source = predictions.GameBroadcaster()
+    monkeypatch.setattr(bc.QuoteBroadcaster, "publish", lambda self, s: self.latest.__setitem__(s["symbol"], s))
+    source = bc.GameBroadcaster()
     monkeypatch.setattr(source, "live_status", lambda: {"on": True, "available": True, "reasons": []})
     monkeypatch.setattr(source, "fee_rates", lambda symbol: RATES)
     monkeypatch.setattr(source, "refresh_balances", lambda: asyncio.sleep(0))
@@ -226,11 +226,11 @@ def test_nothing_rests_after_an_auto_trade(source) -> None:
 
 def test_switched_on_it_trades_paper_or_live_as_the_live_switch_is(monkeypatch) -> None:
     from tests.test_order_store import local_client
-    from app.paper_trading import PaperTrader
+    from trading.paper_trading import PaperTrader
 
-    monkeypatch.setattr(predictions.broadcaster, "auto", auto_trader.AutoTrader())
+    monkeypatch.setattr(bc.broadcaster, "auto", auto_trader.AutoTrader())
     live = {"on": False}
-    monkeypatch.setattr(predictions.broadcaster, "live_status", lambda: {**live, "available": True, "reasons": []})
+    monkeypatch.setattr(bc.broadcaster, "live_status", lambda: {**live, "available": True, "reasons": []})
     client = local_client(monkeypatch, PaperTrader())
     on = client.post("/api/predictions/trading/auto", json={"on": True}).json()
     assert on["on"] is True and on["mode"] == "paper"
@@ -241,11 +241,11 @@ def test_switched_on_it_trades_paper_or_live_as_the_live_switch_is(monkeypatch) 
 
 def test_the_settings_are_saved_and_checked(monkeypatch) -> None:
     from tests.test_order_store import local_client
-    from app.paper_trading import PaperTrader
+    from trading.paper_trading import PaperTrader
 
     saved: list = []
-    monkeypatch.setattr(predictions.broadcaster, "auto", auto_trader.AutoTrader())
-    monkeypatch.setattr(predictions.broadcaster, "games", lambda: [
+    monkeypatch.setattr(bc.broadcaster, "auto", auto_trader.AutoTrader())
+    monkeypatch.setattr(bc.broadcaster, "games", lambda: [
         {"symbol": "Cowboys win", "id": "KXNFLGAME-G", "title": "DAL@SEA", "volume": 900, "fees": {"Kalshi": 0.07, "Polymarket": 0.0}}])
     monkeypatch.setattr(auto_trader, "save", saved.append)
     client = local_client(monkeypatch, PaperTrader())
@@ -256,9 +256,9 @@ def test_the_settings_are_saved_and_checked(monkeypatch) -> None:
 
 
 def test_the_platforms_positions_are_matched_to_the_markets(monkeypatch) -> None:
-    source = predictions.GameBroadcaster()
-    monkeypatch.setattr(predictions, "kalshi_key", lambda: object())
-    monkeypatch.setattr(predictions.polymarket_us, "key", lambda: object())
+    source = bc.GameBroadcaster()
+    monkeypatch.setattr(common, "kalshi_key", lambda: object())
+    monkeypatch.setattr(polymarket_us, "key", lambda: object())
     reads = {"Kalshi": {"KX-COWBOYS": 10.0, "KX-OTHER": 3.0}, "Polymarket": {"pm-dal-sea": -10.0}}
     calls = iter(["Kalshi", "Polymarket"])
 
@@ -276,9 +276,9 @@ def test_the_platforms_positions_are_matched_to_the_markets(monkeypatch) -> None
 
 
 def test_a_platform_without_a_key_says_so(monkeypatch) -> None:
-    source = predictions.GameBroadcaster()
-    monkeypatch.setattr(predictions, "kalshi_key", lambda: None)
-    monkeypatch.setattr(predictions.polymarket_us, "key", lambda: None)
+    source = bc.GameBroadcaster()
+    monkeypatch.setattr(common, "kalshi_key", lambda: None)
+    monkeypatch.setattr(polymarket_us, "key", lambda: None)
     result = asyncio.run(source.exchange_positions())
     assert result["errors"] == {"Kalshi": "No API key set up", "Polymarket": "No API key set up"} and result["positions"] == {}
 

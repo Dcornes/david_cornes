@@ -26,6 +26,8 @@ fastapi dev app/main.py
 
 API runs at http://localhost:8000 — interactive docs at http://localhost:8000/docs.
 
+The prediction markets page and the trading screen run on the `trading` package (`trading/`: Kalshi and Polymarket prices, paper and live orders, resting orders, the auto trader and latency), which `requirements-dev.txt` installs too, with `../prediction_markets` and `../market_compare`. It runs inside this server and uses its database, sign-in, streaming and rate limits (`app.db`, `app.auth`, `app.streaming`, `app.rate_limits`); the trading tables' migrations stay in `backend/migrations`. Its tests run from `trading/` with the backend's virtualenv: `..\backend\.venv\Scripts\python -m pytest`.
+
 ### Project pages
 
 Each page has its own setting. Anything other than these values (or no setting) leaves a page off: its link is hidden and its address goes home.

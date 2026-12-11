@@ -23,9 +23,9 @@ settlement and what's left is the sell price minus the buy price, less fees. Eac
 paper account: a starting balance, cash after each leg (selling YES you don't hold buys NO at
 1 - price), fees paid, and the contracts held (YES above zero, NO below).
 
-Orders and fills are kept in memory, and saved to the database (app/order_store.py), which they're
+Orders and fills are kept in memory, and saved to the database (trading/order_store.py), which they're
 read back from when the server starts (see restore). An order placed with live trading on is a
-live order: each of its fills also sends both legs to the platforms (app/live_orders.py). Only on a
+live order: each of its fills also sends both legs to the platforms (trading/live_orders.py). Only on a
 local server: never on Render, where anyone could place orders.
 """
 
@@ -294,7 +294,7 @@ class Order:
     clip: float | None = None
     waiting: bool = False  # a live clip has filled: the next waits for its legs to be confirmed
     unconfirmed: int = 0  # live fills of it whose legs haven't been answered yet
-    auto: bool = False  # placed by the auto trader (app/auto_trader.py)
+    auto: bool = False  # placed by the auto trader (trading/auto_trader.py)
     delay_ms: int | None = None  # a paper order the page held back this long first, simulating latency
 
     def working(self) -> float:
@@ -624,7 +624,7 @@ class PaperTrader:
     def rest_fill(self, order: Order, polymarket_action: str, polymarket_price: float, kalshi_price: float,
                   quantity: float, rates: dict, hedged: float | None = None, polymarket_order_id: str | None = None,
                   depth: dict | None = None) -> dict:
-        """A resting Polymarket order's fill (app/resting.py) and its Kalshi hedge, recorded as a
+        """A resting Polymarket order's fill (trading/resting.py) and its Kalshi hedge, recorded as a
         fill of `order` (a spread order made for it, marked filled here). Polymarket's leg is a
         maker's: no fee. Live: Polymarket's leg has filled and Kalshi's is "sending" until its hedge
         is answered (hedge_answered). Paper: `hedged` contracts of the hedge filled at kalshi_price

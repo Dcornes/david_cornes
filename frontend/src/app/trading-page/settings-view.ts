@@ -1,13 +1,13 @@
 import { Component, input, output, signal } from '@angular/core';
 import { PaperState, RestingState, TradingOptions } from '../predictions-page/paper';
 
-/** The server's limits (backend/app/auto_trader.py MAX_DELAY_MS, live_orders.py MAX_CUSHION_CENTS). */
+/** The server's limits (trading/trading/auto_trader.py MAX_DELAY_MS, live_orders.py MAX_CUSHION_CENTS). */
 export const MAX_LATENCY_MS = 5000;
 export const MAX_CUSHION_CENTS = 10;
-/** backend/app/auto_trader.py MAX_GUARD_CENTS and MAX_FAST_SECONDS. */
+/** trading/trading/auto_trader.py MAX_GUARD_CENTS and MAX_FAST_SECONDS. */
 export const MAX_GUARD_CENTS = 50;
 export const MAX_FAST_SECONDS = 10;
-/** backend/app/auto_trader.py MAX_UNHEDGED_CAP, MAX_TOP, MAX_REST_MS and MAX_SETTLE_STOP_SECONDS. */
+/** trading/trading/auto_trader.py MAX_UNHEDGED_CAP, MAX_TOP, MAX_REST_MS and MAX_SETTLE_STOP_SECONDS. */
 export const MAX_UNHEDGED_CAP = 100;
 export const MAX_REST_MARKETS = 100;
 export const MAX_REST_MS = 60_000;

@@ -34,7 +34,7 @@ worst_hedge_cents worse. A hedge that doesn't fill in full leaves contracts unhe
 gets no more resting orders, and once more than unhedged_cap contracts are unhedged the auto
 trader stops (which pulls every order).
 
-The class holds the state and decides; the caller (predictions.GameBroadcaster) does the sending
+The class holds the state and decides; the caller (GameBroadcaster, in trading/resting_orders.py) does the sending
 through the callbacks given to it.
 """
 

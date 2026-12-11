@@ -1,8 +1,9 @@
+import asyncio
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app import auto_trader, live_orders, order_store, predictions
-from app.paper_trading import PaperTrader
+from trading import auto_trader, broadcaster as bc, common, live_orders, order_store, routes
+from trading.paper_trading import PaperTrader
 
 
 def snapshot(kalshi: tuple, polymarket: tuple) -> dict:
@@ -31,9 +32,9 @@ def test_orders_take_their_id_from_the_database_and_are_saved(monkeypatch) -> No
     monkeypatch.setattr(order_store, "order_ids", lambda count: [1007] * count)
     monkeypatch.setattr(order_store, "save", lambda orders, fills=(), instruments=None: saved.append(
         ([(o.id, o.status) for o in orders], len(fills))))
-    monkeypatch.setattr(predictions.broadcaster, "paper", PaperTrader())
+    monkeypatch.setattr(bc.broadcaster, "paper", PaperTrader())
     local = FastAPI()
-    local.include_router(predictions.router)
+    local.include_router(routes.router)
     client = TestClient(local)
     body = {"symbol": "Cowboys win", "book": "Kalshi-Polymarket", "side": "buy", "price": -0.1, "quantity": 5}
     assert client.post("/api/predictions/paper/orders", json=body).json()["placed"] == 1007
@@ -50,7 +51,7 @@ def test_an_order_is_refused_when_the_database_cant_give_an_id(monkeypatch) -> N
     monkeypatch.setattr(order_store, "next_order_ids", broken)
     monkeypatch.setattr(order_store, "_ids", [])
     local = FastAPI()
-    local.include_router(predictions.router)
+    local.include_router(routes.router)
     body = {"symbol": "Cowboys win", "book": "Kalshi-Polymarket", "side": "buy", "price": -0.1, "quantity": 5}
     assert TestClient(local).post("/api/predictions/paper/orders", json=body).status_code == 503
 
@@ -94,9 +95,9 @@ def test_saved_orders_and_fills_read_back_as_they_were() -> None:
 
 def local_client(monkeypatch, trader: PaperTrader) -> TestClient:
     monkeypatch.delenv("RENDER", raising=False)
-    monkeypatch.setattr(predictions.broadcaster, "paper", trader)
+    monkeypatch.setattr(bc.broadcaster, "paper", trader)
     local = FastAPI()
-    local.include_router(predictions.router)
+    local.include_router(routes.router)
     return TestClient(local)
 
 
@@ -123,8 +124,8 @@ def test_live_trading_cant_be_turned_on_while_polymarket_isnt_set_up(monkeypatch
 
 def test_a_live_order_must_fit_both_accounts(monkeypatch) -> None:
     monkeypatch.setattr(order_store, "order_ids", lambda count: [9] * count)
-    monkeypatch.setattr(predictions.broadcaster, "live_status", lambda: {"on": True, "available": True, "reasons": []})
-    monkeypatch.setattr(predictions.broadcaster, "exchange_balances", {
+    monkeypatch.setattr(bc.broadcaster, "live_status", lambda: {"on": True, "available": True, "reasons": []})
+    monkeypatch.setattr(bc.broadcaster, "exchange_balances", {
         "Kalshi": {"available": 50.0}, "Polymarket": {"available": 0.0}})
     body = {"symbol": "Cowboys win", "book": "Kalshi-Polymarket", "side": "buy", "price": -0.1, "quantity": 5}
     response = local_client(monkeypatch, PaperTrader()).post("/api/predictions/paper/orders", json=body)
@@ -173,18 +174,18 @@ def test_the_orders_on_show_are_cancelled_together_in_one_save(monkeypatch) -> N
 def test_paper_latency_waits_after_noting_the_price_the_order_was_sent_at(monkeypatch) -> None:
     monkeypatch.setattr(order_store, "order_ids", lambda count: [11] * count)
     monkeypatch.setattr(order_store, "save", lambda orders, fills=(), instruments=None: None)
-    monkeypatch.setattr(predictions.broadcaster, "latest", {"Cowboys win": snapshot((0.29, 100, 0.30, 100), (0.28, 100, 0.29, 100))})
-    monkeypatch.setattr(predictions.broadcaster, "match", lambda symbol, latest: None)
-    monkeypatch.setattr(predictions.broadcaster, "options", predictions.auto_trader.Options(True, 300))
-    real_sleep, waited = predictions.asyncio.sleep, []
+    monkeypatch.setattr(bc.broadcaster, "latest", {"Cowboys win": snapshot((0.29, 100, 0.30, 100), (0.28, 100, 0.29, 100))})
+    monkeypatch.setattr(bc.broadcaster, "match", lambda symbol, latest: None)
+    monkeypatch.setattr(bc.broadcaster, "options", auto_trader.Options(True, 300))
+    real_sleep, waited = asyncio.sleep, []
 
     async def sleep(seconds):
         if seconds:  # the latency: the book moves while the order is on its way
             waited.append(seconds)
-            predictions.broadcaster.latest["Cowboys win"] = snapshot((0.35, 100, 0.36, 100), (0.28, 100, 0.29, 100))
+            bc.broadcaster.latest["Cowboys win"] = snapshot((0.35, 100, 0.36, 100), (0.28, 100, 0.29, 100))
         await real_sleep(0)
 
-    monkeypatch.setattr(predictions.asyncio, "sleep", sleep)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
     trader = PaperTrader()
     body = {"symbol": "Cowboys win", "book": "Kalshi-Polymarket", "side": "buy", "price": -0.1, "quantity": 5}
     assert local_client(monkeypatch, trader).post("/api/predictions/paper/orders", json=body).status_code == 200
@@ -195,8 +196,8 @@ def test_paper_latency_waits_after_noting_the_price_the_order_was_sent_at(monkey
 
 def test_the_settings_tab_sets_checks_and_saves_its_options(monkeypatch) -> None:
     saved: list = []
-    monkeypatch.setattr(predictions.auto_trader, "save_options", saved.append)
-    monkeypatch.setattr(predictions.broadcaster, "options", predictions.auto_trader.Options())
+    monkeypatch.setattr(auto_trader, "save_options", saved.append)
+    monkeypatch.setattr(bc.broadcaster, "options", auto_trader.Options())
     monkeypatch.setattr(live_orders, "CUSHION_SETTING", None)
     monkeypatch.setattr(live_orders, "MARKET_HEDGE", False)
     monkeypatch.setattr(live_orders, "MARKET_HEDGE_CENTS", None)
@@ -212,7 +213,7 @@ def test_the_settings_tab_sets_checks_and_saves_its_options(monkeypatch) -> None
                        "market_hedge_cents": None,
                        "instrument_groups": ["football", "basketball", "soccer", "btc_daily", "btc_hourly", "btc_15m"],
                        "rest_hold_cents": None}
-    assert saved == [predictions.auto_trader.Options(True, 400, 1.0)] and live_orders.cushion() == 0.01
+    assert saved == [auto_trader.Options(True, 400, 1.0)] and live_orders.cushion() == 0.01
     body["market_hedge"] = True
     assert client.put("/api/predictions/trading/options", json=body).json()["options"]["market_hedge"] is True
     assert live_orders.MARKET_HEDGE is True
@@ -220,7 +221,7 @@ def test_the_settings_tab_sets_checks_and_saves_its_options(monkeypatch) -> None
     assert client.put("/api/predictions/trading/options", json=body).json()["options"]["market_hedge_cents"] == 4.0
     assert live_orders.MARKET_HEDGE_CENTS == 4.0
     assert client.put("/api/predictions/trading/options", json={**body, "market_hedge_cents": 120}).status_code == 422
-    assert predictions.broadcaster.options.delay(live=False) == 400 and predictions.broadcaster.options.delay(live=True) == 0
+    assert bc.broadcaster.options.delay(live=False) == 400 and bc.broadcaster.options.delay(live=True) == 0
     for bad in ({"paper_delay_ms": 70_000}, {"cushion_cents": 11}, {"cushion_cents": -1}, {"order_type": "fok"},
                 {"rest_edge_cents": -1}, {"worst_hedge_cents": 51}, {"unhedged_cap": 1.5}, {"rest_markets": 0},
                 {"min_rest_ms": -5}, {"settle_stop_seconds": 4000}, {"instrument_groups": ["hockey"]}, {"rest_hold_cents": -1}):
@@ -232,17 +233,17 @@ def test_the_settings_tab_sets_checks_and_saves_its_options(monkeypatch) -> None
 def test_turning_live_trading_on_switches_the_paper_latency_off(monkeypatch) -> None:
     saved: list = []
     monkeypatch.setattr(live_orders, "blockers", lambda key: [])
-    monkeypatch.setattr(predictions, "kalshi_key", lambda: None)
+    monkeypatch.setattr(common, "kalshi_key", lambda: None)
     monkeypatch.setattr(auto_trader, "save_options", saved.append)
-    monkeypatch.setattr(predictions.broadcaster, "options", auto_trader.Options(paper_delay_on=True, paper_delay_ms=300))
-    monkeypatch.setattr(predictions.broadcaster, "live_on", False)
+    monkeypatch.setattr(bc.broadcaster, "options", auto_trader.Options(paper_delay_on=True, paper_delay_ms=300))
+    monkeypatch.setattr(bc.broadcaster, "live_on", False)
 
     async def no_refresh(**kwargs) -> None:
         return None
-    monkeypatch.setattr(predictions.broadcaster, "refresh_balances", no_refresh)
+    monkeypatch.setattr(bc.broadcaster, "refresh_balances", no_refresh)
     response = local_client(monkeypatch, PaperTrader()).post("/api/predictions/live", json={"on": True})
     assert response.status_code == 200
-    assert predictions.broadcaster.options.paper_delay_on is False and predictions.broadcaster.options.paper_delay_ms == 300
+    assert bc.broadcaster.options.paper_delay_on is False and bc.broadcaster.options.paper_delay_ms == 300
     assert [o.paper_delay_on for o in saved] == [False]
 
 
@@ -261,7 +262,7 @@ def test_a_live_legs_market_hedge_is_saved_and_read_back() -> None:
 
 
 def test_the_auto_trader_trades_only_markets_in_the_instrument_groups_on(monkeypatch) -> None:
-    from app import auto_trader
+    from trading import auto_trader
     markets = [
         {"symbol": "DAL@SEA DAL", "group": "KXNFLGAME-26DEC11DALSEA", "kind": "Winner", "volume": 50},
         {"symbol": "DAL@SEA SEA -6.5", "group": "KXNFLGAME-26DEC11DALSEA", "kind": "Spreads", "volume": 40},
@@ -274,7 +275,7 @@ def test_the_auto_trader_trades_only_markets_in_the_instrument_groups_on(monkeyp
     assert [auto_trader.instrument_group(m) for m in markets] == ["football", "football", "basketball", "btc_daily", "btc_hourly", "btc_15m", "soccer"]
     for m in markets:
         m["fees"] = {"Kalshi": 0.07, "Polymarket": 0.0}
-    source = predictions.broadcaster
+    source = bc.broadcaster
     monkeypatch.setattr(source, "auto", auto_trader.AutoTrader())
     monkeypatch.setattr(source, "options", auto_trader.Options(instrument_groups=["basketball", "btc_15m"]))
     monkeypatch.setattr(source, "publish_paper", lambda: None)
@@ -284,11 +285,11 @@ def test_the_auto_trader_trades_only_markets_in_the_instrument_groups_on(monkeyp
 
 
 def test_the_background_pick_of_the_auto_traders_markets_keeps_to_the_groups_on(monkeypatch) -> None:
-    from app import auto_trader
+    from trading import auto_trader
     fees = {"Kalshi": 0.07, "Polymarket": 0.0}
     markets = [{"symbol": "DAL@SEA DAL", "group": "KXNFLGAME-X", "kind": "Winner", "volume": 900, "fees": fees},
                {"symbol": "BTC up 15m 5:15PM ET Dec 11", "group": "BTC", "kind": "15 min · 5:15PM ET Dec 11", "volume": 1, "fees": fees}]
-    source = predictions.broadcaster
+    source = bc.broadcaster
     monkeypatch.setattr(source, "auto", auto_trader.AutoTrader())
     monkeypatch.setattr(source, "options", auto_trader.Options(instrument_groups=["btc_15m"]))
     monkeypatch.setattr(source, "tradeable", lambda: markets)
@@ -296,4 +297,4 @@ def test_the_background_pick_of_the_auto_traders_markets_keeps_to_the_groups_on(
     assert source.pick_auto_markets(markets) and source.auto.selected == ["BTC up 15m 5:15PM ET Dec 11"]
     assert not source.pick_auto_markets(markets)  # the same again: unchanged
     import inspect  # every pick goes through it: no call to AutoTrader.select of its own
-    assert "self.auto.select(self.tradeable())" not in inspect.getsource(predictions.GameBroadcaster.watch_order_extras)
+    assert "self.auto.select(self.tradeable())" not in inspect.getsource(bc.GameBroadcaster.watch_order_extras)

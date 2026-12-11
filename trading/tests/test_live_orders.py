@@ -9,7 +9,7 @@ from cryptography.hazmat.primitives.asymmetric import ed25519
 from cryptography.hazmat.primitives import serialization
 from prediction_markets import kalshi_ws
 
-from app import live_orders
+from trading import live_orders
 
 
 def key() -> kalshi_ws.KalshiKey:

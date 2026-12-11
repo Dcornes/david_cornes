@@ -32,7 +32,10 @@ COPY lifts/lift_vertical /lifts/lift_vertical
 # The prediction markets page uses prediction_markets (Kalshi and Polymarket prices).
 COPY prediction_markets/pyproject.toml /prediction_markets/pyproject.toml
 COPY prediction_markets/prediction_markets /prediction_markets/prediction_markets
-RUN pip install --no-cache-dir -r requirements.txt /market_compare /collector /snow /lifts /prediction_markets
+# The prediction markets page and the trading screen run on trading (prices, orders, the auto trader).
+COPY trading/pyproject.toml /trading/pyproject.toml
+COPY trading/trading /trading/trading
+RUN pip install --no-cache-dir -r requirements.txt /market_compare /collector /snow /lifts /prediction_markets /trading
 
 COPY backend/app ./app
 # Database migrations (Alembic), applied when the server starts.

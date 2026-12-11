@@ -8,7 +8,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 
-from app import polymarket_us
+from trading import polymarket_us
 
 
 def key() -> tuple[polymarket_us.PolymarketUSKey, ed25519.Ed25519PublicKey]:

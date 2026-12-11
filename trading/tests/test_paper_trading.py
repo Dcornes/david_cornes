@@ -2,8 +2,8 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app import paper_trading, predictions
-from app.paper_trading import Order, PaperTrader, spread_book
+from trading import broadcaster as bc, paper_trading, routes
+from trading.paper_trading import Order, PaperTrader, spread_book
 
 
 def snapshot(kalshi: tuple, polymarket: tuple, symbol: str = "Cowboys win") -> dict:
@@ -112,9 +112,9 @@ def test_bad_orders_are_refused() -> None:
 def test_the_api_places_and_cancels_only_on_a_local_server(monkeypatch) -> None:
     monkeypatch.delenv("RENDER", raising=False)
     local = FastAPI()
-    local.include_router(predictions.router)
+    local.include_router(routes.router)
     client = TestClient(local)
-    monkeypatch.setattr(predictions.broadcaster, "paper", PaperTrader())
+    monkeypatch.setattr(bc.broadcaster, "paper", PaperTrader())
     body = {"symbol": "Cowboys win", "book": "Kalshi-Polymarket", "side": "buy", "price": -0.1, "quantity": 5}
     placed = client.post("/api/predictions/paper/orders", json=body)
     assert placed.status_code == 200 and placed.json()["orders"][0]["status"] == "open"
@@ -236,16 +236,16 @@ def test_money_added_or_taken_out_moves_the_balance_but_not_the_profit():
 def test_the_api_places_a_batch_of_orders_all_or_none(monkeypatch) -> None:
     monkeypatch.delenv("RENDER", raising=False)
     local = FastAPI()
-    local.include_router(predictions.router)
+    local.include_router(routes.router)
     client = TestClient(local)
-    monkeypatch.setattr(predictions.broadcaster, "paper", PaperTrader())
+    monkeypatch.setattr(bc.broadcaster, "paper", PaperTrader())
     order = {"symbol": "Cowboys win", "book": "Kalshi-Polymarket", "side": "buy", "quantity": 10}
     batch = [{**order, "price": -p / 100} for p in range(10, 21)]  # 10 lots from -10¢ to -20¢
     placed = client.post("/api/predictions/paper/orders/batch", json={"orders": batch})
     assert placed.status_code == 200 and len(placed.json()["placed"]) == 11
     assert sorted(o["price"] for o in placed.json()["orders"]) == sorted(-p / 100 for p in range(10, 21))
     bad = client.post("/api/predictions/paper/orders/batch", json={"orders": [batch[0], {**batch[1], "price": -2}]})
-    assert bad.status_code == 422 and len(predictions.broadcaster.paper.open_orders()) == 11  # none of them placed
+    assert bad.status_code == 422 and len(bc.broadcaster.paper.open_orders()) == 11  # none of them placed
     assert client.post("/api/predictions/paper/orders/batch", json={"orders": []}).status_code == 422
 
 
@@ -367,12 +367,12 @@ def test_a_reset_forgets_the_settlements() -> None:
 def test_held_markets_that_kalshi_has_finalized_are_settled(monkeypatch) -> None:
     import asyncio
     import httpx
-    from app import order_store
+    from trading import order_store
     trader = PaperTrader()
     for symbol, ticker in (("Cowboys win", "KX-DAL"), ("Lakers win", "KX-LAL"), ("Bears win", "KX-CHI")):
         trader.place(symbol, "Kalshi-Polymarket", "buy", -0.10, 100, ticker=ticker)
         trader.match(snapshot((0.20, 300, 0.22, 60), (0.33, 25, 0.34, 40), symbol))
-    source = predictions.GameBroadcaster()
+    source = bc.GameBroadcaster()
     source.paper = trader
     monkeypatch.setattr(source, "publish_paper", lambda: None)
     saved: list = []
@@ -397,7 +397,7 @@ def test_a_live_order_keeps_no_simulated_delay() -> None:
 
 
 def test_a_live_fill_counts_only_what_both_platforms_filled() -> None:
-    from app.paper_trading import actual
+    from trading.paper_trading import actual
     leg = lambda platform, action, status, quantity, fee: {"platform": platform, "action": action, "price": 0.5,
                                                           "fee": fee, "status": status, "quantity": quantity}
     fill = {"live": True, "quantity": 10.0, "gross_pnl": 0.5, "fees": 0.4, "net_pnl": 0.1,
@@ -416,7 +416,7 @@ def test_a_live_fill_counts_only_what_both_platforms_filled() -> None:
 
 def test_a_live_fills_pnl_is_what_the_legs_really_filled_at() -> None:
     """The paper book matched at a 5¢ spread, but the live legs filled at 34¢ both ways: no profit, fees lost."""
-    from app.paper_trading import actual
+    from trading.paper_trading import actual
     fill = {"live": True, "quantity": 1.0, "gross_pnl": 0.08, "fees": 0.0258, "net_pnl": 0.0542, "legs": [
         {"platform": "Kalshi", "action": "sell", "price": 0.34, "fee": 0.0158, "status": "filled", "quantity": 1.0},
         {"platform": "Polymarket", "action": "buy", "price": 0.34, "fee": 0.02, "status": "filled", "quantity": 1.0}]}

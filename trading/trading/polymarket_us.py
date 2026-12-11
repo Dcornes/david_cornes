@@ -34,7 +34,7 @@ PRIVATE_PATH = "/v1/ws/private"
 BALANCES_PATH = "/v1/account/balances"
 SUBSCRIBE = {"subscribe": {"requestId": "balance", "subscriptionType": "SUBSCRIPTION_TYPE_ACCOUNT_BALANCE"}}
 # The account's orders, every market (marketSlugs left out): each execution (a fill, a cancel...) as
-# it happens, for resting orders (app/resting.py)
+# it happens, for resting orders (trading/resting.py)
 SUBSCRIBE_ORDERS = {"subscribe": {"requestId": "orders", "subscriptionType": "SUBSCRIPTION_TYPE_ORDER"}}
 RECONNECT_SECONDS = (1, 60)
 TIMEOUT = 10

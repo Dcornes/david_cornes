@@ -1,0 +1,256 @@
+"""The broadcaster's auto trader: picking its markets, checking each price change against its rules
+(trading/auto_trader.py) and sending its orders.
+"""
+
+import asyncio
+import logging
+import time
+from datetime import datetime, timezone
+
+from prediction_markets import extras
+
+from trading import auto_trader, latency, live_orders, order_store, paper_trading
+from trading.common import MATCH_DEPTH, PLATFORMS
+
+log = logging.getLogger(__name__)
+
+class AutoExecution:
+    """The auto trader: its markets, its checks on each price change (trading/auto_trader.py) and its orders.
+    Mixed into GameBroadcaster (trading/broadcaster.py), whose __init__ sets what it uses."""
+
+    def auto_go(self, symbol: str, snapshot: dict) -> None:
+        """The auto trader's turn on new prices, by the settings tab's order type: take both
+        platforms at once (auto_trade), or keep resting orders on Polymarket (rest_trade)."""
+        if self.options.order_type == "rest":
+            self.rest_trade(symbol, snapshot)
+        else:
+            self.auto_trade(symbol, snapshot)
+
+    def auto_trade(self, symbol: str, snapshot: dict) -> None:
+        """If the auto trader may trade this market and its K − P book is past breakeven plus the
+        edge: place an order (paper or live, its mode) for its quantity at that threshold, fill it
+        against the books at once, and cancel whatever didn't fill. A live trade's market then
+        waits for the platforms' answers (auto_answered) before it can trade again."""
+        auto = self.auto
+        if not auto.armed(symbol) or symbol in self._auto_waiting:
+            return
+        with latency.Timer("check", auto.mode):
+            checked = self.auto_check(symbol, snapshot)
+        if checked is None:
+            return
+        side, price, quantity, live = checked
+        arrival = paper_trading.touch(snapshot, auto_trader.BOOK, side)  # the price it was sent at
+        delay = self.options.delay(live)
+        if not delay:
+            self.auto_execute(symbol, snapshot, side, price, quantity, live, arrival)
+            return
+        activity = auto.note(symbol)
+        self._auto_waiting.add(symbol)  # paper latency: it reaches the book later, and tries the prices then
+        activity.note = f"{'Buying' if side == 'buy' else 'Selling'} at {price:+.4g}: on its way ({delay} ms)"
+        self.publish_paper()
+        task = asyncio.get_running_loop().create_task(self.auto_after(symbol, side, price, quantity, arrival, delay))
+        self._delayed.add(task)
+        task.add_done_callback(self._delayed.discard)
+
+    def auto_check(self, symbol: str, snapshot: dict) -> tuple[str, float, float, bool] | None:
+        """The auto trader's pre-trade check: whether the prices are past its threshold and both
+        legs fit the balances. (side, price, quantity, live) to trade, or None."""
+        auto = self.auto
+        details: dict = {}
+        decision = auto_trader.decide(auto.settings, snapshot, self.depth(symbol, MATCH_DEPTH), self.fee_rates(symbol), details)
+        if decision is None:
+            return
+        side, price = decision
+        risky = auto_trader.too_risky(self.options, self.moves, symbol, details.get("past", 0.0), PLATFORMS)
+        if risky:
+            activity = auto.note(symbol)
+            if activity.note != risky:
+                activity.note = risky
+                activity.skipped += 1
+                log.info("Auto trader, %s: %s", symbol, risky)
+                self.publish_paper()
+            return None
+        live = auto.mode == "live"
+        if live and not self.live_status()["on"]:
+            auto.stop("Live trading is off")  # never carries on as paper
+            self.publish_paper()
+            return
+        quantity = auto.settings.quantity
+        activity = auto.note(symbol)
+        for platform in PLATFORMS:  # both legs must fit: up to $1 a contract on each platform
+            available = self.available(platform, live)
+            if available is None or available < quantity:
+                note = (f"{platform}'s balance isn't known" if available is None
+                        else f"Not enough on {platform}{'' if live else ' (paper)'}: {available:.2f} for {quantity} contracts")
+                if activity.note != note:
+                    activity.note = note
+                    self.publish_paper()
+                return None
+        return side, price, quantity, live
+
+    async def auto_after(self, symbol: str, side: str, price: float, quantity: float, arrival: float | None,
+                         delay: int) -> None:
+        """A paper auto trade with simulated latency: after the wait, try the book as it is then
+        (unless the auto trader was switched off or to live meanwhile)."""
+        try:
+            await asyncio.sleep(delay / 1000)
+        finally:
+            self._auto_waiting.discard(symbol)
+        snapshot = self.latest.get(symbol)
+        if not self.auto.on or self.auto.mode != "paper" or snapshot is None:
+            self.auto.note(symbol).note = "Not sent: the auto trader stopped while it was on its way"
+            self.publish_paper()
+            return
+        self.auto_execute(symbol, snapshot, side, price, quantity, False, arrival, delay)
+
+    def auto_execute(self, symbol: str, snapshot: dict, side: str, price: float, quantity: float, live: bool,
+                     arrival: float | None, delay: int = 0) -> None:
+        """Place the auto trader's order, fill it against the books at once, and cancel whatever
+        didn't fill."""
+        auto = self.auto
+        activity = auto.note(symbol)
+        if live and auto.over_limit():  # a runaway loop is stopped, not left to send (Knight Capital)
+            self.publish_paper()
+            return
+        try:
+            order_id = order_store.order_ids(1)[0]
+        except Exception:
+            log.exception("Couldn't get a client order id for the auto trader")
+            auto.stop("Couldn't get an order id from the database")
+            self.publish_paper()
+            return
+        ticker = self.instruments().get(symbol, {}).get("Kalshi")
+        order = self.paper.place(symbol, auto_trader.BOOK, side, price, quantity, order_id, live=live, ticker=ticker,
+                                 arrival=arrival, auto=True, delay_ms=delay or None)
+        if live:
+            auto.pending[symbol] = order.id
+        else:
+            auto.paper_at[symbol] = time.monotonic()
+        order_store.save([order])
+        fills = [f for f in self.match(symbol, snapshot) if f["order_id"] == order.id]
+        if self.paper.cancel(order.id, reason="auto: rest not there"):  # nothing rests
+            order_store.save([order])
+        activity.last_at = auto_trader.now()
+        for fill in fills:
+            if not live:  # a live fill counts once both platforms have answered (auto_answered)
+                auto.tally(fill)
+        if fills:
+            activity.trades += 1
+            filled = sum(f["quantity"] for f in fills)
+            activity.note = f"{'Bought' if side == 'buy' else 'Sold'} {filled:g} at {price:+.4g}"
+            if live:
+                auto.unanswered[order.id] = len(fills)
+                activity.note += ": waiting for both platforms"
+        else:  # the prices moved before it got there
+            auto.pending.pop(symbol, None)
+            activity.note = "Prices moved before it traded"
+        self.publish_paper()
+
+    def available(self, platform: str, live: bool) -> float | None:
+        """A platform's money free for new orders: the real account's (live), or the paper
+        account's cash less what its open paper orders hold ($1 a contract still to fill)."""
+        if live:
+            return (self.exchange_balances.get(platform) or {}).get("available")
+        account = self.paper.accounts.get(platform)
+        if account is None:
+            return None
+        held = sum(o.working() for o in self.paper.open_orders() if not o.live)
+        return account.cash - held
+
+    def auto_answered(self, fill: dict) -> None:
+        """Both platforms answered one of an auto trade's live fills. Once all of them have, the
+        market may trade again (now, if the prices are still there). A leg that didn't fill in full
+        stops the auto trader, so it never trades on a broken hedge."""
+        order_id = fill["order_id"]
+        if order_id not in self.auto.unanswered:
+            return
+        symbol = fill["symbol"]
+        activity = self.auto.note(symbol)
+        self.auto.tally(paper_trading.actual(fill))  # only what both platforms filled
+        missed = [leg for leg in fill["legs"] if leg.get("status") != "filled"]
+        if missed:
+            leg = missed[0]
+            self.auto.stop(f"{symbol}: the {leg['platform']} leg was {leg.get('status') or 'not answered'}"
+                           f"{' (' + leg['message'] + ')' if leg.get('message') else ''}; check both accounts")
+            activity.note = f"{leg['platform']} leg {leg.get('status')}: auto trader stopped"
+        self.auto.unanswered[order_id] -= 1
+        if self.auto.unanswered[order_id] > 0:
+            return
+        del self.auto.unanswered[order_id]
+        if self.auto.pending.get(symbol) == order_id:
+            del self.auto.pending[symbol]
+        if not missed:
+            activity.note = "Traded: both platforms filled"
+        latest = self.latest.get(symbol)
+        if latest and self.auto.on:
+            self.auto_trade(symbol, latest)  # again, if the prices are still there
+
+    async def restore_auto(self) -> None:
+        """Read back the auto trader's saved settings and its trades' P/L (it stays off until
+        switched on)."""
+        try:
+            settings, tallies = await asyncio.to_thread(auto_trader.load)
+        except Exception:
+            log.exception("Couldn't read back the auto trader's settings")
+            return
+        if settings:
+            self.auto.settings = settings
+        self.auto.tallies = tallies
+        try:
+            self.set_options(await asyncio.to_thread(auto_trader.load_options))
+        except Exception:
+            log.exception("Couldn't read back the settings tab's settings")
+
+    def set_options(self, options: auto_trader.Options) -> None:
+        if (options.order_type != self.options.order_type or options.rest_edge_cents != self.options.rest_edge_cents
+                or options.rest_hold_cents != self.options.rest_hold_cents):
+            self.rester.pull_all("the order type or edge changed")
+        groups_changed = options.instrument_groups != self.options.instrument_groups
+        self.options = options
+        if groups_changed:
+            self.auto_select()  # its markets: only those in the groups now on
+        live_orders.CUSHION_SETTING = options.cushion_cents
+        live_orders.MARKET_HEDGE = options.market_hedge
+        live_orders.MARKET_HEDGE_CENTS = options.market_hedge_cents
+
+    def tradeable(self) -> list[dict]:
+        """The markets the auto trader can trade: those in the trading screen's market picker (the
+        games on show, every game's extra markets listed, and Bitcoin's), not finished, with their
+        Kalshi volume and when each starts (a game) or settles (Bitcoin's)."""
+        games = [{"symbol": g["symbol"], "title": g.get("title", ""), "group": g.get("id"), "kind": "Winner",
+                  "fees": g.get("fees") or {}, "volume": g.get("volume") or 0, "start": g.get("start")} for g in self.games()]
+        seen = {g["symbol"] for g in games}
+        now = datetime.now(timezone.utc).isoformat()
+        extras_listed = [{"symbol": p.symbol, "title": p.title, "group": p.group, "kind": p.kind,
+                          "fees": {"Kalshi": p.kalshi_rate, "Polymarket": p.polymarket_rate}, "volume": p.volume,
+                          "start": p.start}
+                         for p in self.known_pairs.values()
+                         if not p.expired and p.symbol not in seen
+                         # Bitcoin's hourly markets: only those still to settle
+                         and not (p.group == extras.BTC_GROUP and (p.start or "") <= now)]
+        return games + sorted(extras_listed, key=lambda m: (m["group"] or "", m["kind"] or "", m["symbol"]))
+
+    def auto_select(self, markets: list[dict] | None = None, trade: bool = True) -> None:
+        """Pick the auto trader's markets again (from `markets`, else the tradeable ones), stream
+        them, and (`trade`) trade any past their threshold."""
+        changed = self.pick_auto_markets(self.tradeable() if markets is None else markets)
+        for symbol in self.auto.selected:
+            pair = self.known_pairs.get(symbol)
+            if pair is not None and symbol not in self.extras:
+                self.watch(pair)
+            latest = self.latest.get(symbol)
+            if trade and latest and self.auto.on:
+                self.auto_go(symbol, latest)
+        if changed:
+            self.publish_paper()  # screens show which markets it trades
+
+    def pick_auto_markets(self, markets: list[dict]) -> bool:
+        """The one place the auto trader's markets are picked: from `markets`, only those in the
+        instrument groups on (the settings tab), then by volume (AutoTrader.select). A market dropped
+        has its resting orders pulled (on the event loop: that sends cancels). True if they changed."""
+        before = self.auto.selected
+        groups = set(self.options.instrument_groups)
+        self.auto.select([m for m in markets if auto_trader.instrument_group(m) in groups])
+        for symbol in set(before) - set(self.auto.selected):
+            self.rester.pull_symbol(symbol, "it isn't one of the auto trader's markets now")
+        return self.auto.selected != before

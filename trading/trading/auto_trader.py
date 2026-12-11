@@ -15,7 +15,7 @@ that −0.05 / +0.05 limit, which fills against the books at once as far as they
 whatever didn't fill, so nothing rests. It trades paper or live, whichever the trading screen's
 Live switch was on when it was switched on, and stays that way:
 
-- Live: each fill sends both legs (app/live_orders.py, through the order sender's thread), and the
+- Live: each fill sends both legs (trading/live_orders.py, through the order sender's thread), and the
   market waits for both platforms' answers before it can trade again (straight away, if the prices
   are still there). Each trade has to fit both real accounts' available balances ($1 a contract
   on each): short of that it doesn't trade (it never falls back to paper). It stops by itself if
@@ -34,7 +34,8 @@ from collections import deque
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 
-from app import db, paper_trading
+from app import db
+from trading import paper_trading
 
 log = logging.getLogger(__name__)
 
@@ -109,7 +110,7 @@ class AutoTrader:
             log.warning("Auto trader stopped: %s", reason)
         self.on, self.reason = False, reason
         if self.on_stop:
-            self.on_stop()  # its resting orders come down (app/resting.py)
+            self.on_stop()  # its resting orders come down (trading/resting.py)
 
     def armed(self, symbol: str) -> bool:
         """Whether it may trade the market now: on, with a quantity, the market one it trades, and
@@ -291,7 +292,7 @@ def tallies_of(fills: list[dict]) -> dict[str, dict[str, Tally]]:
 def load() -> tuple[Settings | None, dict[str, dict[str, Tally]]]:
     """The saved settings (None if never saved), and its trades' P/L by market (worked out from
     every fill and its legs, not the P/L stored when the paper book matched)."""
-    from app import order_store
+    from trading import order_store
     tallies: dict[str, dict[str, Tally]] = {"paper": {}, "live": {}}
     if not stored():
         return None, tallies
@@ -323,7 +324,7 @@ SAVE_OPTIONS = f"""
         {", ".join(f"{c} = EXCLUDED.{c}" for c in REST_COLUMNS)}, updated_at = now()
 """
 MAX_DELAY_MS = 5000
-ORDER_TYPES = ("ioc", "rest")  # take both at once, or rest on Polymarket and hedge on Kalshi (app/resting.py)
+ORDER_TYPES = ("ioc", "rest")  # take both at once, or rest on Polymarket and hedge on Kalshi (trading/resting.py)
 MAX_UNHEDGED_CAP = 100
 MAX_REST_MS = 60_000
 MAX_SETTLE_STOP_SECONDS = 3600
@@ -375,7 +376,7 @@ class Options:
       market pulls them;
     - the order type: "ioc" takes both platforms at once (immediate-or-cancel), "rest" keeps a
       post-only order resting on Polymarket priced off Kalshi and hedges each fill on Kalshi
-      (app/resting.py), with its settings: the edge it's priced for beyond Kalshi's fee, the worst
+      (trading/resting.py), with its settings: the edge it's priced for beyond Kalshi's fee, the worst
       a hedge may fill (cents past the Kalshi price it was priced against), unhedged contracts
       before it stops, markets with resting orders at once, the least time an order rests before
       it's moved, and how close to settlement (Bitcoin's) it stops resting;
@@ -385,7 +386,7 @@ class Options:
       leg (None: no cap);
     - the instrument groups it's active in (INSTRUMENT_GROUPS): it trades only markets in them;
     - the resting hold: a resting order stays put until Kalshi moves more than rest_hold_cents from
-      the price it was priced against (app/resting.py). None: off, kept fair on every move."""
+      the price it was priced against (trading/resting.py). None: off, kept fair on every move."""
     paper_delay_on: bool = False
     paper_delay_ms: int = 250
     cushion_cents: float | None = None
@@ -414,7 +415,7 @@ def check_options(paper_delay_on: bool, paper_delay_ms, cushion_cents, fast_move
                   rest_markets=3, min_rest_ms=2000, settle_stop_seconds=60, market_hedge=False,
                   market_hedge_cents=None, instrument_groups=None, rest_hold_cents=None) -> Options:
     """Options, checked (raises ValueError)."""
-    from app import live_orders
+    from trading import live_orders
     if paper_delay_ms != int(paper_delay_ms) or not 0 <= paper_delay_ms <= MAX_DELAY_MS:
         raise ValueError(f"the paper latency must be a whole number of milliseconds, 0 to {MAX_DELAY_MS}")
     if cushion_cents is not None and not 0 <= cushion_cents <= live_orders.MAX_CUSHION_CENTS:

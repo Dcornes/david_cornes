@@ -22,6 +22,7 @@ All in memory, since the server started (or reset()). Thread-safe: the order sen
 """
 
 import gc
+import importlib.util
 import math
 import os
 import sys
@@ -38,7 +39,18 @@ BIN_COUNT = 4 * 22
 RECENT = 2000  # raw samples kept per metric, for the percentiles
 STALL_MS = 100.0  # the event loop held up this long counts as a stall
 BEAT_SECONDS = 0.02  # the heartbeat's period
-APP_DIR = os.path.normcase(str(Path(__file__).resolve().parent.parent))  # backend/: frames from our code, for the stall paths
+
+
+def our_dirs() -> tuple[str, ...]:
+    """trading/ and backend/: frames from our code, for the stall paths."""
+    dirs = [Path(__file__).resolve().parent.parent]  # trading/ (this package and its tests)
+    server = importlib.util.find_spec("app")  # the website's server, without importing it
+    if server and server.origin:
+        dirs.append(Path(server.origin).resolve().parent.parent)  # backend/
+    return tuple(os.path.normcase(str(d)) for d in dirs)
+
+
+OUR_DIRS = our_dirs()
 PACKAGE_MARK = "prediction_markets"
 THIS_FILE = os.path.normcase(str(Path(__file__).resolve()))
 
@@ -130,15 +142,15 @@ class Timer:
 
 
 def stack_path(frame, depth: int = 4) -> str:
-    """The innermost frames of our own code (backend/app or the prediction_markets package) in a
-    stack, outermost first: "predictions.py:publish > paper_trading.py:match". Library frames
+    """The innermost frames of our own code (trading, backend/app or the prediction_markets package) in a
+    stack, outermost first: "broadcaster.py:publish > paper_trading.py:match". Library frames
     are skipped, except the innermost one, which says what it was waiting in (e.g. json.decoder)."""
     frames = traceback.extract_stack(frame)
     def own(name: str) -> bool:
         if name.startswith("<"):  # <frozen runpy>, <string>
             return False
         name = os.path.normcase(os.path.abspath(name))
-        return ((name.startswith(APP_DIR) or PACKAGE_MARK in name)
+        return ((name.startswith(OUR_DIRS) or PACKAGE_MARK in name)
                 and "site-packages" not in name and name != THIS_FILE)
     ours = [f for f in frames if own(f.filename)]
     parts = [f"{Path(f.filename).name}:{f.name}" for f in ours[-depth:]]

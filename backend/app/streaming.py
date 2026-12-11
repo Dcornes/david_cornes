@@ -1,5 +1,5 @@
 """Streaming prices to browsers with Server-Sent Events, shared by the live markets page
-(app/quotes.py) and the prediction markets page (app/predictions.py).
+(app/quotes.py) and the prediction markets page (trading/broadcaster.py).
 
 A QuoteBroadcaster keeps the latest snapshot per symbol and sends browsers a full snapshot of
 each, then only what changed (an `update` event), at most once a second per symbol. A `status`

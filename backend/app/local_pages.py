@@ -25,10 +25,11 @@ def add_routes(app: FastAPI, pages: list[str]) -> None:
 
         app.include_router(quotes.router)
     if "predictions" in pages:
-        from app import auth, predictions
+        from app import auth
+        from trading import routes
 
         # On the live site every prediction markets route needs signing in (app/auth.py).
-        app.include_router(predictions.router, dependencies=[Depends(auth.require_login)])
+        app.include_router(routes.router, dependencies=[Depends(auth.require_login)])
     if "ski" in pages:
         from app import lifts, snow, snow_seasons
 
@@ -45,10 +46,10 @@ def start(pages: list[str]) -> list[asyncio.Task]:
 
         jobs.append(quotes.run_market_data_on_demand(quotes.configured_symbols()))
     if "predictions" in pages:
-        from app import predictions
+        from trading import broadcaster as bc, price_feeds
 
-        jobs.append(run_while_watched(predictions.broadcaster, predictions.run_prices, "prediction market prices"))
-        jobs.append(predictions.keep_orders())  # the trading screen's saved orders (local only)
+        jobs.append(run_while_watched(bc.broadcaster, price_feeds.run_prices, "prediction market prices"))
+        jobs.append(price_feeds.keep_orders())  # the trading screen's saved orders (local only)
     if "ski" in pages:
         from app import lifts, snow, snow_seasons
 

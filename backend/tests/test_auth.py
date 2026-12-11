@@ -4,7 +4,8 @@ import pytest
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 
-from app import auth, paper_trading
+from app import auth
+from trading import paper_trading
 
 SECRET = base64.b32encode(b"12345678901234567890").decode()  # RFC 6238's test key
 PASSWORD = "correct horse battery"

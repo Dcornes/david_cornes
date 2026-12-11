@@ -84,7 +84,7 @@ function REST_COLUMNS(columns: { key: SortKey; label: string; title?: string; wi
 /**
  * The auto trader tab: one on/off switch and one set of settings (contracts a trade, the edge wanted
  * beyond breakeven, and which markets: the most traded above a volume) for every market in the market
- * picker it trades. The server does the trading (backend/app/auto_trader.py): once a market's K − P
+ * picker it trades. The server does the trading (trading/trading/auto_trader.py): once a market's K − P
  * book is past breakeven plus the edge it trades the quantity at once, paper or live (the Live switch
  * when it was turned on). Prices and P/L are in dollars.
  */

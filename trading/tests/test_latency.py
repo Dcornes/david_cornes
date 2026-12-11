@@ -1,7 +1,7 @@
 import asyncio
 import time
 
-from app import auto_trader, latency
+from trading import auto_trader, latency
 
 
 def setup_function():

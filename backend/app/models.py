@@ -219,7 +219,7 @@ class TradingAdjustment(Base):
 
 
 class AutoTradingSettings(Base):
-    """The trading screen's auto trader: its one row of settings (migration 0018, app/auto_trader.py)."""
+    """The trading screen's auto trader: its one row of settings (migration 0018, trading/auto_trader.py)."""
 
     __tablename__ = "auto_trading_settings"
 
@@ -257,7 +257,7 @@ class AutoTradingSettings(Base):
 
 
 class TradingSettlement(Base):
-    """A finished market's paper positions closed at its result (migration 0019, app/paper_trading.py)."""
+    """A finished market's paper positions closed at its result (migration 0019, trading/paper_trading.py)."""
 
     __tablename__ = "trading_settlements"
 

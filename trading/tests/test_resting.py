@@ -1,4 +1,4 @@
-"""Resting orders on Polymarket hedged on Kalshi (app/resting.py), against mocks only: nothing here
+"""Resting orders on Polymarket hedged on Kalshi (trading/resting.py), against mocks only: nothing here
 reaches a real exchange."""
 
 import asyncio
@@ -7,7 +7,7 @@ import json
 import httpx
 import pytest
 
-from app import auto_trader, live_orders, order_store, paper_trading, polymarket_us, predictions, resting
+from trading import auto_trader, broadcaster as bc, listings, live_orders, order_routes, order_store, paper_trading, polymarket_us, resting, routes
 from tests.test_live_orders import key, pm_signer
 
 RATE = 0.07
@@ -261,7 +261,7 @@ def snapshot(k_bid, k_ask, p_bid, p_ask, symbol="Cowboys win") -> dict:
 @pytest.fixture
 def source(monkeypatch):
     monkeypatch.delenv("RENDER", raising=False)
-    source = predictions.GameBroadcaster()
+    source = bc.GameBroadcaster()
     source.paper = paper_trading.PaperTrader()
     ids = iter(range(1000, 2000))
     monkeypatch.setattr(order_store, "order_ids", lambda n: [next(ids) for _ in range(n)])
@@ -305,13 +305,13 @@ def test_a_paper_hedge_past_the_worst_price_stops_the_auto_trader(source) -> Non
 
 
 def test_switching_the_auto_trader_off_or_the_order_type_pulls_resting_orders(source, monkeypatch) -> None:
-    monkeypatch.setattr(predictions, "broadcaster", source)
+    monkeypatch.setattr(bc, "broadcaster", source)
     source.auto_go("Cowboys win", snapshot(0.50, 0.51, 0.45, 0.55))
     source.set_options(options(order_type="ioc"))
     assert not source.rester.quotes
     source.set_options(options())
     source.auto_go("Cowboys win", snapshot(0.50, 0.51, 0.45, 0.55))
-    asyncio.run(predictions.set_auto_trading(predictions.LiveRequest(on=False)))
+    asyncio.run(order_routes.set_auto_trading(order_routes.LiveRequest(on=False)))
     assert not source.rester.quotes
 
 
@@ -371,8 +371,8 @@ def test_stopping_waits_for_a_placing_still_unanswered_and_cancels_it_too(source
 
 def test_switching_live_resting_orders_off_cancels_each_on_polymarket(source, monkeypatch) -> None:
     """2026-12-10: switching off crashed (no event loop in a worker thread) and left it trading."""
-    from app import order_sender
-    monkeypatch.setattr(predictions, "broadcaster", source)
+    from trading import order_sender
+    monkeypatch.setattr(bc, "broadcaster", source)
     monkeypatch.setattr(polymarket_us, "key", pm_signer)
     cancels: list = []
 
@@ -387,7 +387,7 @@ def test_switching_live_resting_orders_off_cancels_each_on_polymarket(source, mo
                                                                       state="resting", order_id=order_id)
 
     async def main():
-        state = await predictions.set_auto_trading(predictions.LiveRequest(on=False))
+        state = await order_routes.set_auto_trading(order_routes.LiveRequest(on=False))
         await asyncio.sleep(0.01)
         return state
     state = asyncio.run(main())
@@ -403,9 +403,9 @@ def test_the_auto_trader_tab_pulls_a_resting_order_whose_market_was_dropped(sour
     monkeypatch.setattr(source, "tradeable", lambda: [])
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
-    monkeypatch.setattr(predictions, "broadcaster", source)
+    monkeypatch.setattr(bc, "broadcaster", source)
     app = FastAPI()
-    app.include_router(predictions.router)
+    app.include_router(routes.router)
     response = TestClient(app).get("/api/predictions/trading/auto")
     assert response.status_code == 200 and ("Gone", "buy") not in source.rester.quotes
 
@@ -434,7 +434,7 @@ def test_the_next_15_minute_bitcoin_market_is_listed_as_soon_as_it_opens(source,
             raise asyncio.CancelledError
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(source.keep_btc_rolling(None, sleep=sleep, clock=lambda: 900 * 101 + 890.0))
-    assert sleeps[:2] == [11.0, predictions.BTC_15M_RETRY_SECONDS]  # a second past the quarter hour, then again
+    assert sleeps[:2] == [11.0, listings.BTC_15M_RETRY_SECONDS]  # a second past the quarter hour, then again
     at, pairs = source.pair_lists["BTC"]
     assert at == 5.0 and [p.symbol for p in pairs] == [hourly.symbol, "BTC up 15m 11:30AM ET Dec 11"]
 

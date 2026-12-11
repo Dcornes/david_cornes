@@ -1,13 +1,13 @@
 """Live orders: when a live order on the trading screen fills, send both legs to the platforms.
 
 A live order is a spread order placed while live trading is on. It's matched against the order
-books like a paper order (app/paper_trading.py); each fill then sends its two legs at once, one to
+books like a paper order (trading/paper_trading.py); each fill then sends its two legs at once, one to
 each platform, so the real trades follow the spread the screen saw. Each leg is an
 immediate-or-cancel limit order at the fill's price with a cushion (the trading screen's settings
 tab, or else LIVE_CUSHION_CENTS, or 2; at most 10): a buy up to that much dearer, a sell up to that much cheaper. It fills now
 within that, or the rest is cancelled; it never rests on the book. What each platform answered (its
 order id, fill ids, how many filled, the average price and fee, or the error) goes on the fill's
-leg and into the database (app/order_store.py), with how long it took (latency_ms: from the fill
+leg and into the database (trading/order_store.py), with how long it took (latency_ms: from the fill
 being seen to the platform answering its order).
 
 Off unless all of these hold, checked when it's turned on and again before each send:
@@ -38,7 +38,7 @@ Every request here keeps within the exchange's rate limits (app/rate_limits.py):
 bucket's tokens, and if the exchange still says 429 (too many requests), the bucket backs off and
 the request is tried again: an order a couple of times soon after (a 429 means it wasn't placed, and
 a Kalshi retry reuses its client_order_id), a read after a second or two. Live fills are sent from
-a thread of their own (app/order_sender.py), not the server's busy main event loop.
+a thread of their own (trading/order_sender.py), not the server's busy main event loop.
 """
 
 import asyncio
@@ -53,7 +53,8 @@ import httpx
 from prediction_markets import kalshi_ws
 from prediction_markets import polymarket_us as pm_us
 
-from app import latency, paper_trading, polymarket_us, rate_limits
+from app import rate_limits
+from trading import latency, paper_trading, polymarket_us
 from app.rate_limits import KALSHI_COST
 
 log = logging.getLogger(__name__)
@@ -580,7 +581,7 @@ async def hedge_at_market(client: httpx.AsyncClient, fill: dict, markets: dict, 
     leg["message"] = ((leg.get("message") or "") + f" Market hedge: {got:g} of {gap:g} filled ({result.get('status')}).").strip()
 
 
-# --- Resting orders (app/resting.py): a post-only order left on Polymarket US, and its Kalshi hedge ---
+# --- Resting orders (trading/resting.py): a post-only order left on Polymarket US, and its Kalshi hedge ---
 
 PM_CANCEL = "/v1/order/{}/cancel"
 HEDGE_TRIES = 3  # a hedge that doesn't fill in full is tried again, at the same limit, this many times in all

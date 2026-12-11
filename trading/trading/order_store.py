@@ -5,7 +5,7 @@ Every change to an order (placed, filled more, cancelled) is written to `orders`
 client_order_id (from the client_order_ids sequence, see order_ids); each fill is a row in
 `trades` (joined to its order on client_order_id) with its legs in `kalshi_trades` and
 `polymarket_trades` (joined on trade_id). A live order's legs are written again once the platforms
-answer (app/live_orders.py), with their order and trade (fill) ids, what filled and at what price.
+answer (trading/live_orders.py), with their order and trade (fill) ids, what filled and at what price.
 `live` is false for paper orders.
 
 Only a local server writes them (paper trading is local only), and only with a database. Writes go
@@ -21,7 +21,8 @@ from datetime import datetime
 
 from psycopg.types.json import Jsonb
 
-from app import db, paper_trading
+from app import db
+from trading import paper_trading
 
 log = logging.getLogger(__name__)
 

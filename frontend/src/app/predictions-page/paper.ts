@@ -71,7 +71,7 @@ export interface TradingOptions {
   fast_seconds?: number;
   max_past_cents?: number | null;
   /** The auto trader's order type: take both platforms at once (immediate-or-cancel), or rest a post-only order on
-   * Polymarket priced off Kalshi and hedge each fill on Kalshi (backend/app/resting.py), with its settings. */
+   * Polymarket priced off Kalshi and hedge each fill on Kalshi (trading/trading/resting.py), with its settings. */
   order_type?: 'ioc' | 'rest';
   rest_edge_cents?: number;
   worst_hedge_cents?: number;
@@ -171,9 +171,9 @@ export interface PaperState {
   live?: LiveStatus;
   /** The real accounts' balances, by platform, read when an order is sent there (local server). */
   exchange_balances?: Record<string, ExchangeBalance>;
-  /** The trading screen's auto trader (local server, see backend/app/auto_trader.py). */
+  /** The trading screen's auto trader (local server, see trading/trading/auto_trader.py). */
   auto?: AutoState;
-  /** The trading screen's settings tab (see backend/app/auto_trader.py Options). */
+  /** The trading screen's settings tab (see trading/trading/auto_trader.py Options). */
   options?: TradingOptions;
   /** Finished markets the paper accounts were paid out on since their last reset (local server). */
   settlements?: Settlement[];

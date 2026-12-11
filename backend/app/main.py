@@ -76,7 +76,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
     await close_clients()
-    from app import order_sender
+    from trading import order_sender
 
     await asyncio.to_thread(order_sender.stop)  # finish any orders on their way first
 

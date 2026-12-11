@@ -1,3 +1,5 @@
+import time
+from prediction_markets import compare
 import asyncio
 import contextlib
 import json
@@ -6,7 +8,7 @@ from datetime import date
 import httpx
 from prediction_markets import compare, kalshi, kalshi_ws, polymarket_us as pm_us  # noqa: F401
 
-from app import polymarket_us, predictions
+from trading import broadcaster as bc, common, order_routes, polymarket_us, price_feeds, research_routes, routes
 
 
 def game(away: str, home: str, away_name: str, home_name: str, volume: float) -> compare.Matchup:
@@ -38,7 +40,7 @@ def quote(bid: float, ask: float, open: bool = True) -> dict:
     return {"bid": bid, "bid_quantity": 10.0, "ask": ask, "ask_quantity": 20.0, "open": open}
 
 
-def messages(source: predictions.GameBroadcaster) -> list[tuple[str | None, object]]:
+def messages(source: bc.GameBroadcaster) -> list[tuple[str | None, object]]:
     """The initial messages as (event, data)."""
     out = []
     for message in source.initial_messages():
@@ -67,7 +69,7 @@ def stand_ins(monkeypatch, over: set[str] = frozenset(), kalshi_down: bool = Fal
     monkeypatch.setattr(polymarket_us, "key", lambda: object())  # its websocket needs a key
     monkeypatch.setattr(kalshi_ws, "stream", kalshi_stream)
     monkeypatch.setattr(kalshi_ws.KalshiKey, "from_env", classmethod(lambda cls: object() if kalshi_key else None))
-    monkeypatch.setattr(predictions, "POLL_SECONDS", 0.01)
+    monkeypatch.setattr(price_feeds, "POLL_SECONDS", 0.01)
 
     async def find(client, count, skip=frozenset(), taken=frozenset(), lookups=None, wanted=frozenset()):
         searches.append(skip)
@@ -88,14 +90,14 @@ def stand_ins(monkeypatch, over: set[str] = frozenset(), kalshi_down: bool = Fal
     return searches
 
 
-def run_until(source: predictions.GameBroadcaster, done) -> predictions.GameBroadcaster:
+def run_until(source: bc.GameBroadcaster, done) -> bc.GameBroadcaster:
     """Run the price loop against the stand-ins until done(source) (creating the HTTP client
     takes a moment), then a few more rounds."""
 
-    async def main() -> predictions.GameBroadcaster:
+    async def main() -> bc.GameBroadcaster:
         source.min_interval = 0  # send every change at once (normally at most one a second)
         source.subscribe()
-        task = asyncio.create_task(predictions.run_prices(source, check=0.02))
+        task = asyncio.create_task(price_feeds.run_prices(source, check=0.02))
         for _ in range(500):
             await asyncio.sleep(0.01)
             if done(source) or task.done():
@@ -111,7 +113,7 @@ def run_until(source: predictions.GameBroadcaster, done) -> predictions.GameBroa
 
 def test_streams_the_three_most_traded_games(monkeypatch) -> None:
     stand_ins(monkeypatch)
-    source = run_until(predictions.GameBroadcaster(), lambda s: len(s.sent) == 3)
+    source = run_until(bc.GameBroadcaster(), lambda s: len(s.sent) == 3)
     sent = messages(source)
     event, games = sent[0]
     assert event == "games"
@@ -126,7 +128,7 @@ def test_streams_the_three_most_traded_games(monkeypatch) -> None:
 
 def test_a_game_that_ends_is_replaced_by_the_next_most_traded(monkeypatch) -> None:
     searches = stand_ins(monkeypatch, over={SEA_SF.kalshi.event_ticker})
-    source = run_until(predictions.GameBroadcaster(), lambda s: "Patriots win" in s.sent)
+    source = run_until(bc.GameBroadcaster(), lambda s: "Patriots win" in s.sent)
     titles = [g["title"] for g in source.games()]
     assert titles == ["Giants vs. Colts", "Ravens vs. Texans", "Patriots vs. Chargers"]
     assert "Seahawks win" not in source.sent and "Seahawks win" not in source.latest  # gone for new viewers
@@ -138,7 +140,7 @@ def test_a_game_that_ends_is_replaced_by_the_next_most_traded(monkeypatch) -> No
 
 def test_one_platform_failing_keeps_the_other_and_says_so(monkeypatch) -> None:
     stand_ins(monkeypatch, kalshi_down=True)
-    source = run_until(predictions.GameBroadcaster(), lambda s: len(s.sent) == 3)
+    source = run_until(bc.GameBroadcaster(), lambda s: len(s.sent) == 3)
     sent = messages(source)
     status = {s["exchange"]: s for s in dict(sent)["status"]}
     assert status["Kalshi"]["state"] == "reconnecting" and "ConnectError" in status["Kalshi"]["message"]
@@ -150,7 +152,7 @@ def test_one_platform_failing_keeps_the_other_and_says_so(monkeypatch) -> None:
 
 def test_the_next_viewer_gets_the_same_games(monkeypatch) -> None:
     searches = stand_ins(monkeypatch)
-    source = predictions.GameBroadcaster()
+    source = bc.GameBroadcaster()
     source.matchups = [NE_LAC, BAL_HOU, NYG_IND]  # picked while an earlier viewer watched
     source.reset()  # everyone left
     run_until(source, lambda s: len(s.sent) == 3)
@@ -160,16 +162,16 @@ def test_the_next_viewer_gets_the_same_games(monkeypatch) -> None:
 
 def test_quotes_are_sent_on_price_changes_and_size_changes_over_1000() -> None:
     old = {"exchange": "Kalshi", "bid": "0.52", "bid_quantity": "68000.0", "ask": "0.53", "ask_quantity": "4400000.0"}
-    assert not predictions.price_or_size_changed(old, {**old, "bid_quantity": "68900.0"})
-    assert predictions.price_or_size_changed(old, {**old, "bid_quantity": "69100.0"})
-    assert predictions.price_or_size_changed(old, {**old, "ask_quantity": "4398000.0"})
-    assert predictions.price_or_size_changed(old, {**old, "bid": "0.51"})
-    assert predictions.price_or_size_changed(None, old)  # a new platform
+    assert not bc.price_or_size_changed(old, {**old, "bid_quantity": "68900.0"})
+    assert bc.price_or_size_changed(old, {**old, "bid_quantity": "69100.0"})
+    assert bc.price_or_size_changed(old, {**old, "ask_quantity": "4398000.0"})
+    assert bc.price_or_size_changed(old, {**old, "bid": "0.51"})
+    assert bc.price_or_size_changed(None, old)  # a new platform
 
 
 def test_the_broadcaster_sends_a_size_only_change_over_1000() -> None:
     async def main() -> list[str]:
-        source = predictions.GameBroadcaster()
+        source = bc.GameBroadcaster()
         source.min_interval = 0
         queue = source.subscribe()
         team = {"symbol": "Seahawks win", "best_bid": None, "best_ask": None, "spread": None, "crossed": False,
@@ -188,7 +190,7 @@ def test_the_broadcaster_sends_a_size_only_change_over_1000() -> None:
 
 
 def test_remove_forgets_a_symbol() -> None:
-    source = predictions.GameBroadcaster()
+    source = bc.GameBroadcaster()
     source.publish({"symbol": "Seahawks win", "exchanges": [], "best_bid": None, "best_ask": None,
                     "spread": None, "crossed": False})
     source.crosses.record({"symbol": "Seahawks win", "crossed": True, "best_bid": {"price": "0.6", "exchange": "Kalshi"},
@@ -202,9 +204,9 @@ def test_remove_forgets_a_symbol() -> None:
 
 
 def test_late_prices_for_a_game_that_ended_are_ignored() -> None:
-    source = predictions.GameBroadcaster()
+    source = bc.GameBroadcaster()
     source.matchups = [SEA_SF]
-    feeds = predictions.GameFeeds(source, predictions.FeedHealth(source), [SEA_SF], None, None)
+    feeds = price_feeds.GameFeeds(source, price_feeds.FeedHealth(source), [SEA_SF], None, None)
     source.matchups = []  # it ended, but its feeds are still connected
     feeds.update("Polymarket", SEA_SF, quote(0.99, 1.0))
     assert source.latest == {} and source.history.points == {}
@@ -212,7 +214,7 @@ def test_late_prices_for_a_game_that_ended_are_ignored() -> None:
 
 def test_kalshi_streams_over_its_websocket_with_a_key(monkeypatch) -> None:
     stand_ins(monkeypatch, kalshi_key=True)
-    source = run_until(predictions.GameBroadcaster(), lambda s: len(s.sent) == 3)
+    source = run_until(bc.GameBroadcaster(), lambda s: len(s.sent) == 3)
     snapshot = next(data for event, data in messages(source) if event is None)
     kalshi_quote = next(q for q in snapshot["exchanges"] if q["exchange"] == "Kalshi")
     assert kalshi_quote["bid"] == "0.51"  # from the websocket stand-in, not the REST one (0.52)
@@ -220,7 +222,7 @@ def test_kalshi_streams_over_its_websocket_with_a_key(monkeypatch) -> None:
 
 def test_a_dropped_websocket_is_reconnected(monkeypatch) -> None:
     stand_ins(monkeypatch)
-    monkeypatch.setattr(predictions, "RECONNECT_SECONDS", (0.01, 0.02))
+    monkeypatch.setattr(price_feeds, "RECONNECT_SECONDS", (0.01, 0.02))
     attempts = {"count": 0}
 
     async def flaky(key, markets, on_book, url=None):
@@ -232,7 +234,7 @@ def test_a_dropped_websocket_is_reconnected(monkeypatch) -> None:
         await asyncio.Event().wait()
 
     monkeypatch.setattr(pm_us, "stream", flaky)
-    source = run_until(predictions.GameBroadcaster(), lambda s: len(s.sent) == 3
+    source = run_until(bc.GameBroadcaster(), lambda s: len(s.sent) == 3
                        and any(f["exchange"] == "Polymarket" and f["state"] == "live" for f in s.feeds))
     assert attempts["count"] == 3
     assert {f["exchange"]: f["state"] for f in source.feeds}["Polymarket"] == "live"
@@ -243,26 +245,26 @@ def test_errors_are_logged_with_their_http_code() -> None:
         request = httpx.Request("GET", "https://example.com")
         return httpx.HTTPStatusError("", request=request, response=httpx.Response(status, headers=headers, request=request))
 
-    assert predictions.describe(reply(429, {"Retry-After": "2"})) == "HTTP 429, retry after 2"
-    assert predictions.describe(reply(503)) == "HTTP 503"
-    assert predictions.describe(httpx.ConnectTimeout("")) == "ConnectTimeout"
+    assert common.describe(reply(429, {"Retry-After": "2"})) == "HTTP 429, retry after 2"
+    assert common.describe(reply(503)) == "HTTP 503"
+    assert common.describe(httpx.ConnectTimeout("")) == "ConnectTimeout"
 
 
 def test_the_background_is_on_by_default_only_on_render(monkeypatch) -> None:
     monkeypatch.delenv("PREDICTIONS_BACKGROUND", raising=False)
     monkeypatch.delenv("RENDER", raising=False)
-    assert not predictions.background_enabled()
+    assert not price_feeds.background_enabled()
     monkeypatch.setenv("RENDER", "true")
-    assert predictions.background_enabled()
+    assert price_feeds.background_enabled()
     monkeypatch.setenv("PREDICTIONS_BACKGROUND", "0")
-    assert not predictions.background_enabled()
+    assert not price_feeds.background_enabled()
 
 
-def live_feeds(matchups: list[compare.Matchup]) -> tuple[predictions.GameBroadcaster, predictions.GameFeeds]:
-    source = predictions.GameBroadcaster()
+def live_feeds(matchups: list[compare.Matchup]) -> tuple[bc.GameBroadcaster, price_feeds.GameFeeds]:
+    source = bc.GameBroadcaster()
     source.min_interval = 0
     source.matchups = list(matchups)
-    return source, predictions.GameFeeds(source, predictions.FeedHealth(source), matchups, None, None)
+    return source, price_feeds.GameFeeds(source, price_feeds.FeedHealth(source), matchups, None, None)
 
 
 def test_kalshi_streams_its_own_tickers_and_polymarket_its_own_markets(monkeypatch) -> None:
@@ -280,9 +282,9 @@ def test_kalshi_streams_its_own_tickers_and_polymarket_its_own_markets(monkeypat
     monkeypatch.setattr(kalshi_ws, "stream", kalshi_stream)
     monkeypatch.setattr(pm_us, "stream", pm_stream)
     monkeypatch.setattr(polymarket_us, "key", lambda: object())
-    monkeypatch.setattr(predictions.asyncio, "sleep", stop)
-    source = predictions.GameBroadcaster()
-    feeds = predictions.GameFeeds(source, predictions.FeedHealth(source), [SEA_SF], None, object())
+    monkeypatch.setattr(asyncio, "sleep", stop)
+    source = bc.GameBroadcaster()
+    feeds = price_feeds.GameFeeds(source, price_feeds.FeedHealth(source), [SEA_SF], None, object())
     for run in (feeds.kalshi, feeds.polymarket):
         with contextlib.suppress(asyncio.CancelledError):
             asyncio.run(run())
@@ -321,7 +323,7 @@ def test_quiet_games_still_get_chart_points_but_only_with_both_platforms_live() 
     async def sample() -> int:
         """Half a minute later, with no new prices: how many points there are."""
         now[0] += 30
-        task = asyncio.create_task(predictions.sample_quiet_games(source, every=0.01))
+        task = asyncio.create_task(price_feeds.sample_quiet_games(source, every=0.01))
         await asyncio.sleep(0.1)
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
@@ -336,7 +338,7 @@ def test_quiet_games_still_get_chart_points_but_only_with_both_platforms_live() 
 
 def test_any_error_in_a_stream_reconnects_it(monkeypatch) -> None:
     stand_ins(monkeypatch, kalshi_key=True)
-    monkeypatch.setattr(predictions, "RECONNECT_SECONDS", (0.01, 0.02))
+    monkeypatch.setattr(price_feeds, "RECONNECT_SECONDS", (0.01, 0.02))
     attempts = {"count": 0}
 
     async def odd_reply_first(key, tickers, on_quote, url=None):
@@ -348,17 +350,17 @@ def test_any_error_in_a_stream_reconnects_it(monkeypatch) -> None:
         await asyncio.Event().wait()
 
     monkeypatch.setattr(kalshi_ws, "stream", odd_reply_first)
-    source = run_until(predictions.GameBroadcaster(), lambda s: len(s.history.points) == 3)
+    source = run_until(bc.GameBroadcaster(), lambda s: len(s.history.points) == 3)
     assert attempts["count"] == 2 and len(source.history.points) == 3
 
 
-def run_predictions_unwatched(monkeypatch, run_prices, seconds: float = 0.2) -> predictions.GameBroadcaster:
+def run_predictions_unwatched(monkeypatch, run_prices, seconds: float = 0.2) -> bc.GameBroadcaster:
     """Run run_predictions for a moment with nobody watching."""
-    monkeypatch.setattr(predictions, "run_prices", run_prices)
-    source = predictions.GameBroadcaster()
+    monkeypatch.setattr(price_feeds, "run_prices", run_prices)
+    source = bc.GameBroadcaster()
 
     async def main() -> None:
-        task = asyncio.create_task(predictions.run_predictions(source, restart=0.01))
+        task = asyncio.create_task(price_feeds.run_predictions(source, restart=0.01))
         await asyncio.sleep(seconds)
         assert not task.done()
         task.cancel()
@@ -403,12 +405,12 @@ def test_the_key_isnt_used_if_it_cant_be_read(monkeypatch) -> None:
         raise ValueError("not a key")
 
     monkeypatch.setattr(kalshi_ws.KalshiKey, "from_env", classmethod(broken))
-    assert predictions.kalshi_key() is None
+    assert common.kalshi_key() is None
 
 
 def test_fee_rates_are_sent_with_the_games(monkeypatch) -> None:
     stand_ins(monkeypatch)
-    source = run_until(predictions.GameBroadcaster(), lambda s: len(s.sent) == 3 and s.kalshi_rates)
+    source = run_until(bc.GameBroadcaster(), lambda s: len(s.sent) == 3 and s.kalshi_rates)
     assert source.kalshi_rates == {series: 0.07 for series in compare.LEAGUES}  # every league, college too
     games = dict(messages(source))["games"]
     assert [g["fees"] for g in games] == [{"Kalshi": 0.07, "Polymarket": 0.0695}] * 3  # Polymarket US: its API taker rate
@@ -422,7 +424,7 @@ def test_prices_stream_without_fees_if_kalshi_wont_give_them(monkeypatch) -> Non
         raise httpx.HTTPStatusError("", request=request, response=httpx.Response(429, request=request))
 
     monkeypatch.setattr(kalshi, "series_taker_rate", limited)
-    source = run_until(predictions.GameBroadcaster(), lambda s: len(s.sent) == 3)
+    source = run_until(bc.GameBroadcaster(), lambda s: len(s.sent) == 3)
     assert len(source.sent) == 3 and source.games()[0]["fees"]["Kalshi"] is None
 
 
@@ -430,7 +432,7 @@ def test_fees_are_retried_and_kept_after_an_error(monkeypatch) -> None:
     replies = {"KXNFLGAME": [KeyError("series"), 0.07, httpx.ConnectError("down"), 0.14],
                "KXNBAGAME": [0.07, 0.07, 0.07, 0.07]}
     seen, sent = [], []
-    source = predictions.GameBroadcaster()
+    source = bc.GameBroadcaster()
 
     async def series_rate(client, series):
         if not replies[series]:
@@ -446,7 +448,7 @@ def test_fees_are_retried_and_kept_after_an_error(monkeypatch) -> None:
     monkeypatch.setattr(source, "publish_games", lambda: sent.append(dict(source.kalshi_rates)))
 
     async def main() -> None:
-        task = asyncio.create_task(predictions.follow_fees(source, None, every=0.01, retry=0.01))
+        task = asyncio.create_task(price_feeds.follow_fees(source, None, every=0.01, retry=0.01))
         await asyncio.sleep(0.3)
         assert not task.done()
         task.cancel()
@@ -476,7 +478,7 @@ def test_without_a_key_polymarket_us_books_are_polled(monkeypatch) -> None:
         return book(0.55, 0.56)
 
     monkeypatch.setattr(pm_us, "book", rest_book)
-    source = run_until(predictions.GameBroadcaster(), lambda s: len(s.sent) == 3)
+    source = run_until(bc.GameBroadcaster(), lambda s: len(s.sent) == 3)
     snapshot = next(data for event, data in messages(source) if event is None)
     assert next(q for q in snapshot["exchanges"] if q["exchange"] == "Polymarket")["bid"] == "0.55"
 
@@ -484,18 +486,18 @@ def test_without_a_key_polymarket_us_books_are_polled(monkeypatch) -> None:
 def test_the_last_traded_spread_turns_polymarkets_other_side_around():
     kalshi_last = {"price": 0.48, "quantity": 10, "at": "t"}
     poly_last = {"price": 0.51, "quantity": 5, "at": "t"}
-    assert predictions.last_spread(kalshi_last, poly_last, True)["spread"] == -0.03
-    other = predictions.last_spread(kalshi_last, poly_last, False)
+    assert research_routes.last_spread(kalshi_last, poly_last, True)["spread"] == -0.03
+    other = research_routes.last_spread(kalshi_last, poly_last, False)
     assert other["Polymarket"]["price"] == 0.49 and other["spread"] == -0.01
-    assert predictions.last_spread(None, poly_last, True)["spread"] is None
+    assert research_routes.last_spread(None, poly_last, True)["spread"] is None
 
 
 def test_a_platform_down_for_long_cancels_every_working_order_and_alerts(monkeypatch):
     import asyncio
-    from app.paper_trading import PaperTrader
+    from trading.paper_trading import PaperTrader
     monkeypatch.delenv("RENDER", raising=False)
-    monkeypatch.setattr(predictions, "DOWN_SECONDS", 0.05)
-    source = predictions.GameBroadcaster()
+    monkeypatch.setattr(bc, "DOWN_SECONDS", 0.05)
+    source = bc.GameBroadcaster()
     source.paper = PaperTrader()
     source.paper.place("Cowboys win", "Kalshi-Polymarket", "buy", -0.1, 5)
     sent = []
@@ -519,29 +521,29 @@ def test_a_platform_whose_books_froze_is_halted_with_the_auto_trader_off_until_t
     import asyncio
     import pytest
     from fastapi import HTTPException
-    from app.paper_trading import PaperTrader
+    from trading.paper_trading import PaperTrader
     monkeypatch.delenv("RENDER", raising=False)
-    source = predictions.GameBroadcaster()
+    source = bc.GameBroadcaster()
     source.paper = PaperTrader()
     source.paper.place("Cowboys win", "Kalshi-Polymarket", "buy", -0.1, 5)
     sent = []
     monkeypatch.setattr(source, "_broadcast", sent.append)
-    monkeypatch.setattr(predictions, "broadcaster", source)
+    monkeypatch.setattr(bc, "broadcaster", source)
     source.auto.on = True
 
     source.book_seen("Polymarket")
     frozen_at = source._book_seen["Polymarket"]
-    for _ in range(predictions.FROZEN_OTHER_UPDATES):
+    for _ in range(bc.FROZEN_OTHER_UPDATES):
         source.book_seen("Kalshi")
-    source.check_frozen(frozen_at + predictions.FROZEN_SECONDS - 1)  # not quiet long enough yet
+    source.check_frozen(frozen_at + bc.FROZEN_SECONDS - 1)  # not quiet long enough yet
     assert not source.halted and source.auto.on
 
-    source.check_frozen(frozen_at + predictions.FROZEN_SECONDS)
+    source.check_frozen(frozen_at + bc.FROZEN_SECONDS)
     assert "Polymarket" in source.halted and "Kalshi" not in source.halted
     assert not source.paper.open_orders() and not source.auto.on
     assert source.alert["auto_stopped"] and "Polymarket is down" in source.auto.reason
     with pytest.raises(HTTPException) as refused:
-        asyncio.run(predictions.set_auto_trading(predictions.LiveRequest(on=True)))
+        asyncio.run(order_routes.set_auto_trading(order_routes.LiveRequest(on=True)))
     assert refused.value.status_code == 409
 
     source.platform_up("Polymarket")  # a message alone (a halted exchange may resend its books)
@@ -552,46 +554,46 @@ def test_a_platform_whose_books_froze_is_halted_with_the_auto_trader_off_until_t
 
 def test_a_quiet_platform_isnt_halted_when_the_other_is_quiet_too(monkeypatch):
     monkeypatch.delenv("RENDER", raising=False)
-    source = predictions.GameBroadcaster()
+    source = bc.GameBroadcaster()
     source.book_seen("Polymarket")
     source.book_seen("Kalshi")
-    source.check_frozen(source._book_seen["Polymarket"] + predictions.FROZEN_SECONDS * 10)
+    source.check_frozen(source._book_seen["Polymarket"] + bc.FROZEN_SECONDS * 10)
     assert not source.halted
 
 
 def test_a_finished_game_stays_listed_for_a_day_as_expired(monkeypatch):
     monkeypatch.delenv("RENDER", raising=False)
-    source = predictions.GameBroadcaster()
+    source = bc.GameBroadcaster()
     monkeypatch.setattr(source, "_broadcast", lambda message: None)
     game = SEA_SF
     source.matchups = [game]
     ticker = game.kalshi.tickers[game.kalshi.away]
     assert source.finish_games({game.kalshi.event_ticker: {"x": {"open": False}}})
     [listed] = source.expired_games()
-    assert listed["expired"] and listed["symbol"].startswith(predictions.compare.symbol(game) + " · ")
+    assert listed["expired"] and listed["symbol"].startswith(compare.symbol(game) + " · ")
     assert source.expired_matchup(listed["symbol"]) is game and source.expired_matchup(game.kalshi.event_ticker) is game
-    monkeypatch.setattr(predictions.time, "time", lambda: 10**12)  # long after
+    monkeypatch.setattr(time, "time", lambda: 10**12)  # long after
     assert source.expired_games() == [] and ticker
 
 
 def test_a_game_flips_to_the_other_teams_contract_and_back(monkeypatch):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
-    from app.paper_trading import PaperTrader
+    from trading.paper_trading import PaperTrader
     monkeypatch.delenv("RENDER", raising=False)
-    monkeypatch.setattr(predictions.broadcaster, "matchups", [SEA_SF])
-    monkeypatch.setattr(predictions.broadcaster, "extras", {})
-    monkeypatch.setattr(predictions.broadcaster, "known_pairs", {})
-    monkeypatch.setattr(predictions.broadcaster, "paper", PaperTrader())
-    monkeypatch.setattr(predictions.broadcaster, "_broadcast", lambda message: None)
+    monkeypatch.setattr(bc.broadcaster, "matchups", [SEA_SF])
+    monkeypatch.setattr(bc.broadcaster, "extras", {})
+    monkeypatch.setattr(bc.broadcaster, "known_pairs", {})
+    monkeypatch.setattr(bc.broadcaster, "paper", PaperTrader())
+    monkeypatch.setattr(bc.broadcaster, "_broadcast", lambda message: None)
     app = FastAPI()
-    app.include_router(predictions.router)
+    app.include_router(routes.router)
     client = TestClient(app)
-    first = predictions.compare.symbol(SEA_SF)
+    first = compare.symbol(SEA_SF)
     flipped = client.post("/api/predictions/trading/flip", json={"symbol": first}).json()
     k, p = SEA_SF.kalshi, SEA_SF.polymarket
     assert flipped["symbol"] == f"{p.names[k.home]} win" and flipped["group"] == k.event_ticker
-    markets = predictions.broadcaster.instruments()[flipped["symbol"]]
+    markets = bc.broadcaster.instruments()[flipped["symbol"]]
     assert markets["Kalshi"] == k.tickers[k.home] and markets["polymarket_is_yes"] == (p.long == k.home)
     back = client.post("/api/predictions/trading/flip", json={"symbol": flipped["symbol"]}).json()
     assert back["symbol"] == first
@@ -600,10 +602,10 @@ def test_a_game_flips_to_the_other_teams_contract_and_back(monkeypatch):
 
 def test_a_spread_deviation_is_the_spread_s_mean_and_standard_deviation_in_cents():
     points = [[0, 0.50, 0.49], [1, 0.50, 0.51], [2, 0.52, 0.50], [3, None, 0.5], [4, 0.5, 0.5]]
-    found = predictions.deviation(points)  # spreads 1, -1, 2, 0 cents
+    found = research_routes.deviation(points)  # spreads 1, -1, 2, 0 cents
     assert found["points"] == 4 and found["mean"] == 0.5 and found["low"] == -1 and found["high"] == 2
     assert found["std"] == round((sum((s - 0.5) ** 2 for s in (1, -1, 2, 0)) / 4) ** 0.5, 3) and found["last"] == 0
-    assert predictions.deviation([[0, None, 0.5]]) is None
+    assert research_routes.deviation([[0, None, 0.5]]) is None
 
 
 def test_reach_counts_how_often_the_book_moved_far_enough_within_the_window():
@@ -614,12 +616,12 @@ def test_reach_counts_how_often_the_book_moved_far_enough_within_the_window():
     for m in range(200):
         k = 0.62 if m == 30 else 0.50
         points.append([m * minute, k, 0.40, k - 0.005, k + 0.005, 0.395, 0.405])
-    found = predictions.reach(points, cents=10, minutes=15)
+    found = research_routes.reach(points, cents=10, minutes=15)
     # Starts 15..29 see minute 30 within 15 minutes (the start itself doesn't count); the start at
     # minute 30 sees it fall back 11 cents a minute later (a bid there would have filled).
     assert found["starts"] == 200 - 15 and found["bids"] == round(1 / (200 - 15), 4)
     assert found["offers"] == round(15 / (200 - 15), 4)
-    assert predictions.reach(points[:10], cents=10, minutes=15) is None  # too little history
+    assert research_routes.reach(points[:10], cents=10, minutes=15) is None  # too little history
 
 
 def test_suggestions_add_the_most_traded_beside_the_ones_that_moved(monkeypatch):
@@ -632,9 +634,9 @@ def test_suggestions_add_the_most_traded_beside_the_ones_that_moved(monkeypatch)
     async def fake_deviations(symbols):
         return {"moved": {"std": 3.0, "points": 40}, "big": {"std": 1.0, "points": 5}}
 
-    monkeypatch.setattr(predictions, "spray_candidates", fake_candidates)
-    monkeypatch.setattr(predictions, "deviations", fake_deviations)
-    picked = asyncio.run(predictions.find_suggestions(12, traded=2))
+    monkeypatch.setattr(research_routes, "spray_candidates", fake_candidates)
+    monkeypatch.setattr(research_routes, "deviations", fake_deviations)
+    picked = asyncio.run(research_routes.find_suggestions(12, traded=2))
     assert [(p["symbol"], p["why"]) for p in picked] == [("moved", "moved"), ("big", "traded"), ("mid", "traded")]
     assert picked[1]["deviation"] is None  # too little history to tell
 
@@ -642,7 +644,7 @@ def test_suggestions_add_the_most_traded_beside_the_ones_that_moved(monkeypatch)
 def test_soccer_is_one_group_listed_by_its_own_listing(monkeypatch) -> None:
     import asyncio
     from prediction_markets import extras
-    source = predictions.GameBroadcaster()
+    source = bc.GameBroadcaster()
     assert source.group_of("FUL-BRE Draw", "KXEPLGAME-26DEC12FULBRE-TIE") == extras.SOCCER_GROUP
     pair = extras.Pair(symbol="FUL-BRE Draw", group=extras.SOCCER_GROUP, kind="Premier League · Fulham vs Brentford",
                        title="Fulham vs Brentford: a draw", kalshi_series="KXEPLGAME", kalshi_ticker="KXEPLGAME-26DEC12FULBRE-TIE",

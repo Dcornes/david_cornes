@@ -23,6 +23,8 @@ services:
         - lifts/pyproject.toml
         - prediction_markets/prediction_markets/**
         - prediction_markets/pyproject.toml
+        - trading/trading/**
+        - trading/pyproject.toml
         - market_compare/market_compare/**
         - market_compare/pyproject.toml
         - Dockerfile

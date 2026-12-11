@@ -33,7 +33,8 @@ import httpx
 from prediction_markets import kalshi_ws
 from prediction_markets import polymarket_us as pm_us
 
-from app import latency, live_orders, rate_limits
+from app import rate_limits
+from trading import latency, live_orders
 
 log = logging.getLogger(__name__)
 

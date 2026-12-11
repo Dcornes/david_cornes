@@ -1,4 +1,4 @@
-from app import spread_history
+from trading import spread_history
 
 
 def test_points_pair_each_kalshi_minute_with_polymarkets_latest_price() -> None:
