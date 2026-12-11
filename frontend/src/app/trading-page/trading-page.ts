@@ -12,7 +12,7 @@ import { accountRow } from '../predictions-page/paper-summary';
 import { BookDepth, DepthLadder, LadderOrder, LastTrade } from './depth-ladder';
 import { GameScore, scoreLine, timeLine } from './game-score';
 import { ExtraMarket, ExtraList, MarketPicker } from './market-picker';
-import { GridInstrument, OrdersGrid } from './orders-grid';
+import { GridInstrument } from './orders-grid';
 import { Funds, SprayOrder, sprayPlan, SprayTable, SprayTicket, sidesOverlap } from './spray-table';
 import { TradeAnalytics } from './trade-analytics';
 import { AutoTraderView } from './auto-trader';
@@ -122,7 +122,7 @@ interface Ticket {
  * platform's paper account. Nothing is sent to either platform.
  */
 @Component({
-  imports: [AutoTraderView, DatePipe, DecimalPipe, DepthLadder, FormsModule, LatencyView, MarketPicker, OrdersGrid, OrdersSent, ExchangeOrdersView, TradesView, PositionsView, RouterLink, SettingsView, SiteNav, SprayTable, TimeChart, TimeZonePipe, TradeAnalytics, XYChart],
+  imports: [AutoTraderView, DatePipe, DecimalPipe, DepthLadder, FormsModule, LatencyView, MarketPicker, OrdersSent, ExchangeOrdersView, TradesView, PositionsView, RouterLink, SettingsView, SiteNav, SprayTable, TimeChart, TimeZonePipe, TradeAnalytics, XYChart],
   providers: [MarketStream],
   selector: 'app-trading-page',
   styleUrls: ['../shared/markets/markets.css', './trading-page.css'],

@@ -82,7 +82,8 @@ export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], secon
               <th scope="col">Slippage</th><th scope="col" title="Kalshi leg: its best price as it filled → its fill price">Kalshi leg</th>
               <th scope="col" title="Polymarket leg: its best price as it filled → its fill price">Poly leg</th>
               <th scope="col" title="Whether both legs filled the same number of contracts">Hedged</th>
-              <th scope="col">Waited</th><th scope="col">Net P/L ($)</th>
+              <th scope="col">Waited</th>
+              <th scope="col" title="Every leg's fees: open the row for each exchange's">Fees ($)</th><th scope="col">Net P/L ($)</th>
             </tr>
           </thead>
           <tbody>
@@ -98,7 +99,7 @@ export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], secon
                   <td>{{ o.delay_ms == null ? '–' : ms(o.delay_ms) }}</td>
                   <td>{{ o.arrival == null ? '–' : cents(o.arrival) }}</td><td>{{ cents(o.price) }}</td><td>–</td><td>–</td>
                   <td colspan="2" class="muted left" [title]="'Order ' + o.id">{{ o.status }}{{ o.reason ? ' (' + o.reason + ')' : '' }}: nothing filled{{ o.live ? ', so no legs were sent' : '' }}</td>
-                  <td class="hedge none">–</td><td>–</td><td>–</td>
+                  <td class="hedge none">–</td><td>–</td><td>–</td><td>–</td>
                 </tr>
               } @else {
               @let e = entry.e;
@@ -131,6 +132,7 @@ export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], secon
                 }
                 <td class="hedge" [class]="'hedge ' + h.state">{{ h.state === 'hedged' ? 'Yes' : h.state === 'unhedged' ? 'No (' + (h.unhedged | number: '1.0-2') + ')' : h.state === 'waiting' ? 'Waiting' : 'Neither filled' }}</td>
                 <td>{{ wait(e.wait) }}</td>
+                <td [title]="feeSplit(e.fill)">{{ e.fill.fees | number: '1.2-4' }}</td>
                 <td [class]="pnl(e.fill.net_pnl)" [title]="e.fill.expected_net_pnl == null ? '' : 'From what the legs filled at; the paper book expected ' + money(e.fill.expected_net_pnl)">{{ money(e.fill.net_pnl) }}</td>
               </tr>
               @for (leg of hedgedLegs(e); track leg.platform) {
@@ -146,13 +148,13 @@ export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], secon
                   <td><strong>{{ mh.price == null ? '–' : cents(mh.price) }}</strong></td>
                   <td>–</td>
                   <td colspan="2" class="left" [class.not-filled]="mh.filled < mh.quantity - 1e-9">{{ mh.filled | number: '1.0-2' }} of {{ mh.quantity | number: '1.0-2' }} filled ({{ mh.status }})</td>
-                  <td>–</td><td>–</td><td>–</td>
+                  <td>–</td><td>–</td><td>–</td><td>–</td>
                 </tr>
               }
               @if (open) {
                 <tr class="detail">
                   <td></td>
-                  <td colspan="14">
+                  <td colspan="15">
                     <app-trade-legs [fill]="e.fill" />
                     <p class="muted small">{{ h.label }} · order {{ e.fill.order_id }}{{ e.fill.auto ? ' (auto trader)' : '' }}{{ e.fill.trade_id ? ' · trade ' + e.fill.trade_id : '' }}</p>
                   </td>
@@ -160,7 +162,7 @@ export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], secon
               }
               }
             } @empty {
-              <tr><td colspan="15" class="muted">{{ loading() ? 'Reading the trades…' : 'No trades match.' }}</td></tr>
+              <tr><td colspan="16" class="muted">{{ loading() ? 'Reading the trades…' : 'No trades match.' }}</td></tr>
             }
           </tbody>
         </table>
@@ -382,6 +384,11 @@ export class TradesView implements OnInit {
       return '';
     }
     return leg.status ?? 'unfilled';
+  }
+
+  /** Each exchange's fees on a trade, e.g. "Kalshi 0.0158 · Polymarket 0.0000". */
+  protected feeSplit(fill: PaperFill): string {
+    return fill.legs.map((l) => `${l.platform} ${l.fee == null ? 'not known' : l.fee.toFixed(4)}`).join(' · ');
   }
 
   /** The legs a market hedge was sent for. */

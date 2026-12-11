@@ -32,9 +32,17 @@ describe('the Orders table', () => {
     const el = fixture.nativeElement as HTMLElement;
     expect(el.querySelector('h2')!.textContent).toMatch(/^Orders /);
     expect(el.querySelectorAll('tbody tr').length).toBe(3);
-    pick(el, 'Status', 'cancelled');
-    fixture.detectChanges();
+    const tick = (status: string) => {
+      const box = el.querySelector(`[aria-label=Statuses] input[value="${status}"]`) as HTMLInputElement;
+      box.checked = true;
+      box.dispatchEvent(new Event('change'));
+      fixture.detectChanges();
+    };
+    tick('cancelled');
     expect(el.querySelectorAll('tbody th[scope=row]').length).toBe(1);
+    tick('filled'); // more than one status at once
+    expect(el.querySelectorAll('tbody th[scope=row]').length).toBe(2);
+    expect(el.querySelector('summary')!.textContent).toContain('filled, cancelled');
     (el.querySelector('button.clear') as HTMLButtonElement).click();
     pick(el, 'Market', 'BTC up');
     fixture.detectChanges();

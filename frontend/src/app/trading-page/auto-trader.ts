@@ -1,7 +1,7 @@
 import { DatePipe, DecimalPipe } from '@angular/common';
 import { Component, computed, DestroyRef, effect, inject, input, OnInit, output, signal } from '@angular/core';
 import { MarketSnapshot } from '../shared/markets/market-stream';
-import { AutoSettings, AutoState, AutoTally, LiveStatus, PaperFill, PaperLeg, spreadBook } from '../predictions-page/paper';
+import { AutoSettings, AutoState, AutoTally, LiveStatus, PaperFill, PaperLeg, RestingQuote, RestingState, spreadBook } from '../predictions-page/paper';
 import { BTC } from './market-picker';
 import { Funds } from './spray-table';
 import { breakevenFee, quoteOf } from './trading-stats';
@@ -43,18 +43,28 @@ interface Row {
   tally: AutoTally | null;
   /** The adjusted breakeven plus the edge: it buys at minus this and sells at plus this. */
   threshold: number | null;
+  /** Resting orders (the settings tab's order type): its Polymarket buy and sell resting now, if any. */
+  restBuy: RestingQuote | null;
+  restSell: RestingQuote | null;
+  /** Each platform's own book now (YES). */
+  kalshi: { bid: number | null; ask: number | null } | null;
+  poly: { bid: number | null; ask: number | null } | null;
   status: string;
 }
+
+const mid = (q: { bid: number | null; ask: number | null } | null) => (q?.bid != null && q?.ask != null ? (q.bid + q.ask) / 2 : (q?.bid ?? q?.ask ?? null));
 
 /** The table's columns that sort, and what each sorts by (null: no value, listed last either way). */
 const SORTS = {
   symbol: (r: Row) => r.market.symbol,
   volume: (r: Row) => r.market.volume,
   now: (r: Row) => (r.bid != null && r.ask != null ? (r.bid + r.ask) / 2 : (r.bid ?? r.ask)),
+  kalshi: (r: Row) => mid(r.kalshi),
+  poly: (r: Row) => mid(r.poly),
   breakeven: (r: Row) => r.breakeven,
   adjusted: (r: Row) => r.adjusted,
-  buys: (r: Row) => (r.threshold == null ? null : -r.threshold),
-  sells: (r: Row) => r.threshold,
+  buys: (r: Row) => r.restBuy?.price ?? (r.threshold == null ? null : -r.threshold),
+  sells: (r: Row) => r.restSell?.price ?? r.threshold,
   fills: (r: Row) => r.tally?.fills ?? null,
   contracts: (r: Row) => r.tally?.contracts ?? null,
   gross: (r: Row) => r.tally?.gross ?? null,
@@ -63,6 +73,13 @@ const SORTS = {
   status: (r: Row) => r.status || null,
 } satisfies Record<string, (r: Row) => string | number | null>;
 type SortKey = keyof typeof SORTS;
+
+/** The columns with resting orders: Buys at and Sells at are the resting orders on Polymarket. */
+function REST_COLUMNS(columns: { key: SortKey; label: string; title?: string; width: number }[]) {
+  return columns.filter((c) => c.key !== 'now').map((c) =>
+    c.key === 'buys' ? { ...c, label: 'Poly buy order', title: "Its resting buy on Polymarket (YES), and the Kalshi price it's priced against", width: 8.5 }
+      : c.key === 'sells' ? { ...c, label: 'Poly sell order', title: "Its resting sell on Polymarket (YES), and the Kalshi price it's priced against", width: 8.5 } : c);
+}
 
 /**
  * The auto trader tab: one on/off switch and one set of settings (contracts a trade, the edge wanted
@@ -112,7 +129,8 @@ type SortKey = keyof typeof SORTS;
 
       <form class="settings" (submit)="$event.preventDefault(); saveSettings()">
         <label>Qty <input class="num" type="number" min="0" step="1" [value]="draft().quantity" (input)="edit('quantity', $event)" title="Contracts a trade" /></label>
-        <label>Edge <input class="num" type="number" min="0" max="0.5" step="0.005" [value]="draft().edge" (input)="edit('edge', $event)" title="Dollars wanted beyond breakeven" /></label>
+        <label [class.unused]="resting()">Edge <input class="num" type="number" min="0" max="0.5" step="0.005" [value]="draft().edge" (input)="edit('edge', $event)"
+          [disabled]="resting()" [title]="resting() ? 'Not used with resting orders: their edge is set in the settings tab' : 'Dollars wanted beyond breakeven'" /></label>
         <label>Min volume <input class="num wide" type="number" min="0" step="1000" [value]="draft().min_volume" (input)="edit('min_volume', $event)" title="A market's Kalshi volume (contracts traded), at least" /></label>
         <label>Most traded <input class="num" type="number" min="1" max="100" step="1" [value]="draft().top" (input)="edit('top', $event)" title="Trade this many of the most traded markets above the volume, at most" /></label>
         <button type="submit" [disabled]="!changed() || busy()">Save</button>
@@ -121,6 +139,13 @@ type SortKey = keyof typeof SORTS;
           <span class="error" role="alert">{{ error() }}</span>
         }
       </form>
+      @if (resting()) {
+        <p class="muted note">
+          Resting orders (the settings tab's order type): a buy and a sell rest on Polymarket at Kalshi's price less Kalshi's fee and the
+          settings tab's edge ({{ restEdge() }}¢), so this tab's Edge isn't used. Poly buy order and Poly sell order show each market's resting orders on
+          Polymarket now (YES), with the Kalshi price each is priced against. Each fill is hedged on Kalshi at once.
+        </p>
+      } @else {
       <p class="muted note">
         It buys the Kalshi − Polymarket spread once its ask is at or below −(adjusted breakeven + edge), and sells it once its bid is at or above
         +(adjusted breakeven + edge), for the quantity, taking what's there and cancelling the rest. The adjusted breakeven is breakeven rounded
@@ -128,6 +153,7 @@ type SortKey = keyof typeof SORTS;
         gold lines). Live, it waits for both platforms before trading a market again, needs 1 a contract free on both accounts (it never
         switches to paper), and stops if a leg doesn't fill or live trading goes off. Paper, a market trades at most once a second.
       </p>
+      }
 
       <div class="tools">
         <input type="search" placeholder="Search markets" aria-label="Search markets" [value]="search()" (input)="search.set($any($event.target).value)" />
@@ -171,11 +197,20 @@ type SortKey = keyof typeof SORTS;
                     <span class="muted kind">{{ r.market.kind }}</span>
                   </th>
                   <td>{{ r.market.volume | number: '1.0-0' }}</td>
-                  <td>{{ r.bid == null && r.ask == null ? (r.traded ? 'waiting for prices' : 'not streaming') : price(r.bid) + ' / ' + price(r.ask) }}</td>
+                  @if (!resting()) {
+                    <td>{{ r.bid == null && r.ask == null ? (r.traded ? 'waiting for prices' : 'not streaming') : price(r.bid) + ' / ' + price(r.ask) }}</td>
+                  }
+                  <td>{{ book(r.kalshi, r.traded) }}</td>
+                  <td>{{ book(r.poly, r.traded) }}</td>
                   <td>{{ r.breakeven == null ? '–' : price(r.breakeven, false) }}</td>
                   <td>{{ r.adjusted == null ? '–' : price(r.adjusted, false) }}</td>
+                  @if (resting()) {
+                    <td [title]="restTitle(r.restBuy)">{{ restText(r.restBuy) }}</td>
+                    <td [title]="restTitle(r.restSell)">{{ restText(r.restSell) }}</td>
+                  } @else {
                   <td [class.hit]="threshold != null && r.ask != null && r.ask <= -threshold + 1e-9">{{ threshold == null ? '–' : price(-threshold) }}</td>
                   <td [class.hit]="threshold != null && r.bid != null && r.bid >= threshold - 1e-9">{{ threshold == null ? '–' : price(threshold) }}</td>
+                  }
                   <td>{{ r.tally?.fills ?? '' }}</td>
                   <td>{{ r.tally ? (r.tally.contracts | number: '1.0-0') : '' }}</td>
                   <td [class.pos]="(r.tally?.gross ?? 0) > 0" [class.neg]="(r.tally?.gross ?? 0) < 0">{{ r.tally ? (r.tally.gross | number: '1.2-2') : '' }}</td>
@@ -190,7 +225,7 @@ type SortKey = keyof typeof SORTS;
                 @if (picked() === r.market.symbol) {
                   @let trades = tradesOf().get(r.market.symbol) ?? [];
                   <tr class="trades-row">
-                    <td colspan="13">
+                    <td [attr.colspan]="columns.length">
                       @if (trades.length) {
                         <table class="trades">
                           <thead>
@@ -232,13 +267,13 @@ type SortKey = keyof typeof SORTS;
                   </tr>
                 }
               } @empty {
-                <tr><td colspan="13" class="muted">{{ search() || onlyTraded() ? 'No markets match.' : 'No markets yet: the market picker lists them once the games load.' }}</td></tr>
+                <tr><td [attr.colspan]="columns.length" class="muted">{{ search() || onlyTraded() ? 'No markets match.' : 'No markets yet: the market picker lists them once the games load.' }}</td></tr>
               }
             </tbody>
             @if (totals(); as t) {
               <tfoot>
                 <tr>
-                  <th scope="row" class="name" colspan="7">All markets ({{ pnlMode() }})</th>
+                  <th scope="row" class="name" [attr.colspan]="columns.length - 6">All markets ({{ pnlMode() }})</th>
                   <td>{{ t.fills }}</td>
                   <td>{{ t.contracts | number: '1.0-0' }}</td>
                   <td [class.pos]="t.gross > 0" [class.neg]="t.gross < 0">{{ t.gross | number: '1.2-2' }}</td>
@@ -254,6 +289,7 @@ type SortKey = keyof typeof SORTS;
     </div>
   `,
   styles: `
+    label.unused { opacity: 0.5; }
     .auto { display: grid; gap: 0.6rem; margin-top: 1rem; font-size: 0.8125rem; }
     .head, .settings { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1rem; }
     .toggle { position: relative; display: inline-flex; gap: 0.6rem; align-items: center; padding: 0.35rem 0.8rem 0.35rem 0.5rem; border: 1px solid var(--line); border-radius: 999px; cursor: pointer; user-select: none; }
@@ -323,6 +359,11 @@ type SortKey = keyof typeof SORTS;
 export class AutoTraderView implements OnInit {
   /** The auto trader as the server last sent it (with the paper state). */
   readonly state = input<AutoState | null>(null);
+  /** The settings tab's order type ("ioc" or "rest"), its resting edge (cents), and the resting orders up now. */
+  readonly orderType = input<string>('ioc');
+  readonly restEdge = input<number>(3);
+  readonly restingState = input<RestingState | null>(null);
+  protected readonly resting = computed(() => this.orderType() === 'rest');
   readonly snapshots = input<Map<string, MarketSnapshot>>(new Map());
   /** The paper accounts' money free for new orders. */
   readonly paperFunds = input<Funds[]>([]);
@@ -426,6 +467,7 @@ export class AutoTraderView implements OnInit {
     const tallies = this.state()?.pnl?.[this.pnlMode()] ?? {};
     const activity = this.state()?.activity ?? {};
     const edge = this.current().edge;
+    const quotes = new Map((this.restingState()?.quotes ?? []).filter((q) => q.state !== 'done').map((q) => [`${q.symbol}|${q.action}`, q]));
     const rows: Row[] = this.markets()
       .filter((m) => !this.onlyTraded() || selected.has(m.symbol))
       .filter((m) => words.every((w) => `${m.symbol} ${m.title} ${m.kind ?? ''}`.toLowerCase().includes(w)))
@@ -442,7 +484,11 @@ export class AutoTraderView implements OnInit {
           breakeven,
           adjusted: breakeven == null ? null : adjustedBreakeven(breakeven),
           tally: tallies[market.symbol] ?? null,
-          threshold: breakeven == null ? null : Math.round((adjustedBreakeven(breakeven) + edge) * 10_000) / 10_000,
+          threshold: breakeven == null || this.resting() ? null : Math.round((adjustedBreakeven(breakeven) + edge) * 10_000) / 10_000,
+          kalshi: snapshot ? quoteOf(snapshot, 'Kalshi') : null,
+          poly: snapshot ? quoteOf(snapshot, 'Polymarket') : null,
+          restBuy: quotes.get(`${market.symbol}|buy`) ?? null,
+          restSell: quotes.get(`${market.symbol}|sell`) ?? null,
           status: act?.pending ? 'waiting for both platforms' : (act?.note ?? ''),
         };
       });
@@ -468,11 +514,30 @@ export class AutoTraderView implements OnInit {
     return this.columns.reduce((sum, c) => sum + c.width, 0);
   }
 
+  /** A resting order in its cell: its price on Polymarket (YES), the Kalshi price it's against, and if not resting yet, why. */
+  protected restText(q: RestingQuote | null): string {
+    if (!q) {
+      return '–';
+    }
+    return `${q.price.toFixed(2)} (K ${q.kalshi_price.toFixed(2)})${q.state === 'resting' ? '' : ' ' + q.state}`;
+  }
+
+  protected restTitle(q: RestingQuote | null): string {
+    return q ? `${q.action === 'buy' ? 'Buying' : 'Selling'} ${q.quantity - q.filled} YES on Polymarket at ${q.price.toFixed(2)}, priced against Kalshi's ${q.kalshi_price.toFixed(2)} (${q.state}${q.live ? '' : ', paper'})`
+      : 'No resting order now';
+  }
+
   /** Each column, with its fixed width in rem (the table never resizes to its contents). */
-  protected readonly columns: { key: SortKey; label: string; title?: string; width: number }[] = [
+  protected get columns(): { key: SortKey; label: string; title?: string; width: number }[] {
+    return this.resting() ? REST_COLUMNS(this.iocColumns) : this.iocColumns;
+  }
+
+  private readonly iocColumns: { key: SortKey; label: string; title?: string; width: number }[] = [
     { key: 'symbol', label: 'Market', width: 19 },
     { key: 'volume', label: 'Volume', title: "Kalshi's volume (contracts traded)", width: 6 },
     { key: 'now', label: 'K − P now', title: 'The Kalshi − Polymarket book now: bid / ask (sorts by the middle)', width: 8.5 },
+    { key: 'kalshi', label: 'Kalshi bid / ask', title: "Kalshi's best bid and ask now, YES (sorts by the middle)", width: 8 },
+    { key: 'poly', label: 'Poly bid / ask', title: "Polymarket's best bid and ask now, YES (sorts by the middle)", width: 8 },
     { key: 'breakeven', label: 'Breakeven', title: "Both platforms' fees for a contract at the mids", width: 6.5 },
     { key: 'adjusted', label: 'Adj. breakeven', title: 'Breakeven rounded out to a whole cent: up when selling at a positive price, down when buying at a negative one', width: 7.5 },
     { key: 'buys', label: 'Buys at', title: 'It buys once the ask is at or below this', width: 5.5 },
@@ -599,6 +664,14 @@ export class AutoTraderView implements OnInit {
   }
 
   /** A price in dollars (no sign): two to four decimals, as it needs. */
+  /** A platform's bid / ask (YES), or why there's none. */
+  protected book(q: { bid: number | null; ask: number | null } | null, traded: boolean): string {
+    if (!q || (q.bid == null && q.ask == null)) {
+      return traded ? 'waiting' : '–';
+    }
+    return `${this.price(q.bid, false)} / ${this.price(q.ask, false)}`;
+  }
+
   protected price(value: number | null, signed = true): string {
     if (value == null) {
       return '–';

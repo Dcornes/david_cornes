@@ -49,12 +49,15 @@ const ROWS = 300;
       <h2 id="orders-sent-title">Orders <span class="muted">every order from this screen and the auto trader ({{ live() ? 'live' : 'paper' }}), with its fills</span></h2>
       <div class="tools" role="group" aria-label="Filter orders">
         <input type="search" placeholder="Search markets or order id" aria-label="Search orders" [value]="search()" (input)="search.set($any($event.target).value)" />
-        <label>Status
-          <select aria-label="Status" [value]="status()" (change)="status.set($any($event.target).value)">
-            <option value="">All</option>
-            @for (s of statuses; track s) { <option [value]="s">{{ s }} ({{ counts()[s] ?? 0 }})</option> }
-          </select>
-        </label>
+        <details class="multi">
+          <summary aria-label="Status">Status: {{ statusLabel() }}</summary>
+          <div class="menu" role="group" aria-label="Statuses">
+            @for (s of statuses; track s) {
+              <label><input type="checkbox" [value]="s" [checked]="status().has(s)" (change)="toggleStatus(s, $any($event.target).checked)" /> {{ s }} ({{ counts()[s] ?? 0 }})</label>
+            }
+            @if (status().size) { <button type="button" class="clear" (click)="status.set(empty())">All</button> }
+          </div>
+        </details>
         <label>Market
           <select aria-label="Market" [value]="market()" (change)="market.set($any($event.target).value)">
             <option value="">All</option>
@@ -141,6 +144,11 @@ const ROWS = 300;
     </section>
   `,
   styles: `
+    details.multi { position: relative; }
+    details.multi summary { cursor: pointer; padding: 0.15rem 0.5rem; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); list-style: none; }
+    details.multi .menu { position: absolute; z-index: 5; top: calc(100% + 2px); left: 0; display: grid; gap: 0.25rem; min-width: 12rem;
+      padding: 0.5rem; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); box-shadow: 0 4px 12px rgb(0 0 0 / 0.12); }
+    details.multi .menu label { white-space: nowrap; }
     .card { padding: 0.75rem; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); font-size: 0.8125rem; }
     h2 { margin: 0 0 0.5rem; font-size: 0.95rem; }
     h2 .muted { font-weight: 400; font-size: 0.75rem; }
@@ -180,7 +188,9 @@ export class OrdersSent {
 
   protected readonly search = signal('');
   protected readonly statuses = STATUSES;
-  protected readonly status = signal('');
+  /** The statuses shown (none ticked: all). */
+  protected readonly status = signal(new Set<string>());
+  protected readonly statusLabel = computed(() => (this.status().size ? STATUSES.filter((s) => this.status().has(s)).join(', ') : 'All'));
   protected readonly market = signal('');
   protected readonly side = signal('');
   protected readonly hedged = signal('');
@@ -188,7 +198,7 @@ export class OrdersSent {
   /** Days placed, from and to (yyyy-mm-dd on this computer's clock, both included; '' for open-ended). */
   protected readonly from = signal('');
   protected readonly to = signal('');
-  protected readonly filtered = computed(() => !!(this.search() || this.status() || this.market() || this.side() || this.hedged() || this.since() || this.from() || this.to()));
+  protected readonly filtered = computed(() => !!(this.search() || this.status().size || this.market() || this.side() || this.hedged() || this.since() || this.from() || this.to()));
   protected readonly markets = computed(() => [...new Set(this.orders().map((o) => o.symbol))].sort());
   protected readonly counts = computed(() => {
     const counts: Record<string, number> = {};
@@ -221,7 +231,7 @@ export class OrdersSent {
     const [first, last] = dayRange(this.from(), this.to());
     return this.all().filter((r) =>
       words.every((w) => `${r.order.symbol} ${r.order.id}`.toLowerCase().includes(w))
-      && (!this.status() || r.order.status === this.status())
+      && (!this.status().size || this.status().has(r.order.status))
       && (!this.market() || r.order.symbol === this.market())
       && (!this.side() || r.order.side === this.side())
       && (!this.hedged() || r.hedge.state === this.hedged())
@@ -233,9 +243,24 @@ export class OrdersSent {
   protected readonly unhedgedCount = computed(() => this.all().filter((r) => r.hedge.state === 'unhedged').length);
 
   protected clear(): void {
-    for (const filter of [this.search, this.status, this.market, this.side, this.hedged, this.since, this.from, this.to]) {
+    for (const filter of [this.search, this.market, this.side, this.hedged, this.since, this.from, this.to]) {
       filter.set('');
     }
+    this.status.set(this.empty());
+  }
+
+  protected empty(): Set<string> {
+    return new Set<string>();
+  }
+
+  protected toggleStatus(status: string, on: boolean): void {
+    const next = new Set(this.status());
+    if (on) {
+      next.add(status);
+    } else {
+      next.delete(status);
+    }
+    this.status.set(next);
   }
 
   protected toggle(id: number): void {

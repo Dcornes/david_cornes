@@ -82,6 +82,7 @@ function fmt(n: number): string {
         <tr>
           <th scope="col">Leg</th><th scope="col">Market</th><th scope="col" title="+ buys YES, − sells YES (holds NO), times the contracts asked for">Direction</th>
           <th scope="col">Price</th><th scope="col" title="Its limit (live)">Limit</th><th scope="col">Filled</th><th scope="col">Status</th>
+          <th scope="col" title="What this exchange charged on what it filled (with any market hedge)">Fee ($)</th>
           <th scope="col" title="The position in the contract after this leg (YES above zero, NO below)">Position after</th>
           <th scope="col" class="text">Order id / answer</th>
         </tr>
@@ -97,6 +98,7 @@ function fmt(n: number): string {
             <td>{{ leg.limit_price == null ? '–' : (leg.limit_price | number: '1.2-4') }}</td>
             <td [class.short]="got < askedOf() - 1e-9">{{ got | number: '1.0-2' }} of {{ askedOf() | number: '1.0-2' }}</td>
             <td [class.short]="leg.status && leg.status !== 'paper' && leg.status !== 'filled'">{{ leg.status ?? 'paper' }}</td>
+            <td>{{ leg.fee == null ? '–' : (leg.fee | number: '1.2-4') }}</td>
             <td>{{ leg.position == null ? '–' : position(leg.position) }}</td>
             <td class="text">
               @if (leg.exchange_order_id) { <span class="muted">{{ leg.exchange_order_id }}</span> }

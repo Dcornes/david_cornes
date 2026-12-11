@@ -32,6 +32,9 @@ describe('the trades table', () => {
     fixture.detectChanges();
     const rows = [...(fixture.nativeElement as HTMLElement).querySelectorAll('table:first-of-type tbody tr')].map((r) => r.textContent!.replace(/\s+/g, ' ').trim());
     expect(rows[0]).toContain('Bears win');
+    const fees = (fixture.nativeElement as HTMLElement).querySelector('table:first-of-type tbody tr td[title^="Kalshi"]') as HTMLElement;
+    expect(fees.textContent!.trim()).toBe('0.10'); // the trade's fees in all
+    expect(fees.title).toBe('Kalshi 0.1000 · Polymarket 0.0000'); // and each exchange's
     expect(rows[1]).toContain('Market hedge');
     expect(rows[1]).toContain('5 of 5 filled');
     expect(rows[2]).toContain('not filled (unfilled)'); // the Polymarket leg of the one-sided trade

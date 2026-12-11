@@ -172,16 +172,6 @@
     <app-trades-view [fills]="shownFills()" [orders]="shownOrders()" [live]="isLive()" />
   } @else if (view() === 'orders') {
     <div class="orders-tab">
-      <section class="card" aria-label="Working orders">
-        <h2>Working orders <span class="muted">placed from this screen</span></h2>
-        <div class="grid-scroll">
-          <app-orders-grid [instruments]="instruments()" [current]="symbol()" [live]="!!liveTrading()?.on"
-                           (cancel)="cancel($event)" (cancelSymbol)="cancelSymbol($event)" (cancelAll)="cancelAll()" />
-        </div>
-        @if (error()) {
-          <p class="error" role="alert">{{ error() }}</p>
-        }
-      </section>
       @if (isLive()) {
         <app-exchange-orders />
       }
@@ -190,7 +180,8 @@
   } @else if (view() === 'analytics') {
     <app-trade-analytics [fills]="shownFills()" [orders]="shownOrders()" [live]="isLive()" />
   } @else if (view() === 'auto') {
-    <app-auto-trader [state]="paper()?.auto ?? null" [snapshots]="snapshots()" [paperFunds]="paperFunds()" [liveFunds]="exchangeFunds()" [live]="liveTrading()"
+    <app-auto-trader [state]="paper()?.auto ?? null" [orderType]="paper()?.options?.order_type ?? 'ioc'" [restEdge]="paper()?.options?.rest_edge_cents ?? 3"
+                     [restingState]="paper()?.resting ?? null" [snapshots]="snapshots()" [paperFunds]="paperFunds()" [liveFunds]="exchangeFunds()" [live]="liveTrading()"
                      [fills]="paper()?.fills ?? []" (open)="viewMarket($event)" />
   } @else if (view() === 'latency') {
     <app-latency-view [live]="isLive()" />

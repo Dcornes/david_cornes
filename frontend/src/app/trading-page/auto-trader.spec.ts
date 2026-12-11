@@ -64,4 +64,27 @@ describe('AutoTraderView', () => {
     expect(view.tradesOf().get('Cowboys win')!.map((f) => f.trade_id)).toEqual(['d']);
     expect(view.legText({ platform: 'Kalshi', action: 'buy', price: 0.515, status: 'partial' } as PaperFill['legs'][number])).toBe('B 51.5¢ (partial)');
   });
+
+  it('with resting orders: greys out its edge and shows the resting orders in place of the thresholds', async () => {
+    const market = { symbol: 'BTC up 15m 12:15PM ET Dec 11', title: '', group: 'BTC', kind: '15 min · 12:15PM ET Dec 11', volume: 10,
+      fees: { Kalshi: 0.07, Polymarket: 0 }, start: null };
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ markets: [market] }))));
+    const fixture = TestBed.createComponent(AutoTraderView);
+    fixture.componentRef.setInput('state', { on: true, mode: 'live', reason: null, selected: [market.symbol], activity: {}, pnl: { paper: {}, live: {} },
+      settings: { quantity: 1, edge: 0.01, min_volume: 0, top: 25 } } as AutoState);
+    fixture.componentRef.setInput('orderType', 'rest');
+    fixture.componentRef.setInput('restEdge', 7);
+    fixture.componentRef.setInput('restingState', { hedging: 0, unhedged: 0, stopped: {}, notes: {}, quotes: [
+      { symbol: market.symbol, action: 'buy', price: 0.42, quantity: 1, filled: 0, kalshi_price: 0.5, live: true, state: 'resting', order_id: 'pm-1' }] });
+    fixture.detectChanges();
+    await fixture.whenStable();
+    await new Promise((r) => setTimeout(r));
+    fixture.detectChanges();
+    const el = fixture.nativeElement as HTMLElement;
+    const edge = [...el.querySelectorAll('form.settings label')].find((l) => l.textContent!.includes('Edge'))!.querySelector('input')!;
+    expect(edge.disabled).toBe(true);
+    expect(el.textContent).toContain("settings tab's edge (7¢)");
+    expect(el.textContent).toContain('Poly buy order');
+    expect(el.textContent).toContain('0.42 (K 0.50)');
+  });
 });
