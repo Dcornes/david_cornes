@@ -77,6 +77,34 @@ def test_an_order_is_moved_to_a_better_price_only_after_resting_long_enough() ->
     assert ("s", "buy") not in rester.quotes and "moving" in calls.cancelled[-1].why
 
 
+def test_with_a_hold_an_order_stays_put_until_kalshi_moves_more_than_it() -> None:
+    calls = Calls()
+    rester = calls.rester()
+    hold = options(rest_hold_cents=3)
+    rester.update("s", books(), RATE, hold, 1, live=False)
+    assert rester.quotes[("s", "buy")].price == 0.46  # priced against Kalshi's 0.50 bid
+    for k_bid in (0.48, 0.47, 0.52, 0.53):  # 3¢ either way: neither pulled (worse) nor moved (better)
+        rester.update("s", books(k_bid=k_bid), RATE, hold, 1, live=False)
+        assert rester.quotes[("s", "buy")].price == 0.46 and not calls.cancelled
+    assert "within 3¢" in rester.notes["s"]
+    rester.update("s", books(k_bid=0.465), RATE, hold, 1, live=False)  # 3.5¢ down: pulled
+    assert ("s", "buy") not in rester.quotes and calls.cancelled[-1].why.startswith("Kalshi moved")
+    # its hedge may go the hold further: Kalshi may be up to 3¢ off while it rests
+    assert resting.hedge_limit(resting.Quote("s", "buy", 0.46, 1, 0.50, False), 2, 3) == 0.45
+
+
+def test_a_short_gap_in_kalshis_depth_keeps_an_order_resting() -> None:
+    calls = Calls()
+    rester = calls.rester()
+    rester.update("s", books(), RATE, options(), 1, live=False, now=100.0)
+    rester.update("s", books(size=0), RATE, options(), 1, live=False, now=100.5)  # depth gone for a moment
+    assert rester.quotes[("s", "buy")].state == "resting" and not calls.cancelled and "gap in Kalshi's depth" in rester.notes["s"]
+    rester.update("s", books(), RATE, options(), 1, live=False, now=101.0)  # back: the gap is over
+    rester.update("s", books(size=0), RATE, options(), 1, live=False, now=101.2)
+    rester.update("s", books(size=0), RATE, options(), 1, live=False, now=101.2 + resting.DEPTH_GRACE_SECONDS)  # too long now
+    assert ("s", "buy") not in rester.quotes and calls.cancelled[-1].why.startswith("not enough at Kalshi's")
+
+
 def test_a_blocked_market_is_pulled_and_the_market_limit_is_kept() -> None:
     calls = Calls()
     rester = calls.rester()
@@ -313,6 +341,34 @@ def test_live_resting_orders_are_cancelled_when_the_server_stops(source, monkeyp
     assert cancels == [("pm-7", "aec-dal")]  # only the live one
 
 
+def test_stopping_waits_for_a_placing_still_unanswered_and_cancels_it_too(source, monkeypatch) -> None:
+    """2026-12-11: an order placed just as the server reloaded had no id yet, so it wasn't cancelled,
+    and filled with nothing following it."""
+    cancels: list = []
+
+    async def cancel(client, signer, order_id, market):
+        cancels.append(order_id)
+        return {"status": "cancelled"}
+    monkeypatch.setattr(live_orders, "cancel_resting", cancel)
+    monkeypatch.setattr(polymarket_us, "key", pm_signer)
+    quote = resting.Quote("Cowboys win", "buy", 0.46, 1, 0.50, True)  # placing: no answer yet
+    source.rester.quotes[("Cowboys win", "buy")] = quote
+
+    async def run() -> None:
+        async def answer() -> None:
+            await asyncio.sleep(0.05)
+            source.rester.placed(quote, {"status": "resting", "exchange_order_id": "pm-late"})
+        source._rest_task(answer())
+        await source.cancel_resting_on_exit()
+        later = resting.Quote("Cowboys win", "sell", 0.55, 1, 0.51, True)
+        placed = []
+        monkeypatch.setattr(source.rester, "placed", lambda q, result: placed.append(result["status"]))
+        source.rest_place(later)  # and nothing new is sent once stopping
+        assert placed == ["refused"]
+    asyncio.run(run())
+    assert cancels == ["pm-late"]
+
+
 def test_switching_live_resting_orders_off_cancels_each_on_polymarket(source, monkeypatch) -> None:
     """2026-12-10: switching off crashed (no event loop in a worker thread) and left it trading."""
     from app import order_sender
@@ -336,3 +392,71 @@ def test_switching_live_resting_orders_off_cancels_each_on_polymarket(source, mo
         return state
     state = asyncio.run(main())
     assert not state["on"] and sorted(cancels) == ["pm-1", "pm-2"] and not source.rester.quotes
+
+
+def test_the_auto_trader_tab_pulls_a_resting_order_whose_market_was_dropped(source, monkeypatch) -> None:
+    """Reading the auto trader tab picks its markets again; one dropped (its group switched off) has
+    its resting order pulled, which needs the event loop: the request must not crash."""
+    quote = resting.Quote("Gone", "buy", 0.4, 1, 0.45, False, state="resting")
+    source.rester.quotes[("Gone", "buy")] = quote
+    monkeypatch.setattr(source.auto, "selected", ["Gone"])
+    monkeypatch.setattr(source, "tradeable", lambda: [])
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    monkeypatch.setattr(predictions, "broadcaster", source)
+    app = FastAPI()
+    app.include_router(predictions.router)
+    response = TestClient(app).get("/api/predictions/trading/auto")
+    assert response.status_code == 200 and ("Gone", "buy") not in source.rester.quotes
+
+
+def test_the_next_15_minute_bitcoin_market_is_listed_as_soon_as_it_opens(source, monkeypatch) -> None:
+    from datetime import datetime, timedelta, timezone
+    from prediction_markets import extras
+    soon = (datetime.now(timezone.utc) + timedelta(minutes=14)).isoformat()
+    past = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+    pair = lambda symbol, kind, start: extras.Pair(symbol=symbol, group="BTC", kind=kind, title="", kalshi_series="",
+                                                    kalshi_ticker=symbol, polymarket_market=symbol, polymarket_is_yes=True,
+                                                    volume=1, start=start, links=())
+    hourly = pair("BTC ≥ $90,000 5PM ET Dec 11", "5PM ET Dec 11", soon)
+    source.pair_lists["BTC"] = (5.0, [hourly, pair("BTC up 15m 11:15AM ET Dec 11", "15 min · 11:15AM ET Dec 11", past)])
+    answers = iter([[], [pair("BTC up 15m 11:30AM ET Dec 11", "15 min · 11:30AM ET Dec 11", soon)]])  # not up yet, then up
+
+    async def listed(client):
+        return next(answers)
+    monkeypatch.setattr(extras, "btc_15m_pairs", listed)
+    monkeypatch.setattr(source, "auto_select", lambda: None)
+    sleeps: list[float] = []
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) > 2:
+            raise asyncio.CancelledError
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(source.keep_btc_rolling(None, sleep=sleep, clock=lambda: 900 * 101 + 890.0))
+    assert sleeps[:2] == [11.0, predictions.BTC_15M_RETRY_SECONDS]  # a second past the quarter hour, then again
+    at, pairs = source.pair_lists["BTC"]
+    assert at == 5.0 and [p.symbol for p in pairs] == [hourly.symbol, "BTC up 15m 11:30AM ET Dec 11"]
+
+
+def test_on_the_hour_all_of_bitcoins_markets_are_listed_again(source, monkeypatch) -> None:
+    from prediction_markets import extras
+    source.pair_lists["BTC"] = (5.0, [])
+    refreshed: list = []
+
+    async def refresh(client, group, fresh=None):
+        refreshed.append((group, fresh))
+        return []
+
+    async def listed(client):
+        return []
+    monkeypatch.setattr(source, "refresh_pairs", refresh)
+    monkeypatch.setattr(extras, "btc_15m_pairs", listed)
+    monkeypatch.setattr(source, "auto_select", lambda: None)
+
+    async def sleep(seconds):
+        if refreshed:
+            raise asyncio.CancelledError
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(source.keep_btc_rolling(None, sleep=sleep, clock=lambda: 3600 * 50 - 10.0))
+    assert refreshed == [("BTC", 0)]

@@ -131,7 +131,7 @@ type SortKey = keyof typeof SORTS;
 
       <div class="tools">
         <input type="search" placeholder="Search markets" aria-label="Search markets" [value]="search()" (input)="search.set($any($event.target).value)" />
-        <label><input type="checkbox" [checked]="onlyTraded()" (change)="onlyTraded.set($any($event.target).checked)" /> Traded markets only</label>
+        <label><input type="checkbox" [checked]="onlyTraded()" (change)="onlyTraded.set($any($event.target).checked)" title="Only the markets it trades: the most traded, up to Most traded, in the groups on in the settings tab. Untick to see every market in those groups." /> Top {{ current().top }} only</label>
         <label>P/L
           <select [value]="pnlMode()" (change)="pnlMode.set($any($event.target).value)" aria-label="P/L of paper or live trades">
             <option value="paper">paper</option>
@@ -427,7 +427,7 @@ export class AutoTraderView implements OnInit {
     const activity = this.state()?.activity ?? {};
     const edge = this.current().edge;
     const rows: Row[] = this.markets()
-      .filter((m) => !this.onlyTraded() || selected.has(m.symbol) || tallies[m.symbol])
+      .filter((m) => !this.onlyTraded() || selected.has(m.symbol))
       .filter((m) => words.every((w) => `${m.symbol} ${m.title} ${m.kind ?? ''}`.toLowerCase().includes(w)))
       .map((market) => {
         const snapshot = this.snapshots().get(market.symbol);

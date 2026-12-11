@@ -15,11 +15,39 @@ export const MAX_SETTLE_STOP_SECONDS = 3600;
 
 /** The trading screen's settings tab: paper latency, the live cushion and the auto trader's risky-price skips, kept on the server (so they apply to the auto
  * trader too, and last across restarts). Each change is saved at once. */
+/** The groups the auto trader can be active in (the backend's auto_trader.INSTRUMENT_GROUPS). */
+export const INSTRUMENT_GROUPS = [
+  { id: 'football', name: 'Football (NFL, college)' },
+  { id: 'basketball', name: 'Basketball (NBA, college)' },
+  { id: 'soccer', name: 'Soccer' },
+  { id: 'btc_daily', name: 'BTC daily (5PM ET)' },
+  { id: 'btc_hourly', name: 'BTC hourly' },
+  { id: 'btc_15m', name: 'BTC 15 minute' },
+];
+
 @Component({
   selector: 'app-settings-view',
   template: `
     <div class="settings-tab">
       @if (options(); as o) {
+        <section class="setting" aria-labelledby="groups-title">
+          <h2 id="groups-title">Active instrument groups</h2>
+          <p class="muted">The auto trader trades only markets in the groups ticked (its resting orders too). Unticking a group pulls its resting orders.</p>
+          <div class="controls" role="group" aria-labelledby="groups-title">
+            @for (g of groups; track g.id) {
+              @let on = groupOn(o, g.id);
+              <label class="choice" [class.on]="on">
+                <input #groupBox type="checkbox" [checked]="on" [disabled]="saving()"
+                  (change)="save({ instrument_groups: toggled(o, g.id, groupBox.checked) }, groupBox, 'instrument_groups')" />
+                {{ g.name }}
+              </label>
+            }
+          </div>
+          @if (o.instrument_groups && o.instrument_groups.length === 0) {
+            <p class="error">No group is on: the auto trader has no markets to trade.</p>
+          }
+        </section>
+
         <section class="setting" aria-labelledby="order-type-title">
           <h2 id="order-type-title">Auto trader’s order type</h2>
           <div class="controls" role="radiogroup" aria-label="Order type">
@@ -65,6 +93,11 @@ export const MAX_SETTLE_STOP_SECONDS = 3600;
                 <input #restBox type="number" class="num" min="0" [max]="maxRestMs" step="250" [value]="o.min_rest_ms ?? 2000"
                   [disabled]="saving()" (change)="save({ min_rest_ms: +restBox.value }, restBox, 'min_rest_ms')" /> ms before moving
               </label>
+              <label>Hold until Kalshi moves
+                <input #holdBox type="number" class="num" min="0" [max]="maxGuard" step="0.5" placeholder="off" [value]="o.rest_hold_cents ?? ''"
+                  [disabled]="saving()" aria-label="Hold a resting order until Kalshi moves more than this many cents"
+                  (change)="save({ rest_hold_cents: holdBox.value === '' ? null : +holdBox.value }, holdBox, 'rest_hold_cents')" /> ¢
+              </label>
               <label>Stop
                 <input #settleBox type="number" class="num" min="0" [max]="maxSettleStop" step="10" [value]="o.settle_stop_seconds ?? 60"
                   [disabled]="saving()" (change)="save({ settle_stop_seconds: +settleBox.value }, settleBox, 'settle_stop_seconds')" /> s before settlement (Bitcoin)
@@ -73,6 +106,14 @@ export const MAX_SETTLE_STOP_SECONDS = 3600;
             <p class="muted">
               Edge {{ o.rest_edge_cents ?? 3 }}¢ beyond Kalshi’s fee; a hedge may fill up to {{ o.worst_hedge_cents ?? 2 }}¢ worse;
               {{ (o.unhedged_cap ?? 0) === 0 ? 'the first unhedged contract stops it' : 'stops past ' + o.unhedged_cap + ' unhedged contracts' }}.
+              @if (o.rest_hold_cents) {
+                An order stays put (not moved or pulled for Kalshi’s price) until Kalshi moves more than {{ o.rest_hold_cents }}¢ from the price
+                it was priced against: fewer orders and cancels, but it may then clear up to {{ o.rest_hold_cents }}¢ less than the edge
+                ({{ holdNote(o) }}), and its hedge may fill up to {{ (o.worst_hedge_cents ?? 2) + o.rest_hold_cents }}¢ past the price it was priced against.
+              } @else {
+                No hold: each order is moved or pulled as soon as Kalshi’s price changes it.
+              }
+              A gap in Kalshi’s depth to hedge on shorter than 1.5 s doesn’t pull an order (a fill during one may not hedge).
               Paper fills are optimistic: one counts as soon as Polymarket’s book reaches its price, ignoring orders ahead of it.
             </p>
             @if (resting(); as r) {
@@ -253,6 +294,24 @@ export class SettingsView {
   protected readonly maxSettleStop = MAX_SETTLE_STOP_SECONDS;
   protected readonly maxHedgeCap = 98;
 
+  protected readonly groups = INSTRUMENT_GROUPS;
+
+  /** Whether a group is on (never set: every group). */
+  protected groupOn(o: TradingOptions, id: string): boolean {
+    return !o.instrument_groups || o.instrument_groups.includes(id);
+  }
+
+  /** The groups on, with `id` switched on or off, in order. */
+  protected toggled(o: TradingOptions, id: string, on: boolean): string[] {
+    return INSTRUMENT_GROUPS.map((g) => g.id).filter((g) => (g === id ? on : this.groupOn(o, g)));
+  }
+
+  /** What an order held still clears at worst: edge less the hold. */
+  protected holdNote(o: TradingOptions): string {
+    const left = Math.round(((o.rest_edge_cents ?? 3) - (o.rest_hold_cents ?? 0)) * 100) / 100;
+    return left < 0 ? `a loss of up to ${-left}¢ a contract` : `at least ${left}¢ a contract`;
+  }
+
   protected stoppedMarkets(r: RestingState): [string, string][] {
     return Object.entries(r.stopped);
   }
@@ -279,6 +338,7 @@ export class SettingsView {
           unhedged_cap: next.unhedged_cap ?? 0, rest_markets: next.rest_markets ?? 3, min_rest_ms: next.min_rest_ms ?? 2000,
           settle_stop_seconds: next.settle_stop_seconds ?? 60, market_hedge: !!next.market_hedge,
           market_hedge_cents: next.market_hedge_cents ?? null,
+          instrument_groups: next.instrument_groups ?? null, rest_hold_cents: next.rest_hold_cents ?? null,
         }),
       });
       if (response.ok) {
@@ -294,6 +354,8 @@ export class SettingsView {
     }
     if (key === 'paper_delay_on' || key === 'market_hedge') {
       control.checked = !!current[key];
+    } else if (key === 'instrument_groups') {
+      control.checked = !control.checked; // as it was
     } else if (key === 'order_type') {
       control.checked = false;  // the other choice stays checked, as it was
     } else {

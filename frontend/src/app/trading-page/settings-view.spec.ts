@@ -40,7 +40,8 @@ describe('SettingsView', () => {
     await fixture.whenStable();
     expect(fetchMock).toHaveBeenCalledWith('/api/predictions/trading/options', expect.objectContaining({ method: 'PUT' }));
     expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ paper_delay_on: true, paper_delay_ms: 250, cushion_cents: 3, fast_move_cents: null, fast_seconds: 2, max_past_cents: null,
-      order_type: 'ioc', rest_edge_cents: 3, worst_hedge_cents: 2, unhedged_cap: 0, rest_markets: 3, min_rest_ms: 2000, settle_stop_seconds: 60, market_hedge: false, market_hedge_cents: null });
+      order_type: 'ioc', rest_edge_cents: 3, worst_hedge_cents: 2, unhedged_cap: 0, rest_markets: 3, min_rest_ms: 2000, settle_stop_seconds: 60, market_hedge: false, market_hedge_cents: null,
+      instrument_groups: null, rest_hold_cents: null });
     expect(emitted).toEqual([state]);
   });
 
@@ -110,5 +111,31 @@ describe('SettingsView', () => {
     box.dispatchEvent(new Event('change'));
     await fixture.whenStable();
     expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual(expect.objectContaining({ market_hedge: true, paper_delay_on: options.paper_delay_on }));
+  });
+
+  it('switches an instrument group off, keeping the others on', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({ orders: [], fills: [] }) });
+    vi.stubGlobal('fetch', fetchMock);
+    const fixture = render();
+    const boxes = [...(fixture.nativeElement as HTMLElement).querySelectorAll('[aria-labelledby=groups-title] input[type=checkbox]')] as HTMLInputElement[];
+    expect(boxes.map((b) => b.checked)).toEqual([true, true, true, true, true, true]); // never set: all
+    boxes[3].checked = false; // BTC daily
+    boxes[3].dispatchEvent(new Event('change'));
+    await fixture.whenStable();
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body).instrument_groups).toEqual(['football', 'basketball', 'soccer', 'btc_hourly', 'btc_15m']);
+  });
+
+  it('saves the resting hold and says what it costs', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({ orders: [], fills: [] }) });
+    vi.stubGlobal('fetch', fetchMock);
+    const fixture = render({ ...options, order_type: 'rest', rest_edge_cents: 3, worst_hedge_cents: 2, rest_hold_cents: 2 });
+    const text = (fixture.nativeElement as HTMLElement).textContent ?? '';
+    expect(text).toContain('until Kalshi moves more than 2¢');
+    expect(text).toContain('at least 1¢ a contract');
+    const box = (fixture.nativeElement as HTMLElement).querySelector('input[aria-label^="Hold a resting order"]') as HTMLInputElement;
+    box.value = '5';
+    box.dispatchEvent(new Event('change'));
+    await fixture.whenStable();
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body).rest_hold_cents).toBe(5);
   });
 });

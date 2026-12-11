@@ -90,22 +90,43 @@ def answered(fill: dict) -> bool:
     return bool(fill.get("live")) and all(leg.get("status") not in ANSWER_PENDING for leg in fill["legs"])
 
 
+LEG_FILLED = ("filled", "partial")
+
+
 def actual(fill: dict) -> dict:
-    """What a fill really traded. A paper fill, or a live one not answered yet: itself. An answered
-    live fill: only the contracts both platforms filled (none if a leg failed or didn't fill), its
-    P/L and fees scaled to them; each leg keeps its own quantity, so a one-sided fill still shows
-    the contracts it left held (see the legs' "quantity"). A paper resting order's fill whose
-    hedge didn't fill (a leg "unfilled" or "partial") is scaled the same way."""
+    """What a fill really traded. A paper fill, or a live one not answered yet: itself.
+
+    An answered live fill: the contracts both platforms filled, and its P/L worked out from what
+    the legs really filled at (each platform's average price, after any market hedge), not the paper
+    book's prices when it matched: gross is (sold - bought) on the hedged contracts; fees are what
+    each platform charged on what it filled (contracts one platform filled beyond the other are an
+    open position, not P/L, but their fees were paid). The paper figures are kept as expected_*.
+    Each leg keeps its own quantity, so a one-sided fill still shows the contracts it left held.
+
+    A paper resting order's fill whose hedge didn't fill (a leg "unfilled" or "partial") is scaled
+    to the contracts both filled."""
+    if answered(fill) and fill["quantity"]:
+        def got(leg: dict) -> float:
+            return float(leg.get("quantity") or 0.0) if leg.get("status") in LEG_FILLED else 0.0
+        hedged = min(got(leg) for leg in fill["legs"])
+        bought = next((leg["price"] for leg in fill["legs"] if leg["action"] == "buy"), 0.0)
+        sold = next((leg["price"] for leg in fill["legs"] if leg["action"] == "sell"), 0.0)
+        legs = [{**leg, "fee": round(leg["fee"], 6) if got(leg) and leg.get("fee") is not None else 0.0 if not got(leg) else None}
+                for leg in fill["legs"]]
+        fees = round(sum(leg["fee"] or 0.0 for leg in legs), 6)
+        gross = round((sold - bought) * hedged, 6)
+        return {**fill, "quantity": hedged, "matched_quantity": fill["quantity"], "legs": legs,
+                "gross_pnl": gross, "fees": fees, "net_pnl": round(gross - fees, 6),
+                "fees_known": all(leg["fee"] is not None for leg in legs),
+                "expected_gross_pnl": fill["gross_pnl"], "expected_net_pnl": fill["net_pnl"]}
     one_sided_paper = not fill.get("live") and fill.get("resting") and any(leg.get("status") in ("unfilled", "partial") for leg in fill["legs"])
-    if not (answered(fill) or one_sided_paper) or not fill["quantity"]:
+    if not one_sided_paper or not fill["quantity"]:
         return fill
     def filled(leg: dict) -> float:  # a paper leg read back from the database has no quantity: all of it
         if leg.get("quantity") is not None:
             return float(leg["quantity"])
         return float(fill["quantity"]) if leg.get("status") == "paper" else 0.0
     hedged = min(filled(leg) for leg in fill["legs"])
-    if hedged >= fill["quantity"] - 1e-9 and all(abs(filled(leg) - fill["quantity"]) < 1e-9 for leg in fill["legs"]):
-        return fill
     share = hedged / fill["quantity"]
     legs = [{**leg, "fee": None if leg.get("fee") is None else round(leg["fee"] * filled(leg) / fill["quantity"], 6)}
             for leg in fill["legs"]]

@@ -272,34 +272,40 @@ SAVE_SETTINGS = """
     SET quantity = EXCLUDED.quantity, edge = EXCLUDED.edge, min_volume = EXCLUDED.min_volume, top = EXCLUDED.top,
         updated_at = now()
 """
-LOAD_TALLIES = """
-    SELECT t.live, t.symbol, count(*), sum(t.quantity), sum(t.gross_pnl), sum(t.fees), sum(t.net_pnl)
-    FROM trades t JOIN orders o USING (client_order_id)
-    WHERE o.auto AND (t.live OR t.traded_at > coalesce((SELECT max(reset_at) FROM trading_resets), '-infinity'))
-    GROUP BY t.live, t.symbol
-"""  # like order_store.LOAD_TRADES: paper fills from before the latest reset are left out
 
 
 def stored() -> bool:
     return paper_trading.enabled() and db.engine() is not None
 
 
+def tallies_of(fills: list[dict]) -> dict[str, dict[str, Tally]]:
+    """The auto trader's fills' P/L by mode and market, as each really traded (paper_trading.actual:
+    a live fill's P/L from what its legs filled at, and only the contracts both platforms filled)."""
+    tallies: dict[str, dict[str, Tally]] = {"paper": {}, "live": {}}
+    for fill in fills:
+        if fill.get("auto") and not fill.get("settlement"):
+            tallies["live" if fill.get("live") else "paper"].setdefault(fill["symbol"], Tally()).add(paper_trading.actual(fill))
+    return tallies
+
+
 def load() -> tuple[Settings | None, dict[str, dict[str, Tally]]]:
-    """The saved settings (None if never saved), and its trades' P/L by market."""
+    """The saved settings (None if never saved), and its trades' P/L by market (worked out from
+    every fill and its legs, not the P/L stored when the paper book matched)."""
+    from app import order_store
     tallies: dict[str, dict[str, Tally]] = {"paper": {}, "live": {}}
     if not stored():
         return None, tallies
     with db.pooled_connection() as connection:
         row = connection.execute(LOAD_SETTINGS).fetchone()
-        for live, symbol, fills, contracts, gross, fees, net in connection.execute(LOAD_TALLIES).fetchall():
-            tallies["live" if live else "paper"][symbol] = Tally(
-                int(fills), float(contracts), float(gross), float(fees), float(net))
+    review = order_store.review()  # every fill since the paper reset (and every live one), as really traded
+    if review:
+        tallies = tallies_of(review["fills"])
     settings = Settings(int(row[0]), float(row[1]), float(row[2]), int(row[3])) if row else None
     return settings, tallies
 
 
 REST_COLUMNS = ("order_type", "rest_edge_cents", "worst_hedge_cents", "unhedged_cap", "rest_markets", "min_rest_ms",
-                "settle_stop_seconds", "market_hedge", "market_hedge_cents")
+                "settle_stop_seconds", "market_hedge", "market_hedge_cents", "instrument_groups", "rest_hold_cents")
 LOAD_OPTIONS = f"""
     SELECT paper_delay_on, paper_delay_ms, live_cushion_cents, fast_move_cents, fast_seconds, max_past_cents,
            {", ".join(REST_COLUMNS)}
@@ -322,6 +328,37 @@ MAX_UNHEDGED_CAP = 100
 MAX_REST_MS = 60_000
 MAX_SETTLE_STOP_SECONDS = 3600
 MAX_HEDGE_CAP_CENTS = 98.0
+# The instrument groups the auto trader can be active in (the settings tab), by a market's group:
+# a game's Kalshi event ticker (its own markets and its extras), SOCCER, or BTC: by kind, 15 minute, or
+# Kalshi's hourly "at or above" events, of which the one closing at 5PM ET is the daily.
+INSTRUMENT_GROUPS = {
+    "football": "Football (NFL, college)",
+    "basketball": "Basketball (NBA, college)",
+    "soccer": "Soccer",
+    "btc_daily": "BTC daily",
+    "btc_hourly": "BTC hourly",
+    "btc_15m": "BTC 15 minute",
+}
+DAILY_CLOSE = "5PM ET"  # Kalshi's daily Bitcoin event closes then (extras.hour_label's "5PM ET Dec 11")
+FOOTBALL = ("KXNFL", "KXNCAAF")
+BASKETBALL = ("KXNBA", "KXNCAAMB")
+
+
+def instrument_group(market: dict) -> str | None:
+    """A tradeable market's instrument group (INSTRUMENT_GROUPS), or None if it's none of them."""
+    group = market.get("group") or ""
+    if group == "BTC":
+        kind = market.get("kind") or ""
+        if kind.startswith("15 min"):
+            return "btc_15m"
+        return "btc_daily" if kind.startswith(DAILY_CLOSE) else "btc_hourly"
+    if group == "SOCCER":
+        return "soccer"
+    if group.startswith(FOOTBALL):
+        return "football"
+    if group.startswith(BASKETBALL):
+        return "basketball"
+    return None
 
 
 @dataclass
@@ -345,7 +382,10 @@ class Options:
     - the market hedge (live): when one leg fills and the other doesn't right away, the other is
       cancelled if it may still be working, then sent again at market for what's missing
       (live_orders.hedge_at_market), no worse than market_hedge_cents past the price seen for that
-      leg (None: no cap)."""
+      leg (None: no cap);
+    - the instrument groups it's active in (INSTRUMENT_GROUPS): it trades only markets in them;
+    - the resting hold: a resting order stays put until Kalshi moves more than rest_hold_cents from
+      the price it was priced against (app/resting.py). None: off, kept fair on every move."""
     paper_delay_on: bool = False
     paper_delay_ms: int = 250
     cushion_cents: float | None = None
@@ -361,6 +401,8 @@ class Options:
     settle_stop_seconds: int = 60
     market_hedge: bool = False
     market_hedge_cents: float | None = None
+    instrument_groups: list[str] = field(default_factory=lambda: list(INSTRUMENT_GROUPS))
+    rest_hold_cents: float | None = None
 
     def delay(self, live: bool) -> int:
         """Milliseconds to hold a new order back: none for a live one, or with paper latency off."""
@@ -370,7 +412,7 @@ class Options:
 def check_options(paper_delay_on: bool, paper_delay_ms, cushion_cents, fast_move_cents=None, fast_seconds=2.0,
                   max_past_cents=None, order_type="ioc", rest_edge_cents=3.0, worst_hedge_cents=2.0, unhedged_cap=0,
                   rest_markets=3, min_rest_ms=2000, settle_stop_seconds=60, market_hedge=False,
-                  market_hedge_cents=None) -> Options:
+                  market_hedge_cents=None, instrument_groups=None, rest_hold_cents=None) -> Options:
     """Options, checked (raises ValueError)."""
     from app import live_orders
     if paper_delay_ms != int(paper_delay_ms) or not 0 <= paper_delay_ms <= MAX_DELAY_MS:
@@ -400,11 +442,17 @@ def check_options(paper_delay_on: bool, paper_delay_ms, cushion_cents, fast_move
         raise ValueError(f"the stop before settlement must be a whole number of seconds, 0 to {MAX_SETTLE_STOP_SECONDS}")
     if market_hedge_cents is not None and not 0 <= market_hedge_cents <= MAX_HEDGE_CAP_CENTS:
         raise ValueError(f"the market hedge's worst price must be 0 to {MAX_HEDGE_CAP_CENTS:g} cents past the price seen")
+    if rest_hold_cents is not None and not 0 <= rest_hold_cents <= MAX_GUARD_CENTS:
+        raise ValueError(f"the resting hold must be 0 to {MAX_GUARD_CENTS:g} cents")
+    groups = list(INSTRUMENT_GROUPS) if instrument_groups is None else list(instrument_groups)
+    if unknown := [g for g in groups if g not in INSTRUMENT_GROUPS]:
+        raise ValueError(f"unknown instrument groups: {', '.join(map(str, unknown))}")
+    groups = [g for g in INSTRUMENT_GROUPS if g in groups]  # in order, once each
     cents = lambda v: None if v is None else round(float(v), 2)
     return Options(bool(paper_delay_on), int(paper_delay_ms), cents(cushion_cents), cents(fast_move_cents),
                    round(float(fast_seconds), 2), cents(max_past_cents), order_type, cents(rest_edge_cents),
                    cents(worst_hedge_cents), int(unhedged_cap), int(rest_markets), int(min_rest_ms), int(settle_stop_seconds),
-                   bool(market_hedge), cents(market_hedge_cents))
+                   bool(market_hedge), cents(market_hedge_cents), groups, cents(rest_hold_cents))
 
 
 def load_options() -> Options:
@@ -417,7 +465,10 @@ def load_options() -> Options:
     number = lambda v: None if v is None else float(v)
     return Options(bool(row[0]), int(row[1]), number(row[2]), number(row[3]), float(row[4]), number(row[5]),
                    str(row[6]), float(row[7]), float(row[8]), int(row[9]), int(row[10]), int(row[11]), int(row[12]),
-                   bool(row[13]), number(row[14]))
+                   bool(row[13]), number(row[14]),
+                   # None: never set, so every group (a group added later is on too)
+                   list(INSTRUMENT_GROUPS) if row[15] is None else [g for g in row[15] if g in INSTRUMENT_GROUPS],
+                   number(row[16]))
 
 
 def save_options(options: Options) -> None:

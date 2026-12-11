@@ -246,7 +246,7 @@ def test_the_settings_are_saved_and_checked(monkeypatch) -> None:
     saved: list = []
     monkeypatch.setattr(predictions.broadcaster, "auto", auto_trader.AutoTrader())
     monkeypatch.setattr(predictions.broadcaster, "games", lambda: [
-        {"symbol": "Cowboys win", "id": "G", "title": "DAL@SEA", "volume": 900, "fees": {"Kalshi": 0.07, "Polymarket": 0.0}}])
+        {"symbol": "Cowboys win", "id": "KXNFLGAME-G", "title": "DAL@SEA", "volume": 900, "fees": {"Kalshi": 0.07, "Polymarket": 0.0}}])
     monkeypatch.setattr(auto_trader, "save", saved.append)
     client = local_client(monkeypatch, PaperTrader())
     ok = client.put("/api/predictions/trading/auto/settings", json={"quantity": 10, "edge": 0.02, "min_volume": 500, "top": 5})
@@ -326,3 +326,14 @@ def test_decide_says_how_far_past_the_threshold_the_book_is() -> None:
     depth = {"Kalshi": {"bids": [(0.50, 10)], "asks": [(0.51, 10)]}, "Polymarket": {"bids": [(0.40, 10)], "asks": [(0.41, 10)]}}
     decision = auto_trader.decide(auto_trader.Settings(quantity=1, edge=0.01), snapshot, depth, {"Kalshi": 0.07, "Polymarket": 0.0}, details)
     assert decision and decision[0] == "sell" and details["past"] == round(0.09 - decision[1], 4)
+
+
+def test_its_pnl_by_market_is_rebuilt_from_what_the_legs_really_filled_at() -> None:
+    live = {"auto": True, "live": True, "symbol": "BTC", "quantity": 1.0, "gross_pnl": 0.08, "fees": 0.03, "net_pnl": 0.05, "legs": [
+        {"platform": "Kalshi", "action": "sell", "price": 0.34, "fee": 0.0158, "status": "filled", "quantity": 1.0},
+        {"platform": "Polymarket", "action": "buy", "price": 0.24, "fee": 0.0, "status": "unfilled", "quantity": 0.0}]}
+    paper = {"auto": True, "live": False, "symbol": "BTC", "quantity": 2.0, "gross_pnl": 0.1, "fees": 0.04, "net_pnl": 0.06, "legs": []}
+    by_hand = {**paper, "auto": False}
+    tallies = auto_trader.tallies_of([live, paper, by_hand])
+    assert (tallies["live"]["BTC"].contracts, tallies["live"]["BTC"].net) == (0.0, -0.0158)  # one-sided: no profit, a fee
+    assert (tallies["paper"]["BTC"].fills, tallies["paper"]["BTC"].net) == (1, 0.06)

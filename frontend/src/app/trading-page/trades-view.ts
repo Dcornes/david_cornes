@@ -1,8 +1,11 @@
 import { DatePipe, DecimalPipe } from '@angular/common';
 import { Component, computed, input, OnInit, signal } from '@angular/core';
-import { PaperFill } from '../predictions-page/paper';
+import { PaperFill, PaperOrder } from '../predictions-page/paper';
 import { execution, Execution } from './analytics-stats';
-import { hedgeOf, TradeLegs } from './trade-legs';
+import { filled, hedgeOf, TradeLegs, waiting } from './trade-legs';
+
+/** A row of the trades table: a fill, or an order that ended with nothing filled. */
+type Entry = { kind: 'trade'; e: Execution; key: string } | { kind: 'unfilled'; order: PaperOrder; key: string };
 
 /** Trades listed at most (newest first). */
 const ROWS = 300;
@@ -63,6 +66,7 @@ export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], secon
       <div class="tools">
         <input type="search" placeholder="Search markets" aria-label="Search trades" [value]="search()" (input)="search.set($any($event.target).value)" />
         <label><input type="checkbox" [checked]="onlyUnhedged()" (change)="onlyUnhedged.set($any($event.target).checked)" /> Unhedged only</label>
+        <label title="Orders that ended with nothing filled (an immediate-or-cancel order that didn't match)"><input type="checkbox" [checked]="showUnfilled()" (change)="showUnfilled.set($any($event.target).checked)" /> Unfilled orders</label>
         <button type="button" class="refresh" (click)="load()" [disabled]="loading()">{{ loading() ? 'Reading…' : 'Refresh' }}</button>
         <span class="muted">{{ rows().length }} of {{ all().length }} trades ({{ live() ? 'live' : 'paper' }}) · {{ unhedgedCount() }} unhedged</span>
         @if (error()) { <span class="error" role="alert">{{ error() }}</span> }
@@ -82,12 +86,28 @@ export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], secon
             </tr>
           </thead>
           <tbody>
-            @for (e of rows(); track key(e, $index)) {
-              @let open = opened().has(key(e, $index));
+            @for (entry of rows(); track entry.key) {
+              @if (entry.kind === 'unfilled') {
+                @let o = entry.order;
+                <tr class="unfilled">
+                  <td></td>
+                  <td>{{ o.placed | date: 'MMM d, h:mm:ss a' }}</td>
+                  <th scope="row" class="name">{{ o.symbol }}@if (o.live) {<span class="tag live">live</span>}<span class="tag">not filled</span></th>
+                  <td [class]="o.side">{{ o.side === 'buy' ? 'Buy' : 'Sell' }}</td>
+                  <td>{{ o.quantity | number: '1.0-2' }}</td>
+                  <td>{{ o.delay_ms == null ? '–' : ms(o.delay_ms) }}</td>
+                  <td>{{ o.arrival == null ? '–' : cents(o.arrival) }}</td><td>{{ cents(o.price) }}</td><td>–</td><td>–</td>
+                  <td colspan="2" class="muted left" [title]="'Order ' + o.id">{{ o.status }}{{ o.reason ? ' (' + o.reason + ')' : '' }}: nothing filled{{ o.live ? ', so no legs were sent' : '' }}</td>
+                  <td class="hedge none">–</td><td>–</td><td>–</td>
+                </tr>
+              } @else {
+              @let e = entry.e;
+              @let k = entry.key;
+              @let open = opened().has(k);
               @let h = hedge(e);
               <tr [class.unhedged]="h.state === 'unhedged'">
                 <td>
-                  <button type="button" class="toggle" [attr.aria-expanded]="open" [attr.aria-label]="(open ? 'Close ' : 'Open ') + e.fill.symbol + ' legs'" (click)="toggle(key(e, $index))">
+                  <button type="button" class="toggle" [attr.aria-expanded]="open" [attr.aria-label]="(open ? 'Close ' : 'Open ') + e.fill.symbol + ' legs'" (click)="toggle(k)">
                     <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true" [class.open]="open"><path d="M3 1.5 7 5l-4 3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>
                   </button>
                 </td>
@@ -101,7 +121,9 @@ export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], secon
                 @for (platform of platforms; track platform) {
                   @let leg = legOf(e, platform);
                   <td [class]="leg ? 'leg-' + leg.action : ''" [title]="leg ? leg.action + ' YES' : ''">
-                    @if (leg) {
+                    @if (leg && unfilledLeg(e, platform); as why) {
+                      <span class="not-filled" [title]="leg.action + ' YES at ' + (leg.price * 100 | number: '1.1-1') + '¢ was sent'">not filled ({{ why }})</span>
+                    } @else if (leg) {
                       {{ leg.expected == null ? '–' : (leg.expected * 100 | number: '1.1-1') }} → {{ leg.price * 100 | number: '1.1-1' }}
                       <span [class]="tone(leg.slippage)">({{ signed(leg.slippage) }})</span>
                     } @else { – }
@@ -109,8 +131,24 @@ export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], secon
                 }
                 <td class="hedge" [class]="'hedge ' + h.state">{{ h.state === 'hedged' ? 'Yes' : h.state === 'unhedged' ? 'No (' + (h.unhedged | number: '1.0-2') + ')' : h.state === 'waiting' ? 'Waiting' : 'Neither filled' }}</td>
                 <td>{{ wait(e.wait) }}</td>
-                <td [class]="pnl(e.fill.net_pnl)">{{ money(e.fill.net_pnl) }}</td>
+                <td [class]="pnl(e.fill.net_pnl)" [title]="e.fill.expected_net_pnl == null ? '' : 'From what the legs filled at; the paper book expected ' + money(e.fill.expected_net_pnl)">{{ money(e.fill.net_pnl) }}</td>
               </tr>
+              @for (leg of hedgedLegs(e); track leg.platform) {
+                @let mh = leg.market_hedge!;
+                <tr class="market-hedge">
+                  <td></td>
+                  <td>{{ e.fill.at | date: 'MMM d, h:mm:ss a' }}</td>
+                  <th scope="row" class="name">↳ Market hedge <span class="muted">{{ leg.platform }} · {{ e.fill.symbol }}</span></th>
+                  <td [class]="leg.action">{{ leg.action === 'buy' ? 'Buy' : 'Sell' }} YES</td>
+                  <td>{{ mh.quantity | number: '1.0-2' }}</td>
+                  <td>–</td><td>–</td>
+                  <td>{{ mh.limit == null ? 'market' : cents(mh.limit) }}</td>
+                  <td><strong>{{ mh.price == null ? '–' : cents(mh.price) }}</strong></td>
+                  <td>–</td>
+                  <td colspan="2" class="left" [class.not-filled]="mh.filled < mh.quantity - 1e-9">{{ mh.filled | number: '1.0-2' }} of {{ mh.quantity | number: '1.0-2' }} filled ({{ mh.status }})</td>
+                  <td>–</td><td>–</td><td>–</td>
+                </tr>
+              }
               @if (open) {
                 <tr class="detail">
                   <td></td>
@@ -119,6 +157,7 @@ export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], secon
                     <p class="muted small">{{ h.label }} · order {{ e.fill.order_id }}{{ e.fill.auto ? ' (auto trader)' : '' }}{{ e.fill.trade_id ? ' · trade ' + e.fill.trade_id : '' }}</p>
                   </td>
                 </tr>
+              }
               }
             } @empty {
               <tr><td colspan="15" class="muted">{{ loading() ? 'Reading the trades…' : 'No trades match.' }}</td></tr>
@@ -193,6 +232,10 @@ export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], secon
     .hedge.waiting, .hedge.none { color: var(--muted); }
     tr.unhedged > td:first-child { box-shadow: inset 3px 0 #d4a017; }
     .error { color: #e34948; }
+    tr.unfilled > td, tr.unfilled > th { color: var(--muted); }
+    tr.market-hedge > td, tr.market-hedge > th { background: color-mix(in srgb, #d4a017 8%, transparent); }
+    .left { text-align: left; }
+    .not-filled { color: #d4a017; font-weight: 600; }
     .small { margin: 0.3rem 0 0; font-size: 0.7rem; }
     .outside h3 { margin: 0.5rem 0 0.3rem; font-size: 0.85rem; }
     .outside h3 .muted { font-weight: 400; font-size: 0.72rem; }
@@ -203,10 +246,14 @@ export class TradesView implements OnInit {
   /** The fills on show (live or paper, as the screen is), oldest first. */
   readonly fills = input<PaperFill[]>([]);
   readonly live = input(false);
+  /** The orders on show (live or paper, as the screen is). */
+  readonly orders = input<PaperOrder[]>([]);
 
   protected readonly platforms = ['Kalshi', 'Polymarket'];
   /** Every fill since the paper accounts' last reset (and every live one), from the database. */
   private readonly review = signal<PaperFill[] | null>(null);
+  private readonly reviewOrders = signal<PaperOrder[] | null>(null);
+  protected readonly showUnfilled = signal(true);
   protected readonly loading = signal(false);
   protected readonly error = signal('');
   protected readonly search = signal('');
@@ -232,7 +279,31 @@ export class TradesView implements OnInit {
       .filter((f) => words.every((w) => f.symbol.toLowerCase().includes(w)))
       .filter((f) => !this.onlyUnhedged() || hedgeOf(f).state === 'unhedged');
   });
-  protected readonly rows = computed<Execution[]>(() => this.matching().slice(0, ROWS).map(execution));
+  /** Orders that ended with nothing filled (not open any more), of the mode on show. */
+  protected readonly unfilled = computed(() => {
+    const byId = new Map<number, PaperOrder>();
+    for (const o of [...(this.reviewOrders() ?? []), ...this.orders()]) {
+      byId.set(o.id, o);
+    }
+    return [...byId.values()].filter((o) => !!o.live === this.live() && o.status !== 'open' && o.filled <= 0);
+  });
+
+  /** The trades, and unfilled orders when shown, newest first. */
+  protected readonly rows = computed<Entry[]>(() => {
+    const words = this.search().trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const entries: (Entry & { at: string })[] = this.matching().slice(0, ROWS).map((f, i) => {
+      const e = execution(f);
+      return { kind: 'trade' as const, e, key: this.key(e, i), at: f.at };
+    });
+    if (this.showUnfilled() && !this.onlyUnhedged()) {
+      for (const o of this.unfilled()) {
+        if (words.every((w) => o.symbol.toLowerCase().includes(w))) {
+          entries.push({ kind: 'unfilled', order: o, key: `order-${o.id}`, at: o.placed });
+        }
+      }
+    }
+    return entries.sort((a, b) => b.at.localeCompare(a.at)).slice(0, ROWS);
+  });
   protected readonly unhedgedCount = computed(() => this.all().filter((f) => hedgeOf(f).state === 'unhedged').length);
 
   protected readonly days = 7;
@@ -279,6 +350,7 @@ export class TradesView implements OnInit {
         throw new Error(body?.detail ?? `HTTP ${response.status}`);
       }
       this.review.set(body.fills as PaperFill[]);
+      this.reviewOrders.set((body.orders ?? null) as PaperOrder[] | null);
       this.error.set('');
     } catch (error) {
       this.error.set(`Couldn't read every trade (${(error as Error).message}): the latest only`);
@@ -301,6 +373,24 @@ export class TradesView implements OnInit {
 
   protected hedge(e: Execution) {
     return hedgeOf(e.fill);
+  }
+
+  /** Why a leg filled nothing (its status), or '' if it filled. */
+  protected unfilledLeg(e: Execution, platform: string): string {
+    const leg = e.fill.legs.find((l) => l.platform === platform);
+    if (!leg || waiting(e.fill, leg) || filled(e.fill, leg) > 1e-9) {
+      return '';
+    }
+    return leg.status ?? 'unfilled';
+  }
+
+  /** The legs a market hedge was sent for. */
+  protected hedgedLegs(e: Execution) {
+    return e.fill.legs.filter((l) => !!l.market_hedge);
+  }
+
+  protected cents(value: number): string {
+    return (Math.round(value * 10000) / 100).toString();
   }
 
   protected legOf(e: Execution, platform: string) {

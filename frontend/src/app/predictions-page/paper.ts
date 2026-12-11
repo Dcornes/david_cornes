@@ -28,6 +28,9 @@ export interface PaperOrder {
   /** A live reload order's clip has filled: the next waits for both platforms to fill its legs. */
   waiting?: boolean;  /** Its book's best price to trade against when it went in (ask for a buy, bid for a sell; null before it was recorded). */
   arrival?: number | null;
+  /** Placed by the auto trader, and a paper order's simulated latency (milliseconds). */
+  auto?: boolean;
+  delay_ms?: number | null;
 }
 
 export interface PaperLeg {
@@ -80,6 +83,10 @@ export interface TradingOptions {
   market_hedge?: boolean;
   /** Its worst price, cents past the price seen for the leg (null: no cap). */
   market_hedge_cents?: number | null;
+  /** The instrument groups the auto trader is active in (football, basketball, soccer, btc_daily, btc_hourly, btc_15m). */
+  instrument_groups?: string[];
+  /** Resting: an order stays put until Kalshi moves more than this many cents (null: off). */
+  rest_hold_cents?: number | null;
 }
 
 /** A resting order on Polymarket (the shown team's terms) and the Kalshi price it was priced against. */
@@ -140,6 +147,9 @@ export interface PaperFill {
   ticker?: string | null;
   /** A resting Polymarket order's fill hedged on Kalshi (the auto trader's other order type). */
   resting?: boolean;
+  /** A live fill: the P/L the paper book expected when it matched (gross_pnl and net_pnl are from what the legs filled at). */
+  expected_gross_pnl?: number;
+  expected_net_pnl?: number;
 }
 
 /** A platform's paper account: positions are YES contracts by symbol (below zero: NO). */

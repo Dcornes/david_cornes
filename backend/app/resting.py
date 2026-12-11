@@ -18,9 +18,15 @@ On every price change (update) each order is kept fair:
 - pulled at once when Kalshi moved so that its price no longer clears the edge, when the market
   can't be quoted (the caller's reason: a fast market, near settlement, a platform down, not
   enough money), or when Kalshi lacks the depth to hedge;
+- kept through a gap in Kalshi's depth (no price, or less than the quantity at it) shorter than
+  DEPTH_GRACE_SECONDS, then pulled;
 - moved (cancelled, then placed again at the new price once the cancel is confirmed, as
   Polymarket advises: placing first could leave both live) when its price could improve by a cent
   or more and it has rested at least min_rest_ms.
+With a hold (the settings tab's rest_hold_cents), an order stays put, neither moved nor pulled for
+Kalshi's price, until Kalshi has moved more than that many cents from the price it was priced
+against: fewer orders and cancels, but while Kalshi is within the hold the order may clear up to
+that much less than the edge (and its hedge is allowed that much further, so a fill still hedges).
 
 A fill (Polymarket's order stream live, Polymarket's book trading through the price on paper) is
 handed to the caller to hedge on Kalshi at the quote's Kalshi price or better, down to
@@ -44,6 +50,11 @@ log = logging.getLogger(__name__)
 
 TICK = 0.01
 ACTIONS = ("buy", "sell")  # on Polymarket
+# Kalshi's depth missing for less than this keeps an order resting (its book's best level flickers:
+# on 2026-12-11 hundreds of orders a minute were placed and pulled over a 1-contract gap). A fill
+# meanwhile may find nothing on Kalshi to hedge on.
+DEPTH_GRACE_SECONDS = float(os.environ.get("REST_DEPTH_GRACE_SECONDS") or 1.5)
+DEPTH_GAPS = ("not enough at Kalshi's", "no Kalshi bid", "no Kalshi ask")
 MAX_PLACES_PER_MINUTE = int(os.environ.get("REST_MAX_PLACES_PER_MINUTE") or 120)  # live: past this it stops itself
 SEEN_EXECUTIONS = 5000
 
@@ -65,6 +76,7 @@ class Quote:
     cancel_wanted: str | None = None  # pull it as soon as it's placed: why
     why: str | None = None  # why it was pulled
     is_yes: bool = True  # Polymarket's market is the shown team's YES (else its prices are 1 − ours)
+    gap_since: float | None = None  # Kalshi's depth to hedge on has been missing since (monotonic)
 
     def left(self) -> float:
         return round(self.quantity - self.filled, 6)
@@ -113,10 +125,11 @@ def quote_price(action: str, quotes: dict, kalshi_rate: float | None, edge: floa
     return price, kalshi
 
 
-def hedge_limit(quote: Quote, worst_cents: float) -> float:
+def hedge_limit(quote: Quote, worst_cents: float, hold_cents: float | None = None) -> float:
     """The worst price its hedge may fill at on Kalshi: selling (after buying on Polymarket) down to
-    worst_cents below the Kalshi bid it was priced against, buying up to worst_cents above the ask."""
-    worst = worst_cents / 100
+    worst_cents below the Kalshi bid it was priced against, buying up to worst_cents above the ask;
+    with a hold, that much further too (Kalshi may have moved that far while the order stayed put)."""
+    worst = (worst_cents + (hold_cents or 0)) / 100
     limit = quote.kalshi_price - worst if quote.action == "buy" else quote.kalshi_price + worst
     return round(min(0.99, max(0.01, limit)), 2)
 
@@ -162,8 +175,16 @@ class Rester:
             if quote is not None and quote.live != live:
                 why = why or "switched between paper and live"
             wanted, against = (None, why) if why else quote_price(action, quotes, kalshi_rate, options.rest_edge_cents / 100, quantity)
+            if quote is not None and not why and wanted is None and str(against).startswith(DEPTH_GAPS):
+                quote.gap_since = now if quote.gap_since is None else quote.gap_since
+                if now - quote.gap_since < DEPTH_GRACE_SECONDS and quote.state in ("placing", "resting"):
+                    notes.append(f"{quote.action} {quote.left():g} at {quote.price:.2f}: resting through a gap in Kalshi's depth ({against})")
+                    continue
+            elif quote is not None and wanted is not None:
+                quote.gap_since = None
             if quote is not None:
-                notes.append(self._keep(quote, wanted, against, options.min_rest_ms / 1000, now))
+                notes.append(self._keep(quote, wanted, against, options.min_rest_ms / 1000, now,
+                                        (getattr(options, "rest_hold_cents", None) or 0) / 100))
                 continue
             if wanted is None:
                 notes.append(f"{action}: {against}")
@@ -177,10 +198,12 @@ class Rester:
         self.notes[symbol] = "; ".join(notes)
         return self.notes[symbol]
 
-    def _keep(self, quote: Quote, wanted: float | None, against, min_rest: float, now: float) -> str:
-        """Keep, move or pull a quote not done yet."""
+    def _keep(self, quote: Quote, wanted: float | None, against, min_rest: float, now: float, hold: float = 0.0) -> str:
+        """Keep, move or pull a quote not done yet. `hold` (dollars): leave it be while Kalshi is
+        within that much of the price it was priced against."""
+        held = bool(hold) and wanted is not None and abs(against - quote.kalshi_price) <= hold + 1e-9
         if quote.state == "placing":
-            if wanted is None or worse(quote, wanted):
+            if wanted is None or (worse(quote, wanted) and not held):
                 quote.cancel_wanted = against if wanted is None else "Kalshi moved"
             return f"{quote.action} {quote.left():g} at {quote.price:.2f}: placing"
         if quote.state == "cancelling":
@@ -188,6 +211,9 @@ class Rester:
         if wanted is None:
             self._pull(quote, str(against))
             return f"{quote.action}: pulled ({against})"
+        if held:
+            return (f"{quote.action} {quote.left():g} at {quote.price:.2f} (Kalshi {quote.kalshi_price:.2f}, now {against:.2f}, "
+                    f"within {hold * 100:g}¢): resting")
         if worse(quote, wanted):
             self._pull(quote, f"Kalshi moved: {quote.price:.2f} no longer clears the edge (now {wanted:.2f})")
             return f"{quote.action}: pulled (Kalshi moved)"

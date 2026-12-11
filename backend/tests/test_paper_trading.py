@@ -404,10 +404,24 @@ def test_a_live_fill_counts_only_what_both_platforms_filled() -> None:
             "legs": [leg("Kalshi", "buy", "failed", 0.0, 0.2), leg("Polymarket", "sell", "unfilled", 0.0, 0.2)]}
     none = actual(fill)
     assert none["quantity"] == 0 and none["matched_quantity"] == 10 and none["net_pnl"] == 0 and none["fees"] == 0
-    half = actual({**fill, "legs": [leg("Kalshi", "buy", "partial", 5.0, 0.2), leg("Polymarket", "sell", "filled", 10.0, 0.2)]})
+    # each leg's fee is what its platform charged on what it filled; its price, what it filled at
+    half = actual({**fill, "legs": [{**leg("Kalshi", "buy", "partial", 5.0, 0.1), "price": 0.45}, leg("Polymarket", "sell", "filled", 10.0, 0.2)]})
     assert half["quantity"] == 5 and half["gross_pnl"] == 0.25 and half["fees"] == 0.3 and half["net_pnl"] == -0.05
     assert [l["quantity"] for l in half["legs"]] == [5.0, 10.0]  # the Polymarket leg's other 5 are held, unhedged
     sending = {**fill, "legs": [leg("Kalshi", "buy", "sending", 0.0, 0.2), leg("Polymarket", "sell", "sending", 0.0, 0.2)]}
     assert actual(sending) is sending  # not answered yet: as matched
     paper = {**fill, "live": False}
     assert actual(paper) is paper
+
+
+def test_a_live_fills_pnl_is_what_the_legs_really_filled_at() -> None:
+    """The paper book matched at a 5¢ spread, but the live legs filled at 34¢ both ways: no profit, fees lost."""
+    from app.paper_trading import actual
+    fill = {"live": True, "quantity": 1.0, "gross_pnl": 0.08, "fees": 0.0258, "net_pnl": 0.0542, "legs": [
+        {"platform": "Kalshi", "action": "sell", "price": 0.34, "fee": 0.0158, "status": "filled", "quantity": 1.0},
+        {"platform": "Polymarket", "action": "buy", "price": 0.34, "fee": 0.02, "status": "filled", "quantity": 1.0}]}
+    real = actual(fill)
+    assert (real["gross_pnl"], real["fees"], real["net_pnl"]) == (0.0, 0.0358, -0.0358)
+    assert real["expected_net_pnl"] == 0.0542
+    one_sided = actual({**fill, "legs": [fill["legs"][0], {**fill["legs"][1], "status": "unfilled", "quantity": 0.0}]})
+    assert (one_sided["quantity"], one_sided["gross_pnl"], one_sided["net_pnl"]) == (0.0, 0.0, -0.0158)  # Kalshi's fee was paid

@@ -166,6 +166,8 @@ class KalshiTrade(Base):
     position: Mapped[Decimal | None] = mapped_column(Numeric(16, 2))  # in the market, after the leg
     fee: Mapped[Decimal | None] = mapped_column(Numeric(14, 6))
     latency_ms: Mapped[int | None] = mapped_column(Integer)  # a live leg: fill seen to the platform's answer (0015)
+    # a market hedge sent for this leg (0025, live_orders.hedge_at_market): what was sent, filled and at what price
+    market_hedge: Mapped[dict | None] = mapped_column(JSONB)
     traded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
@@ -191,6 +193,8 @@ class PolymarketTrade(Base):
     position: Mapped[Decimal | None] = mapped_column(Numeric(16, 2))  # in the market, after the leg
     fee: Mapped[Decimal | None] = mapped_column(Numeric(14, 6))
     latency_ms: Mapped[int | None] = mapped_column(Integer)  # a live leg: fill seen to the platform's answer (0015)
+    # a market hedge sent for this leg (0025, live_orders.hedge_at_market): what was sent, filled and at what price
+    market_hedge: Mapped[dict | None] = mapped_column(JSONB)
     traded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
@@ -245,6 +249,10 @@ class AutoTradingSettings(Base):
     market_hedge: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=false())
     # its worst price, cents past the price seen (migration 0024); null: no cap
     market_hedge_cents: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
+    # the instrument groups the auto trader is active in (0026, auto_trader.INSTRUMENT_GROUPS); NULL: all
+    instrument_groups: Mapped[list[str] | None] = mapped_column(ARRAY(Text))
+    # resting: an order stays put until Kalshi moves more than this many cents (0026); null: off
+    rest_hold_cents: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 

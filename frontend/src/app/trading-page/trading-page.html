@@ -169,7 +169,7 @@
     <app-spray-table [games]="games() ?? []" [extras]="extraLists()" [snapshots]="snapshots()" [funds]="funds()"
                      [live]="!!liveTrading()?.on" (expand)="listExtras($event)" (open)="viewMarket($event)" />
   } @else if (view() === 'trades') {
-    <app-trades-view [fills]="shownFills()" [live]="isLive()" />
+    <app-trades-view [fills]="shownFills()" [orders]="shownOrders()" [live]="isLive()" />
   } @else if (view() === 'orders') {
     <div class="orders-tab">
       <section class="card" aria-label="Working orders">

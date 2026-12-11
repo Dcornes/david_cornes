@@ -19,6 +19,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import datetime
 
+from psycopg.types.json import Jsonb
+
 from app import db, paper_trading
 
 log = logging.getLogger(__name__)
@@ -126,15 +128,16 @@ def insert_leg(platform: str) -> str:
     return f"""
         INSERT INTO {table} (trade_id, client_order_id, live, {instrument}, exchange_order_id,
                              exchange_trade_ids, status, message, action, limit_price, price, quantity,
-                             fee, best_price, best_quantity, position, latency_ms, traded_at)
+                             fee, best_price, best_quantity, position, latency_ms, market_hedge, traded_at)
         VALUES (%(trade_id)s, %(client_order_id)s, %(live)s, %(instrument)s, %(exchange_order_id)s,
                 %(exchange_trade_ids)s, %(status)s, %(message)s, %(action)s, %(limit_price)s, %(price)s,
-                %(quantity)s, %(fee)s, %(best_price)s, %(best_quantity)s, %(position)s, %(latency_ms)s, %(at)s)
+                %(quantity)s, %(fee)s, %(best_price)s, %(best_quantity)s, %(position)s, %(latency_ms)s,
+                %(market_hedge)s, %(at)s)
         ON CONFLICT (trade_id) DO UPDATE
         SET exchange_order_id = EXCLUDED.exchange_order_id, exchange_trade_ids = EXCLUDED.exchange_trade_ids,
             status = EXCLUDED.status, message = EXCLUDED.message, limit_price = EXCLUDED.limit_price,
             price = EXCLUDED.price, quantity = EXCLUDED.quantity, fee = EXCLUDED.fee,
-            position = EXCLUDED.position, latency_ms = EXCLUDED.latency_ms
+            position = EXCLUDED.position, latency_ms = EXCLUDED.latency_ms, market_hedge = EXCLUDED.market_hedge
     """
 
 
@@ -142,7 +145,7 @@ def load_legs(platform: str) -> str:
     table, _ = TABLES[platform]
     return f"""
         SELECT trade_id, action, price, quantity, fee, status, message, limit_price, exchange_order_id,
-               exchange_trade_ids, best_price, best_quantity, position, latency_ms
+               exchange_trade_ids, best_price, best_quantity, position, latency_ms, market_hedge
         FROM {table}
     """
 
@@ -220,7 +223,8 @@ def rows(orders: list[paper_trading.Order], fills: list[dict], instruments: dict
                 "action": leg["action"], "limit_price": leg.get("limit_price"), "price": leg["price"],
                 "quantity": leg.get("quantity", fill["quantity"]), "fee": leg["fee"],
                 "best_price": leg.get("best_price"), "best_quantity": leg.get("best_quantity"),
-                "position": leg.get("position"), "latency_ms": leg.get("latency_ms"), "at": fill["at"],
+                "position": leg.get("position"), "latency_ms": leg.get("latency_ms"),
+                "market_hedge": Jsonb(leg["market_hedge"]) if leg.get("market_hedge") else None, "at": fill["at"],
             }))
     return order_rows, trade_rows, leg_rows
 
@@ -268,6 +272,7 @@ def to_order(row: tuple) -> paper_trading.Order:
 def to_leg(platform: str, row: tuple) -> dict:
     _, action, price, quantity, fee, status, message, limit_price, order_id, trade_ids, best, best_quantity, position, *rest = row
     latency = rest[0] if rest else None
+    market_hedge = rest[1] if len(rest) > 1 else None
     leg = {"platform": platform, "action": action, "price": float(price), "status": status,
            "best_price": number(best), "best_quantity": number(best_quantity), "fee": number(fee),
            "position": number(position)}
@@ -276,6 +281,8 @@ def to_leg(platform: str, row: tuple) -> dict:
                 "exchange_trade_ids": list(trade_ids) if trade_ids else None, "message": message}
         if latency is not None:
             leg["latency_ms"] = int(latency)
+        if market_hedge:
+            leg["market_hedge"] = market_hedge
     return leg
 
 

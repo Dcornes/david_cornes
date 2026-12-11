@@ -19,6 +19,7 @@ import concurrent.futures
 import dataclasses
 import logging
 import os
+import math
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -52,6 +53,9 @@ FEES_RETRY_SECONDS = 15 * 60  # ...and to try again after an error
 PLATFORMS = ("Kalshi", "Polymarket")
 EXTRAS_SECONDS = 600  # a game's (or Bitcoin's) list of extra markets older than this is listed again
 LISTINGS_PAUSE_SECONDS = 5  # between passes of keep_listings over the games on show (a local server: no need to spare it)
+EXIT_WAIT_SECONDS = 5.0  # stopping: how long to wait for resting orders' placings to be answered, to cancel them
+BTC_15M_RETRY_SECONDS = 3.0  # the next 15-minute window: listed again this often until it's there
+BTC_15M_TRIES = 40  # (about two minutes)
 BTC_LIST_SECONDS = 60  # Bitcoin's list is listed again sooner: its hourly strikes roll over every hour
 DOWN_SECONDS = 5  # a platform whose prices have been down this long has every working order cancelled
 # A platform whose books haven't changed for FROZEN_SECONDS while the other's changed at least
@@ -140,6 +144,7 @@ class GameBroadcaster(QuoteBroadcaster):
         self.auto.on_stop = lambda: self.rester.pull_all("the auto trader stopped")
         self.order_stream_up = False  # Polymarket US's private websocket (its order updates) is connected
         self._resting: set[asyncio.Task] = set()  # resting orders' placings, cancels and hedges under way
+        self.stopping = False  # the server is stopping: no new resting orders (cancel_resting_on_exit)
         self._publish_soon: asyncio.TimerHandle | None = None  # a coalesced publish waiting (publish_paper_soon)
 
     def publish(self, snapshot: dict) -> None:
@@ -235,6 +240,9 @@ class GameBroadcaster(QuoteBroadcaster):
         quote.is_yes = markets.get("polymarket_is_yes", True)
         if not quote.live:
             return
+        if self.stopping:  # nothing would follow it after the server stops
+            self.rester.placed(quote, {"status": "refused", "message": "the server is stopping"})
+            return
         market, signer = markets.get("Polymarket"), polymarket_us.key()
         if not market or signer is None:
             self.rester.placed(quote, {"status": "refused", "message": "no Polymarket US market" if not market else "no Polymarket US key"})
@@ -285,7 +293,7 @@ class GameBroadcaster(QuoteBroadcaster):
         markets = self.instruments().get(symbol, {})
         ticker = markets.get("Kalshi")
         kalshi_action = "sell" if quote.action == "buy" else "buy"
-        limit = resting.hedge_limit(quote, self.options.worst_hedge_cents)
+        limit = resting.hedge_limit(quote, self.options.worst_hedge_cents, self.options.rest_hold_cents)
         sending = None
         if quote.live:
             key = kalshi_key()
@@ -353,10 +361,21 @@ class GameBroadcaster(QuoteBroadcaster):
         self.rester.execution(execution)
         self.publish_paper_soon()
 
-    async def cancel_resting_on_exit(self) -> None:
+    async def cancel_resting_on_exit(self, wait: float = EXIT_WAIT_SECONDS) -> None:
         """The server is stopping (or reloading): cancel live resting orders, which Polymarket keeps
-        (good-till-cancel) and nothing here would follow after."""
-        live = [q for q in self.rester.quotes.values() if q.live and q.order_id and q.state in ("resting", "cancelling")]
+        (good-till-cancel) and nothing here would follow after. No new ones are placed from now on,
+        and placings still waiting for Polymarket's answer are waited for (up to `wait` seconds), so
+        an order whose id only comes back now is cancelled too: on 2026-12-11 one placed just as the
+        server reloaded was left resting, unfollowed, and filled."""
+        self.stopping = True
+        live_quotes = lambda: [q for q in self.rester.quotes.values() if q.live]
+        if any(q.state == "placing" for q in live_quotes()) and self._resting:
+            await asyncio.wait(set(self._resting), timeout=wait)
+        live = [q for q in live_quotes() if q.order_id and q.state in ("resting", "cancelling", "placing")]
+        for q in live_quotes():
+            if not q.order_id:
+                log.error("Server stopping: a resting order on %s (%s %g at %.2f) got no answer in %gs: check Polymarket for it",
+                          q.symbol, q.action, q.quantity, q.price, wait)
         signer = polymarket_us.key()
         if not live or signer is None:
             return
@@ -866,6 +885,7 @@ class GameBroadcaster(QuoteBroadcaster):
         trading screen and spray table have them at once: Bitcoin first, then a game at a time,
         most traded first, each listed again once it's old (list_seconds). Until cancelled."""
         self._list_client = client
+        rolling = asyncio.get_running_loop().create_task(self.keep_btc_rolling(client))  # Bitcoin's next markets, at once
         try:
             while True:
                 groups = [m.kalshi.event_ticker for m in sorted(self.matchups, key=lambda m: m.kalshi.volume, reverse=True)]
@@ -883,7 +903,53 @@ class GameBroadcaster(QuoteBroadcaster):
                         await asyncio.sleep(LISTING_GAP_SECONDS)  # leave Kalshi's rate limit room for everything else
                 await asyncio.sleep(pause)
         finally:
+            rolling.cancel()
             self._list_client = None
+
+    async def keep_btc_rolling(self, client: httpx.AsyncClient, sleep=asyncio.sleep, clock=time.time) -> None:
+        """List Bitcoin's next markets as soon as they open: Bitcoin's whole list is read again only
+        every BTC_LIST_SECONDS, so a new 15-minute window (Kalshi lists only the one trading now)
+        took a minute or more to show. A second past each quarter hour, list the 15-minute market
+        alone, again every BTC_15M_RETRY_SECONDS until it's there; on the hour, when an hourly event
+        (and at 5PM ET the daily) has just closed, all of Bitcoin's list first. Until cancelled."""
+        while True:
+            now = clock()
+            roll = (math.floor(now / 900) + 1) * 900
+            await sleep(max(0.0, roll + 1 - now))
+            if roll % 3600 == 0:
+                try:
+                    await self.refresh_pairs(client, extras.BTC_GROUP, fresh=0)
+                    self.auto_select()
+                except (httpx.HTTPError, KeyError, ValueError) as error:
+                    log.info("Couldn't list Bitcoin's markets on the hour (%s); the next pass will", describe(error))
+            for _ in range(BTC_15M_TRIES):
+                if await self.list_btc_15m(client):
+                    break
+                await sleep(BTC_15M_RETRY_SECONDS)
+
+    async def list_btc_15m(self, client: httpx.AsyncClient) -> bool:
+        """List Bitcoin's 15-minute market alone, and put it in Bitcoin's kept list in place of the
+        finished one (the rest of the list as it was); then pick the auto trader's markets again, so
+        it trades it at once. True once one still to settle is listed."""
+        if extras.BTC_GROUP not in self.pair_lists:
+            return False  # not listed at all yet: keep_listings lists all of it
+        try:
+            fresh = await extras.btc_15m_pairs(client)
+        except (httpx.HTTPError, KeyError, ValueError) as error:
+            log.info("Couldn't list Bitcoin's 15-minute market (%s); trying again", describe(error))
+            return False
+        now = datetime.now(timezone.utc).isoformat()
+        fresh = [p for p in fresh if (p.start or "") > now]
+        if not fresh:
+            return False
+        at, pairs = self.pair_lists[extras.BTC_GROUP]
+        if {p.symbol for p in fresh} <= {p.symbol for p in pairs}:
+            return True  # listed already
+        self.pair_lists[extras.BTC_GROUP] = (at, [p for p in pairs if not p.kind.startswith("15 min")] + fresh)
+        self.known_pairs.update({p.symbol: p for p in fresh})
+        log.info("Bitcoin's 15-minute market listed: %s", ", ".join(p.symbol for p in fresh))
+        self.auto_select()
+        return True
 
     def flipped(self, matchup: compare.Matchup) -> extras.Pair:
         """A game turned around: the other (home) team's "wins" contract, as an extra market. Kalshi
@@ -929,8 +995,7 @@ class GameBroadcaster(QuoteBroadcaster):
         Bitcoin, at once)."""
         on_show = {compare.symbol(m) for m in self.matchups} | set(self.extras)
         known = dict(self.paper.priced_markets())
-        before = self.auto.selected
-        if self.auto.select(self.tradeable()) != before:  # its markets' volumes change: picked again each pass
+        if self.pick_auto_markets(self.tradeable()):  # its markets' volumes change: picked again each pass
             self.publish_paper()
         auto = [(s, None) for s in self.auto.selected if s not in known]  # the auto trader's markets too
         for symbol, ticker in [*known.items(), *auto]:
@@ -1228,9 +1293,13 @@ class GameBroadcaster(QuoteBroadcaster):
             log.exception("Couldn't read back the settings tab's settings")
 
     def set_options(self, options: auto_trader.Options) -> None:
-        if options.order_type != self.options.order_type or options.rest_edge_cents != self.options.rest_edge_cents:
+        if (options.order_type != self.options.order_type or options.rest_edge_cents != self.options.rest_edge_cents
+                or options.rest_hold_cents != self.options.rest_hold_cents):
             self.rester.pull_all("the order type or edge changed")
+        groups_changed = options.instrument_groups != self.options.instrument_groups
         self.options = options
+        if groups_changed:
+            self.auto_select()  # its markets: only those in the groups now on
         live_orders.CUSHION_SETTING = options.cushion_cents
         live_orders.MARKET_HEDGE = options.market_hedge
         live_orders.MARKET_HEDGE_CENTS = options.market_hedge_cents
@@ -1255,16 +1324,27 @@ class GameBroadcaster(QuoteBroadcaster):
     def auto_select(self, markets: list[dict] | None = None, trade: bool = True) -> None:
         """Pick the auto trader's markets again (from `markets`, else the tradeable ones), stream
         them, and (`trade`) trade any past their threshold."""
-        before = self.auto.selected
-        for symbol in self.auto.select(self.tradeable() if markets is None else markets):
+        changed = self.pick_auto_markets(self.tradeable() if markets is None else markets)
+        for symbol in self.auto.selected:
             pair = self.known_pairs.get(symbol)
             if pair is not None and symbol not in self.extras:
                 self.watch(pair)
             latest = self.latest.get(symbol)
             if trade and latest and self.auto.on:
                 self.auto_go(symbol, latest)
-        if self.auto.selected != before:
+        if changed:
             self.publish_paper()  # screens show which markets it trades
+
+    def pick_auto_markets(self, markets: list[dict]) -> bool:
+        """The one place the auto trader's markets are picked: from `markets`, only those in the
+        instrument groups on (the settings tab), then by volume (AutoTrader.select). A market dropped
+        has its resting orders pulled (on the event loop: that sends cancels). True if they changed."""
+        before = self.auto.selected
+        groups = set(self.options.instrument_groups)
+        self.auto.select([m for m in markets if auto_trader.instrument_group(m) in groups])
+        for symbol in set(before) - set(self.auto.selected):
+            self.rester.pull_symbol(symbol, "it isn't one of the auto trader's markets now")
+        return self.auto.selected != before
 
     async def cancel_finished_orders(self, client: httpx.AsyncClient) -> None:
         """Cancel open orders on games that are over but not on show (e.g. ones read back after a
@@ -1947,6 +2027,8 @@ class OptionsRequest(BaseModel):
     settle_stop_seconds: int = 60
     market_hedge: bool = False  # live: a leg that doesn't fill is sent again at market (live_orders.hedge_at_market)
     market_hedge_cents: float | None = None  # its worst price, cents past the price seen; None: no cap
+    rest_hold_cents: float | None = None  # resting: leave an order be until Kalshi moves more than this; None: off
+    instrument_groups: list[str] | None = None  # the groups the auto trader is active in (auto_trader.INSTRUMENT_GROUPS); None: all
 
 
 @router.put("/trading/options")
@@ -1961,7 +2043,8 @@ async def set_trading_options(request: OptionsRequest) -> dict:
                                             request.order_type, request.rest_edge_cents, request.worst_hedge_cents,
                                             request.unhedged_cap, request.rest_markets, request.min_rest_ms,
                                             request.settle_stop_seconds, request.market_hedge,
-                                            request.market_hedge_cents)
+                                            request.market_hedge_cents, request.instrument_groups,
+                                            request.rest_hold_cents)
     except ValueError as error:
         raise HTTPException(422, str(error)) from error
     try:
@@ -2075,13 +2158,16 @@ async def cancel_exchange_order(request: ExchangeCancelRequest) -> dict:
 
 
 @router.get("/trading/auto")
-def auto_trading() -> dict:
+async def auto_trading() -> dict:
     """The auto trader (app/auto_trader.py): on or off (paper or live, and why it stopped), its
-    settings, the markets it trades and its P/L by market, and every market it could trade."""
+    settings, the markets it trades and its P/L by market, and every market it could trade in the
+    instrument groups on (the settings tab). On the
+    event loop (async), as picking its markets again can pull resting orders, which sends cancels."""
     paper_trader()
     markets = broadcaster.tradeable()
     broadcaster.auto_select(markets, trade=False)  # with the markets listed now
-    return broadcaster.auto.state() | {"markets": markets}
+    groups = set(broadcaster.options.instrument_groups)
+    return broadcaster.auto.state() | {"markets": [m for m in markets if auto_trader.instrument_group(m) in groups]}
 
 
 def down_message() -> str:

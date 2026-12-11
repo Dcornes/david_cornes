@@ -209,7 +209,9 @@ def test_the_settings_tab_sets_checks_and_saves_its_options(monkeypatch) -> None
                        "fast_move_cents": None, "fast_seconds": 2.0, "max_past_cents": None, "order_type": "ioc",
                        "rest_edge_cents": 3.0, "worst_hedge_cents": 2.0, "unhedged_cap": 0, "rest_markets": 3,
                        "min_rest_ms": 2000, "settle_stop_seconds": 60, "market_hedge": False,
-                       "market_hedge_cents": None}
+                       "market_hedge_cents": None,
+                       "instrument_groups": ["football", "basketball", "soccer", "btc_daily", "btc_hourly", "btc_15m"],
+                       "rest_hold_cents": None}
     assert saved == [predictions.auto_trader.Options(True, 400, 1.0)] and live_orders.cushion() == 0.01
     body["market_hedge"] = True
     assert client.put("/api/predictions/trading/options", json=body).json()["options"]["market_hedge"] is True
@@ -221,7 +223,7 @@ def test_the_settings_tab_sets_checks_and_saves_its_options(monkeypatch) -> None
     assert predictions.broadcaster.options.delay(live=False) == 400 and predictions.broadcaster.options.delay(live=True) == 0
     for bad in ({"paper_delay_ms": 70_000}, {"cushion_cents": 11}, {"cushion_cents": -1}, {"order_type": "fok"},
                 {"rest_edge_cents": -1}, {"worst_hedge_cents": 51}, {"unhedged_cap": 1.5}, {"rest_markets": 0},
-                {"min_rest_ms": -5}, {"settle_stop_seconds": 4000}):
+                {"min_rest_ms": -5}, {"settle_stop_seconds": 4000}, {"instrument_groups": ["hockey"]}, {"rest_hold_cents": -1}):
         assert client.put("/api/predictions/trading/options", json={**body, **bad}).status_code == 422
     client.put("/api/predictions/trading/options", json={**body, "cushion_cents": None})
     assert live_orders.cushion() == 0.02  # back to the default
@@ -242,3 +244,56 @@ def test_turning_live_trading_on_switches_the_paper_latency_off(monkeypatch) -> 
     assert response.status_code == 200
     assert predictions.broadcaster.options.paper_delay_on is False and predictions.broadcaster.options.paper_delay_ms == 300
     assert [o.paper_delay_on for o in saved] == [False]
+
+
+def test_a_live_legs_market_hedge_is_saved_and_read_back() -> None:
+    hedge = {"quantity": 5.0, "filled": 5.0, "price": 0.43, "limit": 0.45, "status": "filled", "exchange_order_id": "k2", "message": None}
+    fill = {"trade_id": "t1", "client_order_id": 7, "live": True, "symbol": "Cowboys win", "quantity": 5.0, "at": "2026-12-11T12:00:00Z",
+            "legs": [{"platform": "Kalshi", "action": "buy", "price": 0.43, "fee": 0.1, "status": "filled", "quantity": 5.0,
+                      "market_hedge": hedge}]}
+    _, _, leg_rows = order_store.rows([], [fill], {})
+    platform, r = leg_rows[0]
+    assert r["market_hedge"].obj == hedge  # written as JSON
+    leg = order_store.to_leg(platform, (r["trade_id"], r["action"], r["price"], r["quantity"], r["fee"], r["status"], r["message"],
+                                        r["limit_price"], r["exchange_order_id"], r["exchange_trade_ids"], r["best_price"],
+                                        r["best_quantity"], r["position"], r["latency_ms"], hedge))
+    assert leg["market_hedge"] == hedge
+
+
+def test_the_auto_trader_trades_only_markets_in_the_instrument_groups_on(monkeypatch) -> None:
+    from app import auto_trader
+    markets = [
+        {"symbol": "DAL@SEA DAL", "group": "KXNFLGAME-26DEC11DALSEA", "kind": "Winner", "volume": 50},
+        {"symbol": "DAL@SEA SEA -6.5", "group": "KXNFLGAME-26DEC11DALSEA", "kind": "Spreads", "volume": 40},
+        {"symbol": "LAL@BOS LAL", "group": "KXNBAGAME-26DEC11LALBOS", "kind": "Winner", "volume": 30},
+        {"symbol": "BTC ≥ $90,000 5PM ET Dec 11", "group": "BTC", "kind": "5PM ET Dec 11", "volume": 20},
+        {"symbol": "BTC ≥ $90,000 3PM ET Dec 11", "group": "BTC", "kind": "3PM ET Dec 11", "volume": 15},
+        {"symbol": "BTC up 15m 5:15PM ET Dec 11", "group": "BTC", "kind": "15 min · 5:15PM ET Dec 11", "volume": 10},
+        {"symbol": "ARS@CHE ARS", "group": "SOCCER", "kind": "Premier League · Arsenal", "volume": 5},
+    ]
+    assert [auto_trader.instrument_group(m) for m in markets] == ["football", "football", "basketball", "btc_daily", "btc_hourly", "btc_15m", "soccer"]
+    for m in markets:
+        m["fees"] = {"Kalshi": 0.07, "Polymarket": 0.0}
+    source = predictions.broadcaster
+    monkeypatch.setattr(source, "auto", auto_trader.AutoTrader())
+    monkeypatch.setattr(source, "options", auto_trader.Options(instrument_groups=["basketball", "btc_15m"]))
+    monkeypatch.setattr(source, "publish_paper", lambda: None)
+    source.auto_select(markets, trade=False)
+    assert source.auto.selected == ["LAL@BOS LAL", "BTC up 15m 5:15PM ET Dec 11"]
+    assert auto_trader.check_options(False, 0, None, instrument_groups=["btc_15m", "football", "btc_15m"]).instrument_groups == ["football", "btc_15m"]
+
+
+def test_the_background_pick_of_the_auto_traders_markets_keeps_to_the_groups_on(monkeypatch) -> None:
+    from app import auto_trader
+    fees = {"Kalshi": 0.07, "Polymarket": 0.0}
+    markets = [{"symbol": "DAL@SEA DAL", "group": "KXNFLGAME-X", "kind": "Winner", "volume": 900, "fees": fees},
+               {"symbol": "BTC up 15m 5:15PM ET Dec 11", "group": "BTC", "kind": "15 min · 5:15PM ET Dec 11", "volume": 1, "fees": fees}]
+    source = predictions.broadcaster
+    monkeypatch.setattr(source, "auto", auto_trader.AutoTrader())
+    monkeypatch.setattr(source, "options", auto_trader.Options(instrument_groups=["btc_15m"]))
+    monkeypatch.setattr(source, "tradeable", lambda: markets)
+    monkeypatch.setattr(source, "publish_paper", lambda: None)
+    assert source.pick_auto_markets(markets) and source.auto.selected == ["BTC up 15m 5:15PM ET Dec 11"]
+    assert not source.pick_auto_markets(markets)  # the same again: unchanged
+    import inspect  # every pick goes through it: no call to AutoTrader.select of its own
+    assert "self.auto.select(self.tradeable())" not in inspect.getsource(predictions.GameBroadcaster.watch_order_extras)
