@@ -10,6 +10,29 @@ interface Row {
   hedge: Hedge;
 }
 
+const STATUSES = ['open', 'filled', 'cancelled', 'expired'] as const;
+
+/** The earliest placed time (ISO) a "Placed" filter keeps, or null for any time. */
+export function sinceTime(since: string, now: Date): string | null {
+  const minutes = { '15m': 15, '1h': 60, '7d': 7 * 24 * 60 }[since];
+  if (minutes) {
+    return new Date(now.getTime() - minutes * 60_000).toISOString();
+  }
+  if (since === 'today') {
+    return new Date(now.getFullYear(), now.getMonth(), now.getDate()).toISOString(); // midnight on this computer's clock
+  }
+  return null;
+}
+
+/** A From and To day (yyyy-mm-dd, local) as ISO times: the start of From, and the start of the day after To. */
+export function dayRange(from: string, to: string): [string | null, string | null] {
+  const start = (day: string, add = 0) => {
+    const [y, m, d] = day.split('-').map(Number);
+    return new Date(y, m - 1, d + add).toISOString();
+  };
+  return [from ? start(from) : null, to ? start(to, 1) : null];
+}
+
 /** Orders listed at most (newest first). */
 const ROWS = 300;
 
@@ -23,12 +46,46 @@ const ROWS = 300;
   imports: [DatePipe, DecimalPipe, TradeLegs],
   template: `
     <section class="card" aria-labelledby="orders-sent-title">
-      <h2 id="orders-sent-title">Orders sent <span class="muted">every order from this screen and the auto trader ({{ live() ? 'live' : 'paper' }}), with its fills</span></h2>
-      <div class="tools">
-        <input type="search" placeholder="Search markets" aria-label="Search orders" [value]="search()" (input)="search.set($any($event.target).value)" />
-        <label><input type="checkbox" [checked]="onlyUnhedged()" (change)="onlyUnhedged.set($any($event.target).checked)" /> Unhedged only</label>
-        <label><input type="checkbox" [checked]="onlyFilled()" (change)="onlyFilled.set($any($event.target).checked)" /> With fills only</label>
-        <span class="muted">{{ rows().length }} of {{ all().length }} orders · {{ unhedgedCount() }} unhedged</span>
+      <h2 id="orders-sent-title">Orders <span class="muted">every order from this screen and the auto trader ({{ live() ? 'live' : 'paper' }}), with its fills</span></h2>
+      <div class="tools" role="group" aria-label="Filter orders">
+        <input type="search" placeholder="Search markets or order id" aria-label="Search orders" [value]="search()" (input)="search.set($any($event.target).value)" />
+        <label>Status
+          <select aria-label="Status" [value]="status()" (change)="status.set($any($event.target).value)">
+            <option value="">All</option>
+            @for (s of statuses; track s) { <option [value]="s">{{ s }} ({{ counts()[s] ?? 0 }})</option> }
+          </select>
+        </label>
+        <label>Market
+          <select aria-label="Market" [value]="market()" (change)="market.set($any($event.target).value)">
+            <option value="">All</option>
+            @for (m of markets(); track m) { <option [value]="m">{{ m }}</option> }
+          </select>
+        </label>
+        <label>Side
+          <select aria-label="Side" [value]="side()" (change)="side.set($any($event.target).value)">
+            <option value="">Both</option><option value="buy">Buy</option><option value="sell">Sell</option>
+          </select>
+        </label>
+        <label>Hedged
+          <select aria-label="Hedged" [value]="hedged()" (change)="hedged.set($any($event.target).value)">
+            <option value="">Any</option><option value="hedged">Yes</option><option value="unhedged">No (unhedged)</option>
+            <option value="waiting">Waiting</option><option value="none">No fills</option>
+          </select>
+        </label>
+        <label>Placed
+          <select aria-label="Placed" [value]="since()" (change)="since.set($any($event.target).value)">
+            <option value="">Any time</option><option value="15m">Last 15 minutes</option><option value="1h">Last hour</option>
+            <option value="today">Today</option><option value="7d">Last 7 days</option>
+          </select>
+        </label>
+        <label>From
+          <input type="date" aria-label="From date" [value]="from()" [max]="to() || null" (change)="from.set($any($event.target).value)" />
+        </label>
+        <label>To
+          <input type="date" aria-label="To date" [value]="to()" [min]="from() || null" (change)="to.set($any($event.target).value)" />
+        </label>
+        @if (filtered()) { <button type="button" class="clear" (click)="clear()">Clear filters</button> }
+        <span class="muted">{{ matching().length }} of {{ all().length }} orders · {{ unhedgedCount() }} unhedged</span>
       </div>
       <div class="scroll">
         <table>
@@ -76,7 +133,7 @@ const ROWS = 300;
                 }
               }
             } @empty {
-              <tr><td colspan="12" class="muted">No orders match.</td></tr>
+              <tr><td colspan="12" class="muted">{{ all().length ? 'No orders match the filters.' : 'No orders yet.' }}</td></tr>
             }
           </tbody>
         </table>
@@ -88,6 +145,10 @@ const ROWS = 300;
     h2 { margin: 0 0 0.5rem; font-size: 0.95rem; }
     h2 .muted { font-weight: 400; font-size: 0.75rem; }
     .tools { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; margin-bottom: 0.5rem; }
+    .tools select[aria-label='Market'] { max-width: 16rem; }
+    .tools input[type='date'] { padding: 0.1rem 0.3rem; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); font: inherit; margin-left: 0.25rem; }
+    .tools select { padding: 0.15rem 0.3rem; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); font: inherit; margin-left: 0.25rem; }
+    .clear { padding: 0.15rem 0.6rem; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); font: inherit; cursor: pointer; }
     .tools input[type='search'] { min-width: 14rem; padding: 0.2rem 0.5rem; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); font: inherit; }
     .scroll { overflow: auto; max-height: 60vh; border: 1px solid var(--line); border-radius: 8px; }
     table { width: 100%; border-collapse: collapse; font-size: 0.75rem; font-variant-numeric: tabular-nums; }
@@ -118,8 +179,24 @@ export class OrdersSent {
   readonly live = input(false);
 
   protected readonly search = signal('');
-  protected readonly onlyUnhedged = signal(false);
-  protected readonly onlyFilled = signal(false);
+  protected readonly statuses = STATUSES;
+  protected readonly status = signal('');
+  protected readonly market = signal('');
+  protected readonly side = signal('');
+  protected readonly hedged = signal('');
+  protected readonly since = signal('');
+  /** Days placed, from and to (yyyy-mm-dd on this computer's clock, both included; '' for open-ended). */
+  protected readonly from = signal('');
+  protected readonly to = signal('');
+  protected readonly filtered = computed(() => !!(this.search() || this.status() || this.market() || this.side() || this.hedged() || this.since() || this.from() || this.to()));
+  protected readonly markets = computed(() => [...new Set(this.orders().map((o) => o.symbol))].sort());
+  protected readonly counts = computed(() => {
+    const counts: Record<string, number> = {};
+    for (const o of this.orders()) {
+      counts[o.status] = (counts[o.status] ?? 0) + 1;
+    }
+    return counts;
+  });
   protected readonly opened = signal(new Set<number>());
 
   protected readonly all = computed<Row[]>(() => {
@@ -137,15 +214,29 @@ export class OrdersSent {
       });
   });
 
-  protected readonly rows = computed(() => {
+  /** The orders the filters keep (all of them, before the cut to ROWS). */
+  protected readonly matching = computed(() => {
     const words = this.search().trim().toLowerCase().split(/\s+/).filter(Boolean);
-    return this.all()
-      .filter((r) => words.every((w) => r.order.symbol.toLowerCase().includes(w)))
-      .filter((r) => !this.onlyUnhedged() || r.hedge.state === 'unhedged')
-      .filter((r) => !this.onlyFilled() || r.fills.length > 0)
-      .slice(0, ROWS);
+    const from = sinceTime(this.since(), new Date());
+    const [first, last] = dayRange(this.from(), this.to());
+    return this.all().filter((r) =>
+      words.every((w) => `${r.order.symbol} ${r.order.id}`.toLowerCase().includes(w))
+      && (!this.status() || r.order.status === this.status())
+      && (!this.market() || r.order.symbol === this.market())
+      && (!this.side() || r.order.side === this.side())
+      && (!this.hedged() || r.hedge.state === this.hedged())
+      && (!from || r.order.placed >= from)
+      && (!first || r.order.placed >= first)
+      && (!last || r.order.placed < last));
   });
+  protected readonly rows = computed(() => this.matching().slice(0, ROWS));
   protected readonly unhedgedCount = computed(() => this.all().filter((r) => r.hedge.state === 'unhedged').length);
+
+  protected clear(): void {
+    for (const filter of [this.search, this.status, this.market, this.side, this.hedged, this.since, this.from, this.to]) {
+      filter.set('');
+    }
+  }
 
   protected toggle(id: number): void {
     const next = new Set(this.opened());
