@@ -6,8 +6,21 @@ import { Estimate } from './trading-stats';
 const LIMIT = 10; // working orders and fills shown per contract until "Show all"
 
 /** The grid's columns that sort, and what each sorts by. */
+/** A contract's latest activity: its newest working order or fill (ISO time, '' if none). */
+export function lastActivity(g: GridInstrument): string {
+  let last = '';
+  for (const w of g.working) {
+    last = w.order.placed > last ? w.order.placed : last;
+  }
+  for (const f of g.fills) {
+    last = f.at > last ? f.at : last;
+  }
+  return last;
+}
+
 const SORTS = {
   symbol: (g: GridInstrument) => g.symbol,
+  last: (g: GridInstrument) => lastActivity(g),
   working: (g: GridInstrument) => g.working.length,
   filled: (g: GridInstrument) => g.fills.length,
   kalshi: (g: GridInstrument) => g.positions['Kalshi'] ?? 0,
@@ -80,6 +93,7 @@ export interface GridInstrument {
                 </button>
               </td>
               <th scope="row"><span class="symbol">{{ g.symbol }}</span> <span class="muted title">{{ g.title }}</span></th>
+              <td class="num muted">{{ lastOf(g) ? (lastOf(g) | date: 'MMM d, HH:mm:ss') : '–' }}</td>
               <td class="num">{{ g.working.length }}</td>
               <td class="num">{{ g.fills.length }}</td>
               <td class="num">{{ g.positions['Kalshi'] ?? 0 | number: '1.0-2' }}</td>
@@ -96,7 +110,7 @@ export interface GridInstrument {
             @if (open) {
               <tr class="detail">
                 <td></td>
-                <td colspan="9">
+                <td colspan="10">
                   @let workingOpen = isSection(g.symbol + '|working');
                   <h3><button type="button" class="section" [attr.aria-expanded]="workingOpen" (click)="toggleSection(g.symbol + '|working')"><svg width="9" height="9" viewBox="0 0 10 10" aria-hidden="true" [class.open]="workingOpen"><path d="M3 1.5 7 5l-4 3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg> Working orders ({{ g.working.length }})</button></h3>
                   @if (workingOpen) {
@@ -121,7 +135,7 @@ export interface GridInstrument {
                       <tbody>
                         @for (w of limited(g.working, g.symbol + '|working'); track w.order.id) {
                           <tr>
-                            <td class="muted">{{ w.order.placed | date: 'HH:mm:ss' }}</td>
+                            <td class="muted">{{ w.order.placed | date: 'MMM d, HH:mm:ss.SSS' }}</td>
                             <td class="muted">{{ w.order.id }}@if (w.order.live) { <span class="tag live-tag">Live</span> }</td>
                             <td [class]="w.side">{{ w.side === 'buy' ? 'Buy' : 'Sell' }}</td>
                             <td class="num">{{ cents(w.price) }}</td>
@@ -184,7 +198,7 @@ export interface GridInstrument {
                           @let k = leg(f, 'Kalshi');
                           @let p = leg(f, 'Polymarket');
                           <tr>
-                            <td class="muted">{{ f.at | date: 'MMM d HH:mm:ss' }}</td>
+                            <td class="muted">{{ f.at | date: 'MMM d, HH:mm:ss.SSS' }}</td>
                             <td class="muted">{{ f.order_id }}</td>
                             <td>{{ f.book === 'Kalshi-Polymarket' ? 'K − P' : 'P − K' }}</td>
                             <td [class]="f.side">{{ f.side === 'buy' ? 'Buy' : 'Sell' }}</td>
@@ -218,7 +232,7 @@ export interface GridInstrument {
               </tr>
             }
           } @empty {
-            <tr><td></td><td colspan="9" class="muted">Nothing matches "{{ search() }}".</td></tr>
+            <tr><td></td><td colspan="10" class="muted">Nothing matches "{{ search() }}".</td></tr>
           }
         </tbody>
       </table>
@@ -281,7 +295,7 @@ export class OrdersGrid {
   readonly cancelAll = output<void>();
 
   protected readonly columns: { key: SortKey; label: string }[] = [
-    { key: 'symbol', label: 'Instrument' }, { key: 'working', label: 'Working' }, { key: 'filled', label: 'Filled' },
+    { key: 'symbol', label: 'Instrument' }, { key: 'last', label: 'Last activity' }, { key: 'working', label: 'Working' }, { key: 'filled', label: 'Filled' },
     { key: 'kalshi', label: 'Kalshi pos' }, { key: 'polymarket', label: 'Poly pos' }, { key: 'gross', label: 'Gross' },
     { key: 'fees', label: 'Fees' }, { key: 'net', label: 'Net' },
   ];
@@ -311,6 +325,10 @@ export class OrdersGrid {
       return sort.up ? order : -order;
     });
   });
+
+  protected lastOf(g: GridInstrument): string {
+    return lastActivity(g);
+  }
 
   /** A header click: sort by it (names A to Z first, numbers biggest first), again to turn it round, a third time to stop. */
   protected sortBy(key: SortKey): void {

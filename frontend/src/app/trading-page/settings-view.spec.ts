@@ -34,12 +34,13 @@ describe('SettingsView', () => {
     const fixture = render({ ...options, cushion_cents: 3 });
     const emitted: unknown[] = [];
     fixture.componentInstance.changed.subscribe((s) => emitted.push(s));
-    const box = (fixture.nativeElement as HTMLElement).querySelector('input[role=switch]') as HTMLInputElement;
+    const box = (fixture.nativeElement as HTMLElement).querySelector('[aria-labelledby=latency-title] input[role=switch]') as HTMLInputElement;
     box.checked = true;
     box.dispatchEvent(new Event('change'));
     await fixture.whenStable();
     expect(fetchMock).toHaveBeenCalledWith('/api/predictions/trading/options', expect.objectContaining({ method: 'PUT' }));
-    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ paper_delay_on: true, paper_delay_ms: 250, cushion_cents: 3 });
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ paper_delay_on: true, paper_delay_ms: 250, cushion_cents: 3, fast_move_cents: null, fast_seconds: 2, max_past_cents: null,
+      order_type: 'ioc', rest_edge_cents: 3, worst_hedge_cents: 2, unhedged_cap: 0, rest_markets: 3, min_rest_ms: 2000, settle_stop_seconds: 60, market_hedge: false, market_hedge_cents: null });
     expect(emitted).toEqual([state]);
   });
 
@@ -53,5 +54,61 @@ describe('SettingsView', () => {
     fixture.detectChanges();
     expect(field.value).toBe('');
     expect((fixture.nativeElement as HTMLElement).textContent).toContain('the cushion must be 0 to 10 cents');
+  });
+
+  it('shows the risky-price skips in both modes, off while empty, and saves one', async () => {
+    const state = { orders: [], fills: [] };
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve(state) });
+    vi.stubGlobal('fetch', fetchMock);
+    for (const live of [false, true]) {
+      const text = (render(options, live).nativeElement as HTMLElement).textContent ?? '';
+      expect(text).toContain('Skip risky prices');
+      expect(text).toContain('Off: any edge past the threshold is traded.');
+    }
+    const fixture = render({ ...options, fast_seconds: 2 });
+    const fast = (fixture.nativeElement as HTMLElement).querySelector('input[placeholder=off]') as HTMLInputElement;
+    fast.value = '3';
+    fast.dispatchEvent(new Event('change'));
+    await fixture.whenStable();
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual(expect.objectContaining({ fast_move_cents: 3, fast_seconds: 2, max_past_cents: null }));
+    expect((render({ ...options, fast_move_cents: 3, fast_seconds: 2 }).nativeElement as HTMLElement).textContent)
+      .toContain('Skips while either price has moved 3¢ or more in the last 2 s.');
+  });
+
+  it('switches the auto trader to resting orders and shows their settings and orders', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({ orders: [], fills: [] }) });
+    vi.stubGlobal('fetch', fetchMock);
+    const fixture = render(options);
+    const el = fixture.nativeElement as HTMLElement;
+    expect(el.textContent).toContain('both legs go at once');
+    const rest = el.querySelector('input[value=rest]') as HTMLInputElement;
+    rest.checked = true;
+    rest.dispatchEvent(new Event('change'));
+    await fixture.whenStable();
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body).order_type).toBe('rest');
+
+    fixture.componentRef.setInput('options', { ...options, order_type: 'rest', rest_edge_cents: 3, worst_hedge_cents: 2, unhedged_cap: 0 });
+    fixture.componentRef.setInput('resting', {
+      quotes: [{ symbol: 'Vikings win', action: 'buy', price: 0.71, quantity: 1, filled: 0, kalshi_price: 0.75, live: false, state: 'resting', order_id: 'paper-1' }],
+      hedging: 0, unhedged: 0, stopped: { 'Pacers win': 'a hedge on Kalshi left 1 unhedged' }, notes: {},
+    });
+    fixture.detectChanges();
+    const text = el.textContent ?? '';
+    expect(text).toContain('Edge 3¢ beyond Kalshi’s fee');
+    expect(text).toContain('the first unhedged contract stops it');
+    expect(text).toContain('buy 1 at 0.71');
+    expect(text).toContain('Pacers win: a hedge on Kalshi left 1 unhedged');
+  });
+
+  it('turns the market hedge on, with the other settings as they are', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({ orders: [], fills: [] }) });
+    vi.stubGlobal('fetch', fetchMock);
+    const fixture = render(options, true);
+    const box = (fixture.nativeElement as HTMLElement).querySelector('[aria-labelledby=hedge-title] input[role=switch]') as HTMLInputElement;
+    expect(box.checked).toBe(false);
+    box.checked = true;
+    box.dispatchEvent(new Event('change'));
+    await fixture.whenStable();
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual(expect.objectContaining({ market_hedge: true, paper_delay_on: options.paper_delay_on }));
   });
 });

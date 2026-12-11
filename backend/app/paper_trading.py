@@ -82,6 +82,38 @@ def when(iso: str) -> datetime:
     return datetime.fromisoformat(iso.replace("Z", "+00:00"))
 
 
+ANSWER_PENDING = (None, "paper", "sending")
+
+
+def answered(fill: dict) -> bool:
+    """A live fill whose legs the platforms have answered."""
+    return bool(fill.get("live")) and all(leg.get("status") not in ANSWER_PENDING for leg in fill["legs"])
+
+
+def actual(fill: dict) -> dict:
+    """What a fill really traded. A paper fill, or a live one not answered yet: itself. An answered
+    live fill: only the contracts both platforms filled (none if a leg failed or didn't fill), its
+    P/L and fees scaled to them; each leg keeps its own quantity, so a one-sided fill still shows
+    the contracts it left held (see the legs' "quantity"). A paper resting order's fill whose
+    hedge didn't fill (a leg "unfilled" or "partial") is scaled the same way."""
+    one_sided_paper = not fill.get("live") and fill.get("resting") and any(leg.get("status") in ("unfilled", "partial") for leg in fill["legs"])
+    if not (answered(fill) or one_sided_paper) or not fill["quantity"]:
+        return fill
+    def filled(leg: dict) -> float:  # a paper leg read back from the database has no quantity: all of it
+        if leg.get("quantity") is not None:
+            return float(leg["quantity"])
+        return float(fill["quantity"]) if leg.get("status") == "paper" else 0.0
+    hedged = min(filled(leg) for leg in fill["legs"])
+    if hedged >= fill["quantity"] - 1e-9 and all(abs(filled(leg) - fill["quantity"]) < 1e-9 for leg in fill["legs"]):
+        return fill
+    share = hedged / fill["quantity"]
+    legs = [{**leg, "fee": None if leg.get("fee") is None else round(leg["fee"] * filled(leg) / fill["quantity"], 6)}
+            for leg in fill["legs"]]
+    return {**fill, "quantity": hedged, "matched_quantity": fill["quantity"], "legs": legs,
+            "gross_pnl": round(fill["gross_pnl"] * share, 6), "fees": round(sum(leg["fee"] or 0.0 for leg in legs), 6),
+            "net_pnl": round(fill["gross_pnl"] * share - sum(leg["fee"] or 0.0 for leg in legs), 6)}
+
+
 @dataclass
 class Account:
     """A platform's paper account."""
@@ -568,6 +600,52 @@ class PaperTrader:
                 "gross_pnl": gross, "net_pnl": net, "total_pnl": self.total_pnl,
                 "at": datetime.now(timezone.utc).isoformat()}
 
+    def rest_fill(self, order: Order, polymarket_action: str, polymarket_price: float, kalshi_price: float,
+                  quantity: float, rates: dict, hedged: float | None = None, polymarket_order_id: str | None = None,
+                  depth: dict | None = None) -> dict:
+        """A resting Polymarket order's fill (app/resting.py) and its Kalshi hedge, recorded as a
+        fill of `order` (a spread order made for it, marked filled here). Polymarket's leg is a
+        maker's: no fee. Live: Polymarket's leg has filled and Kalshi's is "sending" until its hedge
+        is answered (hedge_answered). Paper: `hedged` contracts of the hedge filled at kalshi_price
+        (all of them if None)."""
+        kalshi_action = "sell" if polymarket_action == "buy" else "buy"
+        hedged = quantity if hedged is None else hedged
+        order.filled, order.status = quantity, "filled"
+        if order.live:
+            k_status, p_status, k_quantity = "sending", "filled", quantity
+        else:
+            k_status = "paper" if hedged >= quantity - 1e-9 else "partial" if hedged > 0 else "unfilled"
+            p_status, k_quantity = "paper", hedged
+        legs = [{"platform": "Kalshi", "action": kalshi_action, "price": kalshi_price, "status": k_status,
+                 "quantity": k_quantity, "fee": leg_fee("Kalshi", kalshi_price, quantity, rates.get("Kalshi"))},  # for all of it, as actual() scales
+                {"platform": "Polymarket", "action": polymarket_action, "price": polymarket_price, "status": p_status,
+                 "quantity": quantity, "fee": 0.0, "maker": True, "exchange_order_id": polymarket_order_id}]
+        for leg in legs:
+            side = (depth or {}).get(leg["platform"], {}).get("asks" if leg["action"] == "buy" else "bids") or []
+            leg["best_price"], leg["best_quantity"] = side[0] if side else (None, None)
+            account = self.accounts[leg["platform"]]
+            if leg["quantity"]:
+                account.trade(order.symbol, leg["action"], leg["price"], leg["quantity"],
+                              (leg["fee"] or 0.0) * leg["quantity"] / quantity)
+            leg["position"] = round(account.positions.get(order.symbol, 0.0), 6)
+        if order.ticker:
+            self.tickers[order.symbol] = order.ticker
+        bought = next(leg["price"] for leg in legs if leg["action"] == "buy")
+        sold = next(leg["price"] for leg in legs if leg["action"] == "sell")
+        fees = sum(leg["fee"] or 0.0 for leg in legs)
+        gross = round((sold - bought) * quantity, 6)
+        net = round(gross - fees, 6)
+        self.total_pnl = round(self.total_pnl + net, 6)
+        fill = {"order_id": order.id, "client_order_id": order.id, "trade_id": str(uuid.uuid4()), "live": order.live,
+                "symbol": order.symbol, "book": order.book, "side": order.side, "price": order.price,
+                "quantity": quantity, "limit": order.price, "arrival": order.arrival, "placed": order.placed,
+                "auto": order.auto, "delay_ms": None, "ticker": order.ticker, "legs": legs, "fees": round(fees, 6),
+                "fees_known": all(leg["fee"] is not None for leg in legs), "gross_pnl": gross, "net_pnl": net,
+                "total_pnl": self.total_pnl, "resting": True, "at": datetime.now(timezone.utc).isoformat()}
+        self.fills.append(fill)
+        del self.fills[:-MAX_FILLS]
+        return fill
+
     def _trim(self) -> None:
         while len(self.orders) > MAX_ORDERS:
             done = next((o for o in self.orders if o.status != "open"), None)
@@ -576,6 +654,6 @@ class PaperTrader:
             self.orders.remove(done)
 
     def state(self) -> dict:
-        return {"orders": [asdict(o) for o in self.orders], "fills": self.fills,
+        return {"orders": [asdict(o) for o in self.orders], "fills": [actual(f) for f in self.fills],  # live: what really filled
                 "accounts": {name: asdict(a) for name, a in self.accounts.items()}, "total_pnl": self.total_pnl,
                 "settlements": self.settlements}

@@ -9,7 +9,6 @@ export const PANELS = {
   spread: 'Kalshi − Polymarket spread',
   ladder: 'Spread book',
   entry: 'Order entry',
-  orders: 'Orders',
 } as const;
 
 export type PanelId = keyof typeof PANELS;
@@ -39,7 +38,8 @@ const LADDER_HEIGHT = 820; // its 40 rows
  * accounts are fixed at the top of the page. */
 const RENAMED: Record<string, PanelId | null> = {
   'kp-ladder': 'ladder', 'pk-ladder': null, accounts: null,
-  'kp-candles': 'spread', 'pk-candles': null, working: 'orders', filled: null,
+  'kp-candles': 'spread', 'pk-candles': null, working: null, filled: null,
+  orders: null, // the orders have their own tab now
 };
 
 /** As drawn: charts and orders on the left, the books and order entry on the right (the accounts are fixed above). */
@@ -51,7 +51,6 @@ export function defaultLayout(): Layout {
         panels: [
           { id: 'prices', height: 300 },
           { id: 'spread', height: 380 },
-          { id: 'orders', height: 420 },
         ],
       },
       {

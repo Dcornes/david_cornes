@@ -323,5 +323,5 @@ def review() -> dict | None:
         for platform in TABLES:
             for row in connection.execute(load_legs(platform)).fetchall():
                 legs.setdefault(row[0], []).append(to_leg(platform, row))
-        fills = [to_fill(row, legs) for row in connection.execute(LOAD_TRADES).fetchall()]
-    return {"orders": orders, "fills": fills}
+        fills = [paper_trading.actual(to_fill(row, legs)) for row in connection.execute(LOAD_TRADES).fetchall()]
+    return {"orders": orders, "fills": fills}  # live fills: what really filled

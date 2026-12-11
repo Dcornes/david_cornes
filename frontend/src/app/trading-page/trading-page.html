@@ -150,6 +150,10 @@
   <nav class="views" role="tablist" aria-label="Views">
     <button type="button" role="tab" [attr.aria-selected]="view() === 'trading'" (click)="view.set('trading')">Trading</button>
     <button type="button" role="tab" [attr.aria-selected]="view() === 'spray'" (click)="view.set('spray')">Spray table</button>
+    <button type="button" role="tab" [attr.aria-selected]="view() === 'trades'" (click)="view.set('trades')">Trades</button>
+    <button type="button" role="tab" [attr.aria-selected]="view() === 'orders'" (click)="view.set('orders')">
+      Orders@if (working().length) { <span class="auto-on" title="Working orders">{{ working().length }}</span> }
+    </button>
     <button type="button" role="tab" [attr.aria-selected]="view() === 'analytics'" (click)="view.set('analytics')">Analytics</button>
     <button type="button" role="tab" [attr.aria-selected]="view() === 'positions'" (click)="view.set('positions')">Positions</button>
     <button type="button" role="tab" [attr.aria-selected]="view() === 'auto'" (click)="view.set('auto')">
@@ -164,6 +168,25 @@
   @if (view() === 'spray') {
     <app-spray-table [games]="games() ?? []" [extras]="extraLists()" [snapshots]="snapshots()" [funds]="funds()"
                      [live]="!!liveTrading()?.on" (expand)="listExtras($event)" (open)="viewMarket($event)" />
+  } @else if (view() === 'trades') {
+    <app-trades-view [fills]="shownFills()" [live]="isLive()" />
+  } @else if (view() === 'orders') {
+    <div class="orders-tab">
+      <section class="card" aria-label="Working orders">
+        <h2>Working orders <span class="muted">placed from this screen</span></h2>
+        <div class="grid-scroll">
+          <app-orders-grid [instruments]="instruments()" [current]="symbol()" [live]="!!liveTrading()?.on"
+                           (cancel)="cancel($event)" (cancelSymbol)="cancelSymbol($event)" (cancelAll)="cancelAll()" />
+        </div>
+        @if (error()) {
+          <p class="error" role="alert">{{ error() }}</p>
+        }
+      </section>
+      @if (isLive()) {
+        <app-exchange-orders />
+      }
+      <app-orders-sent [orders]="shownOrders()" [fills]="shownFills()" [live]="isLive()" />
+    </div>
   } @else if (view() === 'analytics') {
     <app-trade-analytics [fills]="shownFills()" [orders]="shownOrders()" [live]="isLive()" />
   } @else if (view() === 'auto') {
@@ -172,7 +195,7 @@
   } @else if (view() === 'latency') {
     <app-latency-view [live]="isLive()" />
   } @else if (view() === 'settings') {
-    <app-settings-view [options]="paper()?.options ?? null" [live]="isLive()" (changed)="paper.set($event)" />
+    <app-settings-view [options]="paper()?.options ?? null" [live]="isLive()" [resting]="paper()?.resting ?? null" (changed)="paper.set($event)" />
   } @else if (view() === 'positions') {
     <app-positions-view [fills]="fills()" [settlements]="paper()?.settlements ?? []" [live]="isLive()" [markets]="liveMarkets()" [snapshots]="snapshots()" (open)="viewMarket($event)" />
   }
@@ -209,7 +232,6 @@
                 </svg>
                 <span class="panel-title">
                   {{ titles[p.id] }}
-                  @if (p.id === 'orders') { ({{ working().length }} working) }
                 </span>
               </span>
               <button type="button" class="collapse" [attr.aria-expanded]="!p.collapsed" [attr.aria-label]="(p.collapsed ? 'Show ' : 'Hide ') + titles[p.id]" (click)="toggle(p.id)">
@@ -388,13 +410,6 @@
                         Paper trading: nothing is sent to Kalshi or Polymarket.
                       }
                     </p>
-                  }
-                  @case ('orders') {
-                    <app-orders-grid [instruments]="instruments()" [current]="symbol()" [live]="!!liveTrading()?.on"
-                                     (cancel)="cancel($event)" (cancelSymbol)="cancelSymbol($event)" (cancelAll)="cancelAll()" />
-                    @if (error()) {
-                      <p class="error" role="alert">{{ error() }}</p>
-                    }
                   }
                 }
               </div>

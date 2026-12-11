@@ -209,8 +209,11 @@ class MarketBook:
 
     def __init__(self) -> None:
         self.bids, self.asks = Levels(), Levels()
-        self.at: str | None = None  # the exchange's time of the book's last change (transactTime)
-        self.moved = True  # whether the last replace was a change on the exchange, not the same book sent again
+        # transactTime: one exchange-wide stamp, the same on every market's book, that advances while the
+        # exchange runs (seen about 20 s behind real time on 2026-12-10, and frozen during that night's
+        # halt). Not a time of this book's last change, so no use for measuring feed delay.
+        self.at: str | None = None
+        self.moved = True  # whether the exchange's stamp advanced since the last book (it's running), not a resend
 
     def replace(self, data: dict) -> None:
         """From a full book (marketData)."""

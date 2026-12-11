@@ -394,3 +394,20 @@ def test_a_live_order_keeps_no_simulated_delay() -> None:
     trader = PaperTrader()
     assert trader.place("Cowboys win", "Kalshi-Polymarket", "buy", 0.0, 1, delay_ms=250).delay_ms == 250
     assert trader.place("Cowboys win", "Kalshi-Polymarket", "buy", 0.0, 1, live=True, delay_ms=250).delay_ms is None
+
+
+def test_a_live_fill_counts_only_what_both_platforms_filled() -> None:
+    from app.paper_trading import actual
+    leg = lambda platform, action, status, quantity, fee: {"platform": platform, "action": action, "price": 0.5,
+                                                          "fee": fee, "status": status, "quantity": quantity}
+    fill = {"live": True, "quantity": 10.0, "gross_pnl": 0.5, "fees": 0.4, "net_pnl": 0.1,
+            "legs": [leg("Kalshi", "buy", "failed", 0.0, 0.2), leg("Polymarket", "sell", "unfilled", 0.0, 0.2)]}
+    none = actual(fill)
+    assert none["quantity"] == 0 and none["matched_quantity"] == 10 and none["net_pnl"] == 0 and none["fees"] == 0
+    half = actual({**fill, "legs": [leg("Kalshi", "buy", "partial", 5.0, 0.2), leg("Polymarket", "sell", "filled", 10.0, 0.2)]})
+    assert half["quantity"] == 5 and half["gross_pnl"] == 0.25 and half["fees"] == 0.3 and half["net_pnl"] == -0.05
+    assert [l["quantity"] for l in half["legs"]] == [5.0, 10.0]  # the Polymarket leg's other 5 are held, unhedged
+    sending = {**fill, "legs": [leg("Kalshi", "buy", "sending", 0.0, 0.2), leg("Polymarket", "sell", "sending", 0.0, 0.2)]}
+    assert actual(sending) is sending  # not answered yet: as matched
+    paper = {**fill, "live": False}
+    assert actual(paper) is paper

@@ -897,3 +897,35 @@
   font-weight: 700;
   text-transform: uppercase;
 }
+
+/* The orders tab: the screen's working orders, the exchanges' working orders, and every order sent. */
+.orders-tab {
+  display: grid;
+  gap: 1rem;
+  margin-top: 1rem;
+}
+
+.orders-tab > .card {
+  padding: 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.orders-tab > .card h2 {
+  margin: 0 0 0.5rem;
+  font-size: 0.95rem;
+}
+
+.orders-tab > .card h2 .muted {
+  font-weight: 400;
+  font-size: 0.75rem;
+}
+
+.orders-tab .grid-scroll {
+  position: relative;
+  height: 50vh;
+  min-height: 240px;
+  overflow: auto;
+  resize: vertical;
+}

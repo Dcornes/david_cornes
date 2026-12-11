@@ -516,6 +516,7 @@ def test_a_platform_down_for_long_cancels_every_working_order_and_alerts(monkeyp
 
 
 def test_a_platform_whose_books_froze_is_halted_with_the_auto_trader_off_until_they_move(monkeypatch):
+    import asyncio
     import pytest
     from fastapi import HTTPException
     from app.paper_trading import PaperTrader
@@ -540,7 +541,7 @@ def test_a_platform_whose_books_froze_is_halted_with_the_auto_trader_off_until_t
     assert not source.paper.open_orders() and not source.auto.on
     assert source.alert["auto_stopped"] and "Polymarket is down" in source.auto.reason
     with pytest.raises(HTTPException) as refused:
-        predictions.set_auto_trading(predictions.LiveRequest(on=True))
+        asyncio.run(predictions.set_auto_trading(predictions.LiveRequest(on=True)))
     assert refused.value.status_code == 409
 
     source.platform_up("Polymarket")  # a message alone (a halted exchange may resend its books)
@@ -654,3 +655,4 @@ def test_soccer_is_one_group_listed_by_its_own_listing(monkeypatch) -> None:
     monkeypatch.setattr(extras, "soccer_pairs", listed)
     assert asyncio.run(source.list_pairs(None, extras.SOCCER_GROUP)) == [pair]  # not marked expired: no game to be on show
     assert source.known_pairs["FUL-BRE Draw"] is pair
+

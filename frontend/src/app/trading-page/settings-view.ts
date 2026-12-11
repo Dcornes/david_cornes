@@ -1,17 +1,137 @@
 import { Component, input, output, signal } from '@angular/core';
-import { PaperState, TradingOptions } from '../predictions-page/paper';
+import { PaperState, RestingState, TradingOptions } from '../predictions-page/paper';
 
 /** The server's limits (backend/app/auto_trader.py MAX_DELAY_MS, live_orders.py MAX_CUSHION_CENTS). */
 export const MAX_LATENCY_MS = 5000;
 export const MAX_CUSHION_CENTS = 10;
+/** backend/app/auto_trader.py MAX_GUARD_CENTS and MAX_FAST_SECONDS. */
+export const MAX_GUARD_CENTS = 50;
+export const MAX_FAST_SECONDS = 10;
+/** backend/app/auto_trader.py MAX_UNHEDGED_CAP, MAX_TOP, MAX_REST_MS and MAX_SETTLE_STOP_SECONDS. */
+export const MAX_UNHEDGED_CAP = 100;
+export const MAX_REST_MARKETS = 100;
+export const MAX_REST_MS = 60_000;
+export const MAX_SETTLE_STOP_SECONDS = 3600;
 
-/** The trading screen's settings tab: paper latency and the live cushion, kept on the server (so they apply to the auto
+/** The trading screen's settings tab: paper latency, the live cushion and the auto trader's risky-price skips, kept on the server (so they apply to the auto
  * trader too, and last across restarts). Each change is saved at once. */
 @Component({
   selector: 'app-settings-view',
   template: `
     <div class="settings-tab">
       @if (options(); as o) {
+        <section class="setting" aria-labelledby="order-type-title">
+          <h2 id="order-type-title">Auto trader’s order type</h2>
+          <div class="controls" role="radiogroup" aria-label="Order type">
+            <label class="choice" [class.on]="(o.order_type ?? 'ioc') === 'ioc'">
+              <input #iocRadio type="radio" name="order-type" value="ioc" [checked]="(o.order_type ?? 'ioc') === 'ioc'" [disabled]="saving()"
+                (change)="save({ order_type: 'ioc' }, iocRadio, 'order_type')" />
+              Take both at once (IOC)
+            </label>
+            <label class="choice" [class.on]="o.order_type === 'rest'">
+              <input #restRadio type="radio" name="order-type" value="rest" [checked]="o.order_type === 'rest'" [disabled]="saving()"
+                (change)="save({ order_type: 'rest' }, restRadio, 'order_type')" />
+              Rest on Polymarket, take on Kalshi
+            </label>
+          </div>
+          @if (o.order_type === 'rest') {
+            <p class="muted">
+              A post-only order rests on Polymarket at Kalshi’s price less Kalshi’s taker fee and the edge (more for a sell),
+              moved as Kalshi moves and pulled at once when it no longer clears the edge. When it fills, the same amount is
+              traded on Kalshi immediately, at the price it was priced against or up to the worst hedge past it. A hedge that
+              can’t fill leaves that market stopped; more unhedged contracts than allowed stop the auto trader. Switching the
+              auto trader off, or a platform going down, pulls every resting order.
+            </p>
+            <div class="controls">
+              <label>Edge
+                <input #edgeBox type="number" class="num" min="0" [max]="maxGuard" step="0.5" [value]="o.rest_edge_cents ?? 3"
+                  [disabled]="saving()" (change)="save({ rest_edge_cents: +edgeBox.value }, edgeBox, 'rest_edge_cents')" /> ¢
+              </label>
+              <label>Worst hedge
+                <input #worstBox type="number" class="num" min="0" [max]="maxGuard" step="0.5" [value]="o.worst_hedge_cents ?? 2"
+                  [disabled]="saving()" (change)="save({ worst_hedge_cents: +worstBox.value }, worstBox, 'worst_hedge_cents')" /> ¢ past Kalshi’s price
+              </label>
+              <label>Most unhedged
+                <input #capBox type="number" class="num" min="0" [max]="maxUnhedged" step="1" [value]="o.unhedged_cap ?? 0"
+                  [disabled]="saving()" (change)="save({ unhedged_cap: +capBox.value }, capBox, 'unhedged_cap')" /> contracts
+              </label>
+            </div>
+            <div class="controls">
+              <label>Markets at once
+                <input #marketsBox type="number" class="num" min="1" [max]="maxRestMarkets" step="1" [value]="o.rest_markets ?? 3"
+                  [disabled]="saving()" (change)="save({ rest_markets: +marketsBox.value }, marketsBox, 'rest_markets')" />
+              </label>
+              <label>Rest at least
+                <input #restBox type="number" class="num" min="0" [max]="maxRestMs" step="250" [value]="o.min_rest_ms ?? 2000"
+                  [disabled]="saving()" (change)="save({ min_rest_ms: +restBox.value }, restBox, 'min_rest_ms')" /> ms before moving
+              </label>
+              <label>Stop
+                <input #settleBox type="number" class="num" min="0" [max]="maxSettleStop" step="10" [value]="o.settle_stop_seconds ?? 60"
+                  [disabled]="saving()" (change)="save({ settle_stop_seconds: +settleBox.value }, settleBox, 'settle_stop_seconds')" /> s before settlement (Bitcoin)
+              </label>
+            </div>
+            <p class="muted">
+              Edge {{ o.rest_edge_cents ?? 3 }}¢ beyond Kalshi’s fee; a hedge may fill up to {{ o.worst_hedge_cents ?? 2 }}¢ worse;
+              {{ (o.unhedged_cap ?? 0) === 0 ? 'the first unhedged contract stops it' : 'stops past ' + o.unhedged_cap + ' unhedged contracts' }}.
+              Paper fills are optimistic: one counts as soon as Polymarket’s book reaches its price, ignoring orders ahead of it.
+            </p>
+            @if (resting(); as r) {
+              @if (r.quotes.length) {
+                <table class="resting">
+                  <thead><tr><th>Market</th><th>Polymarket</th><th>Kalshi</th><th>State</th></tr></thead>
+                  <tbody>
+                    @for (q of r.quotes; track q.symbol + q.action) {
+                      <tr>
+                        <td>{{ q.symbol }}</td>
+                        <td>{{ q.action }} {{ q.quantity - q.filled }} at {{ q.price.toFixed(2) }}</td>
+                        <td>{{ q.kalshi_price.toFixed(2) }}</td>
+                        <td>{{ q.state }}{{ q.live ? '' : ' (paper)' }}</td>
+                      </tr>
+                    }
+                  </tbody>
+                </table>
+              } @else {
+                <p class="muted">No resting orders now.</p>
+              }
+              @if (r.hedging || r.unhedged) {
+                <p class="muted">Hedging {{ r.hedging }}; unhedged {{ r.unhedged }}.</p>
+              }
+              @for (s of stoppedMarkets(r); track s[0]) {
+                <p class="error">{{ s[0] }}: {{ s[1] }}</p>
+              }
+            }
+          } @else {
+            <p class="muted">
+              When a market’s spread is far enough past breakeven, both legs go at once as immediate-or-cancel orders.
+            </p>
+          }
+        </section>
+
+        <section class="setting" aria-labelledby="hedge-title">
+          <h2 id="hedge-title">Market hedge</h2>
+          <p class="muted">
+            Live: when one leg fills and the other doesn’t right away, the other leg is sent again as a market order for
+            what’s missing (an immediate-or-cancel order at 99¢ to buy or 1¢ to sell, so it takes whatever the book has). If
+            the other leg may still be working (no final answer from its platform), it is cancelled first and what it filled
+            meanwhile is counted; if that can’t be confirmed, nothing more is sent. Without a worst price, a market order
+            can fill well past the price seen; with one, it fills no worse than that many cents past the price seen for the
+            leg, and whatever doesn’t fill there is left unhedged. Paper trades are not affected.
+          </p>
+          <div class="controls">
+            <label class="switch" [class.on]="o.market_hedge">
+              <input #hedgeBox type="checkbox" role="switch" [checked]="!!o.market_hedge" [disabled]="saving()"
+                (change)="save({ market_hedge: hedgeBox.checked }, hedgeBox, 'market_hedge')" />
+              {{ o.market_hedge ? 'On' : 'Off' }}
+            </label>
+            <label>Worst price
+              <input #hedgeCapBox type="number" class="num" min="0" [max]="maxHedgeCap" step="0.5" placeholder="no cap"
+                [value]="o.market_hedge_cents ?? ''" [disabled]="saving()" aria-label="Market hedge worst price, cents past the price seen"
+                (change)="save({ market_hedge_cents: hedgeCapBox.value === '' ? null : +hedgeCapBox.value }, hedgeCapBox, 'market_hedge_cents')" /> ¢ past the price seen
+            </label>
+            <span class="muted">{{ o.market_hedge_cents == null ? 'Empty: no cap (99¢ to buy, 1¢ to sell).' : 'Buys at most ' + o.market_hedge_cents + '¢ above, sells at least ' + o.market_hedge_cents + '¢ below.' }}</span>
+          </div>
+        </section>
+
         @if (!live()) {
         <section class="setting" aria-labelledby="latency-title">
           <h2 id="latency-title">Paper latency</h2>
@@ -54,6 +174,39 @@ export const MAX_CUSHION_CENTS = 10;
           </div>
         </section>
         }
+
+        <section class="setting" aria-labelledby="skip-title">
+          <h2 id="skip-title">Skip risky prices</h2>
+          <p class="muted">
+            The auto trader (paper and live) passes up an edge that is probably gone before an order could reach it. Each
+            check is off while its box is empty; a skip shows in the auto trader’s notes.
+          </p>
+          <div class="controls">
+            <label>Fast market: either platform moved
+              <input #fastBox type="number" class="num" min="0" [max]="maxGuard" step="0.5"
+                [value]="o.fast_move_cents ?? ''" placeholder="off" [disabled]="saving()"
+                (change)="save({ fast_move_cents: fastBox.value === '' ? null : +fastBox.value }, fastBox, 'fast_move_cents')" /> ¢
+            </label>
+            <label>within
+              <input #secondsBox type="number" class="num" min="0.5" [max]="maxFastSeconds" step="0.5"
+                [value]="o.fast_seconds" [disabled]="saving()"
+                (change)="save({ fast_seconds: +secondsBox.value }, secondsBox, 'fast_seconds')" /> s
+            </label>
+            <span class="muted">
+              {{ o.fast_move_cents == null ? 'Off.' : 'Skips while either price has moved ' + o.fast_move_cents + '¢ or more in the last ' + o.fast_seconds + ' s.' }}
+            </span>
+          </div>
+          <div class="controls">
+            <label>Most past the threshold
+              <input #pastBox type="number" class="num" min="0" [max]="maxGuard" step="0.5"
+                [value]="o.max_past_cents ?? ''" placeholder="off" [disabled]="saving()"
+                (change)="save({ max_past_cents: pastBox.value === '' ? null : +pastBox.value }, pastBox, 'max_past_cents')" /> ¢
+            </label>
+            <span class="muted">
+              {{ o.max_past_cents == null ? 'Off: any edge past the threshold is traded.' : 'Skips a book more than ' + o.max_past_cents + '¢ past the threshold.' }}
+            </span>
+          </div>
+        </section>
         <p class="muted">{{ live() ? 'Live mode: paper latency is set in paper mode.' : 'Paper mode: the live cushion is set in live mode.' }}</p>
         @if (error()) {
           <p class="error" role="alert">{{ error() }}</p>
@@ -73,6 +226,11 @@ export const MAX_CUSHION_CENTS = 10;
     .num { width: 5rem; padding: 0.15rem 0.35rem; font: inherit; }
     .switch { display: inline-flex; align-items: center; gap: 0.4rem; padding: 0.2rem 0.7rem; border: 1px solid var(--line); border-radius: 999px; font-weight: 600; }
     .switch.on { border-color: var(--accent); color: var(--accent); }
+    .choice { display: inline-flex; align-items: center; gap: 0.4rem; padding: 0.2rem 0.7rem; border: 1px solid var(--line); border-radius: 999px; }
+    .choice.on { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+    .resting { border-collapse: collapse; font-size: 0.8rem; margin: 0.3rem 0 0.5rem; }
+    .resting th, .resting td { text-align: left; padding: 0.15rem 0.8rem 0.15rem 0; }
+    .resting th { color: var(--muted); font-weight: 500; }
     .error { color: var(--down); }
   `,
 })
@@ -80,11 +238,24 @@ export class SettingsView {
   readonly options = input<TradingOptions | null>(null);
   /** Live mode shows the live cushion; paper mode, the paper latency. */
   readonly live = input(false);
+  /** The auto trader's resting orders, shown with their settings. */
+  readonly resting = input<RestingState | null>(null);
   /** The server's new state once a change is saved. */
   readonly changed = output<PaperState>();
 
   protected readonly maxLatency = MAX_LATENCY_MS;
   protected readonly maxCushion = MAX_CUSHION_CENTS;
+  protected readonly maxGuard = MAX_GUARD_CENTS;
+  protected readonly maxFastSeconds = MAX_FAST_SECONDS;
+  protected readonly maxUnhedged = MAX_UNHEDGED_CAP;
+  protected readonly maxRestMarkets = MAX_REST_MARKETS;
+  protected readonly maxRestMs = MAX_REST_MS;
+  protected readonly maxSettleStop = MAX_SETTLE_STOP_SECONDS;
+  protected readonly maxHedgeCap = 98;
+
+  protected stoppedMarkets(r: RestingState): [string, string][] {
+    return Object.entries(r.stopped);
+  }
   protected readonly saving = signal(false);
   protected readonly error = signal('');
 
@@ -101,7 +272,14 @@ export class SettingsView {
       const response = await fetch('/api/predictions/trading/options', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ paper_delay_on: next.paper_delay_on, paper_delay_ms: next.paper_delay_ms, cushion_cents: next.cushion_cents }),
+        body: JSON.stringify({
+          paper_delay_on: next.paper_delay_on, paper_delay_ms: next.paper_delay_ms, cushion_cents: next.cushion_cents,
+          fast_move_cents: next.fast_move_cents ?? null, fast_seconds: next.fast_seconds ?? 2, max_past_cents: next.max_past_cents ?? null,
+          order_type: next.order_type ?? 'ioc', rest_edge_cents: next.rest_edge_cents ?? 3, worst_hedge_cents: next.worst_hedge_cents ?? 2,
+          unhedged_cap: next.unhedged_cap ?? 0, rest_markets: next.rest_markets ?? 3, min_rest_ms: next.min_rest_ms ?? 2000,
+          settle_stop_seconds: next.settle_stop_seconds ?? 60, market_hedge: !!next.market_hedge,
+          market_hedge_cents: next.market_hedge_cents ?? null,
+        }),
       });
       if (response.ok) {
         this.changed.emit(await response.json());
@@ -114,8 +292,10 @@ export class SettingsView {
     } finally {
       this.saving.set(false);
     }
-    if (key === 'paper_delay_on') {
-      control.checked = current.paper_delay_on;
+    if (key === 'paper_delay_on' || key === 'market_hedge') {
+      control.checked = !!current[key];
+    } else if (key === 'order_type') {
+      control.checked = false;  // the other choice stays checked, as it was
     } else {
       control.value = String(current[key] ?? '');
     }

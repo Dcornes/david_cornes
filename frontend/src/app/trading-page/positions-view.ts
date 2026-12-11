@@ -1,10 +1,10 @@
 import { DatePipe, DecimalPipe } from '@angular/common';
-import { Component, computed, effect, input, OnInit, output, signal, untracked } from '@angular/core';
+import { Component, computed, DestroyRef, effect, inject, input, OnInit, output, signal, untracked } from '@angular/core';
 import { MarketSnapshot } from '../shared/markets/market-stream';
 import { GameInfo } from '../predictions-page/predictions-page';
 import { PaperFill, Settlement } from '../predictions-page/paper';
 import { ExtraMarket } from './market-picker';
-import { quoteOf, withSettlements } from './trading-stats';
+import { legQuantity, quoteOf, withSettlements } from './trading-stats';
 
 const PLATFORMS = ['Kalshi', 'Polymarket'] as const;
 type Platform = (typeof PLATFORMS)[number];
@@ -26,7 +26,7 @@ export function holdings(fills: PaperFill[]): Map<string, Record<Platform, Holdi
       }
       const entry = result.get(fill.symbol) ?? { Kalshi: { contracts: 0, average: null }, Polymarket: { contracts: 0, average: null } };
       const held = entry[leg.platform];
-      const change = (leg.action === 'buy' ? 1 : -1) * fill.quantity;
+      const change = (leg.action === 'buy' ? 1 : -1) * legQuantity(fill, leg);
       const after = held.contracts + change;
       if (Math.abs(after) < 1e-9) {
         entry[leg.platform] = { contracts: 0, average: null };
@@ -50,18 +50,21 @@ interface Row {
   symbol: string;
   /** Its market has finished (or isn't listed now): shown only with "Show finished". */
   finished: boolean;
+  /** Held on a platform in a market not listed here (live, from the platform's own positions). */
+  unlisted: boolean;
   title: string;
   kind: string;
   start: string | null;
-  kalshi: Holding;
-  polymarket: Holding;
-  /** YES contracts not hedged: Kalshi's plus Polymarket's (0 when the legs cancel out). */
-  unhedged: number;
-  /** What the holdings have made or lost since bought, valued at each platform's mid now (null without prices). */
-  value: number | null;
+  /** From the fills here: contracts and their average price. */
+  fills: Record<Platform, Holding>;
   /** Live: what the platforms themselves say is held (YES; NO below zero), null if not read. */
-  exKalshi: number | null;
-  exPolymarket: number | null;
+  exchange: Record<Platform, number | null>;
+  /** What's held: the platform's own figure when read (it counts trades made on its site too), else the fills'. */
+  held: Record<Platform, number>;
+  /** YES contracts not hedged: what's held on Kalshi plus on Polymarket (0 when they cancel out). */
+  unhedged: number;
+  /** Each platform's holding's gain or loss since bought, at its mid now (null without prices or an average). */
+  value: Record<Platform, number | null>;
 }
 
 /** The real accounts' positions as the server read them from both platforms (see /trading/positions/exchanges). */
@@ -80,14 +83,21 @@ export function differs(exchange: number | null, fills: number): boolean {
 const SORTS = {
   symbol: (r: Row) => r.symbol,
   start: (r: Row) => r.start,
-  kalshi: (r: Row) => r.kalshi.contracts,
-  polymarket: (r: Row) => r.polymarket.contracts,
+  held: (r: Row, p: Platform) => r.held[p],
+  average: (r: Row, p: Platform) => r.fills[p].average,
+  fills: (r: Row, p: Platform) => r.fills[p].contracts,
+  other: (r: Row, p: Platform) => r.held[other(p)],
   unhedged: (r: Row) => r.unhedged,
-  value: (r: Row) => r.value,
-  exKalshi: (r: Row) => r.exKalshi,
-  exPolymarket: (r: Row) => r.exPolymarket,
-} satisfies Record<string, (r: Row) => string | number | null>;
+  value: (r: Row, p: Platform) => r.value[p],
+} satisfies Record<string, (r: Row, p: Platform) => string | number | null>;
 type SortKey = keyof typeof SORTS;
+
+function other(p: Platform): Platform {
+  return p === 'Kalshi' ? 'Polymarket' : 'Kalshi';
+}
+
+/** How often the platforms' own positions are read again while the tab is open (live). */
+const EXCHANGE_REFRESH_MS = 15_000;
 
 /**
  * The positions tab: the contracts held now on each platform, market by market, for the markets still
@@ -121,61 +131,75 @@ type SortKey = keyof typeof SORTS;
           <span class="error" role="alert">{{ error() }}</span>
         }
       </div>
-      <div class="scroll">
-        <table>
-          <thead>
-            <tr>
-              @for (c of shownColumns(); track c.key) {
-                <th scope="col" [class.name]="c.key === 'symbol'" [attr.aria-sort]="ariaSort(c.key)" [title]="c.title ?? ''">
-                  <button type="button" class="sort" (click)="sortBy(c.key)" [title]="'Sort by ' + c.label">
-                    {{ c.label }}<span class="arrowhead" aria-hidden="true">{{ sort()?.key === c.key ? (sort()!.up ? '▲' : '▼') : '' }}</span>
-                  </button>
-                </th>
-              }
-            </tr>
-          </thead>
-          <tbody>
-            @for (r of rows(); track r.symbol) {
-              <tr [class.unhedged]="r.unhedged !== 0" [class.finished]="r.finished">
-                <th scope="row" class="name">
-                  <button type="button" class="link" (click)="open.emit(r.symbol)" [title]="'Show ' + r.symbol + ' on the trading screen'">{{ r.symbol }}</button>
-                  <span class="muted kind">{{ r.kind }}</span>
-                </th>
-                <td>{{ r.finished ? 'finished' : r.start ? (r.start | date: 'EEE MMM d, h:mm a') : '–' }}</td>
-                <td>{{ holding(r.kalshi) }}</td>
-                <td>{{ holding(r.polymarket) }}</td>
-                @if (live()) {
-                  <td [class.error]="isOff(r.exKalshi, r.kalshi.contracts)" [title]="isOff(r.exKalshi, r.kalshi.contracts) ? 'Kalshi says this, the fills say ' + r.kalshi.contracts : ''">{{ exchangeCount(r.exKalshi) }}</td>
-                  <td [class.error]="isOff(r.exPolymarket, r.polymarket.contracts)" [title]="isOff(r.exPolymarket, r.polymarket.contracts) ? 'Polymarket US says this, the fills say ' + r.polymarket.contracts : ''">{{ exchangeCount(r.exPolymarket) }}</td>
+      @for (platform of platforms; track platform) {
+        @let list = tableRows()[platform];
+        <section class="platform" [attr.aria-labelledby]="'positions-' + platform">
+          <h3 [id]="'positions-' + platform">{{ platform === 'Polymarket' ? 'Polymarket US' : 'Kalshi' }} <span class="muted">{{ list.length }} market{{ list.length === 1 ? '' : 's' }}</span></h3>
+          <div class="scroll">
+            <table>
+              <thead>
+                <tr>
+                  @for (c of shownColumns(); track c.key) {
+                    <th scope="col" [class.name]="c.key === 'symbol'" [attr.aria-sort]="ariaSort(c.key)" [title]="c.title ?? ''">
+                      <button type="button" class="sort" (click)="sortBy(c.key)" [title]="'Sort by ' + c.label">
+                        {{ c.key === 'other' ? (platform === 'Kalshi' ? 'Polymarket' : 'Kalshi') : c.label }}<span class="arrowhead" aria-hidden="true">{{ sort()?.key === c.key ? (sort()!.up ? '▲' : '▼') : '' }}</span>
+                      </button>
+                    </th>
+                  }
+                </tr>
+              </thead>
+              <tbody>
+                @for (r of list; track r.symbol) {
+                  @let off = live() && isOff(r.exchange[platform], r.fills[platform].contracts);
+                  <tr [class.unhedged]="r.unhedged !== 0" [class.finished]="r.finished">
+                    <th scope="row" class="name">
+                      @if (r.unlisted) {
+                        {{ r.symbol }} <span class="warn kind" title="Held on the platform in a market not listed on this screen">not listed here</span>
+                      } @else {
+                        <button type="button" class="link" (click)="open.emit(r.symbol)" [title]="'Show ' + r.symbol + ' on the trading screen'">{{ r.symbol }}</button>
+                        <span class="muted kind">{{ r.kind }}</span>
+                      }
+                    </th>
+                    <td>{{ r.unlisted ? '–' : r.finished ? 'finished' : r.start ? (r.start | date: 'EEE MMM d, h:mm a') : '–' }}</td>
+                    <td class="held" [class.error]="off">{{ count(r.held[platform]) }}</td>
+                    <td>{{ average(r.fills[platform]) }}</td>
+                    @if (live()) {
+                      <td [class.error]="off" [title]="off ? 'The platform says ' + count(r.exchange[platform]) + '; orders sent from here add up to ' + count(r.fills[platform].contracts) + ' (the rest: trades on its own site, or a leg not recorded)' : ''">
+                        {{ count(r.fills[platform].contracts) }}@if (off) { <span class="diff">(+{{ count(r.held[platform] - r.fills[platform].contracts) }} elsewhere)</span> }
+                      </td>
+                    }
+                    <td class="muted">{{ count(r.held[other(platform)]) }}</td>
+                    <td [class.warn]="r.unhedged !== 0">{{ r.unhedged === 0 ? 'hedged' : signed(r.unhedged) + ' YES' }}</td>
+                    <td [class.pos]="(r.value[platform] ?? 0) > 0" [class.neg]="(r.value[platform] ?? 0) < 0">{{ r.value[platform] == null ? '–' : (r.value[platform] | number: '1.2-2') }}</td>
+                  </tr>
+                } @empty {
+                  <tr><td [attr.colspan]="shownColumns().length" class="muted">{{ loading() ? 'Reading the fills…' : search() || onlyUnhedged() ? 'No positions match.' : 'Nothing held on ' + platform + ' in live markets.' }}</td></tr>
                 }
-                <td [class.warn]="r.unhedged !== 0">{{ r.unhedged === 0 ? 'hedged' : signed(r.unhedged) + ' YES' }}</td>
-                <td [class.pos]="(r.value ?? 0) > 0" [class.neg]="(r.value ?? 0) < 0">{{ r.value == null ? '–' : (r.value | number: '1.2-2') }}</td>
-              </tr>
-            } @empty {
-              <tr><td [attr.colspan]="shownColumns().length" class="muted">{{ loading() ? 'Reading the fills…' : search() || onlyUnhedged() ? 'No positions match.' : 'No positions in live markets.' }}</td></tr>
-            }
-          </tbody>
-          @if (rows().length) {
-            <tfoot>
-              <tr>
-                <th scope="row" class="name" colspan="2">All ({{ totals().contracts | number: '1.0-0' }} contracts held across both platforms)</th>
-                <td></td>
-                <td></td>
-                @if (live()) { <td></td><td></td> }
-                <td [class.warn]="totals().unhedged !== 0">{{ totals().unhedged === 0 ? 'hedged' : (totals().unhedged | number: '1.0-0') + ' unhedged' }}</td>
-                <td [class.pos]="totals().value > 0" [class.neg]="totals().value < 0">{{ totals().value | number: '1.2-2' }}</td>
-              </tr>
-            </tfoot>
-          }
-        </table>
-      </div>
+              </tbody>
+              @if (list.length) {
+                <tfoot>
+                  <tr>
+                    <th scope="row" class="name" colspan="2">All</th>
+                    <td>{{ totals()[platform].contracts | number: '1.0-2' }} contracts</td>
+                    <td></td>
+                    @if (live()) { <td></td> }
+                    <td></td>
+                    <td></td>
+                    <td [class.pos]="totals()[platform].value > 0" [class.neg]="totals()[platform].value < 0">{{ totals()[platform].value | number: '1.2-2' }}</td>
+                  </tr>
+                </tfoot>
+              }
+            </table>
+          </div>
+        </section>
+      }
       <p class="muted note">
-        Contracts held on each platform (YES, or NO when sold short) and their average price. Unhedged is the YES left over once both
-        platforms' holdings are added up (0: one cancels the other). Value is what they've made or lost since bought, at each platform's mid
-        now, before fees (which were paid as they filled).
+        A row for each market held on the platform: the contracts held (YES, or NO when sold short), their average price from the orders sent
+        here, the other platform's holding in the same market, and the YES left unhedged once both are added up (0: one cancels the other).
+        Value is what the holding has made or lost since bought, at the platform's mid now, before fees.
         @if (live()) {
-          Live, the Kalshi and Polymarket US columns are what the platforms themselves say the account holds (read when this tab opens and on
-          Refresh), in red where they differ from the fills.
+          Live, Held is what the platform itself says the account holds (read every {{ refreshSeconds }}s and on Refresh), so trades made on
+          Kalshi's or Polymarket's own sites count too; "From orders here" is what this screen's fills add up to, in red where it differs.
         }
       </p>
     </div>
@@ -205,6 +229,11 @@ type SortKey = keyof typeof SORTS;
     .neg { color: #e34948; }
     tr.finished { opacity: 0.6; }
     .note { margin: 0; max-width: 60rem; font-size: 0.75rem; }
+    .platform h3 { margin: 0.25rem 0 0.35rem; font-size: 0.9rem; }
+    .platform h3 .muted { font-weight: 400; font-size: 0.75rem; }
+    .platform .scroll { max-height: 45vh; }
+    td.held { font-weight: 600; }
+    .diff { margin-left: 0.3rem; font-size: 0.68rem; }
   `,
 })
 export class PositionsView implements OnInit {
@@ -230,24 +259,27 @@ export class PositionsView implements OnInit {
   protected readonly exchange = signal<ExchangePositions | null>(null);
   protected readonly sort = signal<{ key: SortKey; up: boolean } | null>(null);
 
+  protected readonly platforms = PLATFORMS;
+  protected readonly other = other;
+  protected readonly refreshSeconds = EXCHANGE_REFRESH_MS / 1000;
   protected readonly columns: { key: SortKey; label: string; title?: string }[] = [
     { key: 'symbol', label: 'Market' },
     { key: 'start', label: 'Starts / settles', title: "The game's start, or a Bitcoin market's settling time" },
-    { key: 'kalshi', label: 'Kalshi', title: 'Contracts held on Kalshi @ their average price' },
-    { key: 'polymarket', label: 'Polymarket', title: 'Contracts held on Polymarket @ their average price' },
+    { key: 'held', label: 'Held', title: 'Contracts held on this platform (live: as the platform says, trades on its own site included)' },
+    { key: 'average', label: 'Avg price', title: 'Their average price, from the orders sent here (NO priced as NO)' },
+    { key: 'other', label: 'Other platform', title: "The other platform's holding in the same market" },
     { key: 'unhedged', label: 'Unhedged', title: "YES left over once both platforms' holdings are added up" },
-    { key: 'value', label: 'Value at mids', title: "What they've made or lost since bought, at each platform's mid now (before fees)" },
+    { key: 'value', label: 'Value at mid', title: "What this holding has made or lost since bought, at this platform's mid now (before fees)" },
   ];
-  /** Live, with the platforms' own figures after the ones from the fills. */
+  /** Live, with what the orders sent from here add up to after the platform's own figure. */
   protected readonly shownColumns = computed(() => {
     if (!this.live()) {
       return this.columns;
     }
-    const at = this.columns.findIndex((c) => c.key === 'polymarket') + 1;
+    const at = this.columns.findIndex((c) => c.key === 'average') + 1;
     return [
       ...this.columns.slice(0, at),
-      { key: 'exKalshi' as SortKey, label: 'Kalshi says', title: 'Contracts the Kalshi account holds, as Kalshi says (YES; NO below zero)' },
-      { key: 'exPolymarket' as SortKey, label: 'Polymarket US says', title: 'Contracts the Polymarket US account holds, as it says (YES of this side; NO below zero)' },
+      { key: 'fills' as SortKey, label: 'From orders here', title: "What this screen's fills add up to on this platform (red where the platform says otherwise)" },
       ...this.columns.slice(at),
     ];
   });
@@ -260,7 +292,7 @@ export class PositionsView implements OnInit {
     return all.length ? { count: all.length, list: all.map(([id, n]) => `${id}: ${n}`).join('\n') } : null;
   });
   protected readonly mismatches = computed(() =>
-    this.live() ? this.rows().filter((r) => differs(r.exKalshi, r.kalshi.contracts) || differs(r.exPolymarket, r.polymarket.contracts)).length : 0,
+    this.live() ? this.rows().filter((r) => PLATFORMS.some((p) => differs(r.exchange[p], r.fills[p].contracts))).length : 0,
   );
 
   /** The review's fills of the mode on show, with any newer ones on show, oldest first. */
@@ -303,61 +335,91 @@ export class PositionsView implements OnInit {
     const held = new Map(this.held());
     for (const symbol of Object.keys(exchange?.positions ?? {})) {
       if (!held.has(symbol)) {
-        held.set(symbol, empty); // held on a platform with no fills here
+        held.set(symbol, empty); // held on a platform with no fills here (traded on its own site)
       }
     }
+    const read = (platform: Platform, symbol: string): number | null =>
+      exchange && !exchange.errors[platform] ? (exchange.positions[symbol]?.[platform] ?? 0) : null;
     for (const [symbol, h] of held) {
       const market = live.get(symbol);
       if (!market && !this.showFinished()) {
         continue;
       }
-      const unhedged = Math.round((h.Kalshi.contracts + h.Polymarket.contracts) * 1e6) / 1e6;
-      const row: Row = {
-        symbol,
-        finished: !market,
-        title: market?.title ?? '',
-        kind: market ? ((market as ExtraMarket).kind ?? 'Winner') : '',
-        start: market?.start ?? null,
-        kalshi: h.Kalshi,
-        polymarket: h.Polymarket,
-        unhedged,
-        value: market ? this.value(symbol, h) : null,
-        // read, and nothing listed for a platform: it holds none there
-        exKalshi: exchange && !exchange.errors.Kalshi ? (exchange.positions[symbol]?.Kalshi ?? 0) : null,
-        exPolymarket: exchange && !exchange.errors.Polymarket ? (exchange.positions[symbol]?.Polymarket ?? 0) : null,
-      };
-      if ((this.onlyUnhedged() && unhedged === 0) || !words.every((w) => `${symbol} ${row.title} ${row.kind}`.toLowerCase().includes(w))) {
-        continue;
-      }
-      rows.push(row);
+      const ex = { Kalshi: read('Kalshi', symbol), Polymarket: read('Polymarket', symbol) };
+      rows.push(this.row(symbol, market, h, ex, false));
     }
+    if (exchange) {
+      for (const platform of PLATFORMS) {
+        for (const [id, count] of Object.entries(exchange.unmatched?.[platform] ?? {})) {
+          const ex = { Kalshi: null, Polymarket: null, [platform]: count } as Record<Platform, number | null>;
+          rows.push(this.row(id, undefined, empty, ex, true));
+        }
+      }
+    }
+    return rows.filter((r) => !(this.onlyUnhedged() && r.unhedged === 0)
+      && words.every((w) => `${r.symbol} ${r.title} ${r.kind}`.toLowerCase().includes(w)));
+  });
+
+  /** Each platform's table: the markets held on it, sorted. */
+  protected readonly tableRows = computed(() => {
+    const result = {} as Record<Platform, Row[]>;
+    for (const platform of PLATFORMS) {
+      result[platform] = this.sorted(this.rows().filter((r) => Math.abs(r.held[platform]) > 1e-9 || Math.abs(r.fills[platform].contracts) > 1e-9), platform);
+    }
+    return result;
+  });
+
+  protected readonly totals = computed(() => {
+    const result = {} as Record<Platform, { contracts: number; value: number }>;
+    for (const platform of PLATFORMS) {
+      result[platform] = this.tableRows()[platform].reduce(
+        (t, r) => ({ contracts: t.contracts + Math.abs(r.held[platform]), value: t.value + (r.value[platform] ?? 0) }),
+        { contracts: 0, value: 0 },
+      );
+    }
+    return result;
+  });
+
+  private row(symbol: string, market: Market | undefined, fills: Record<Platform, Holding>, exchange: Record<Platform, number | null>, unlisted: boolean): Row {
+    const held = { Kalshi: exchange.Kalshi ?? fills.Kalshi.contracts, Polymarket: exchange.Polymarket ?? fills.Polymarket.contracts };
+    const value = {} as Record<Platform, number | null>;
+    for (const platform of PLATFORMS) {
+      // the average is the fills'; a holding the fills don't account for has none
+      value[platform] = market && Math.abs(held[platform] - fills[platform].contracts) < 1e-6 ? this.value(symbol, platform, fills[platform]) : held[platform] === 0 ? 0 : null;
+    }
+    return {
+      symbol,
+      finished: !market && !unlisted,
+      unlisted,
+      title: market?.title ?? '',
+      kind: market ? ((market as ExtraMarket).kind ?? 'Winner') : '',
+      start: market?.start ?? null,
+      fills,
+      exchange,
+      held,
+      unhedged: Math.round((held.Kalshi + held.Polymarket) * 1e6) / 1e6,
+      value,
+    };
+  }
+
+  private sorted(rows: Row[], platform: Platform): Row[] {
     const sort = this.sort();
     if (!sort) {
-      // live first, soonest first; then the finished ones
-      return rows.sort((a, b) => Number(a.finished) - Number(b.finished) || (a.start ?? '').localeCompare(b.start ?? '') || a.symbol.localeCompare(b.symbol));
+      // live first, soonest first; then the finished ones, then those not listed here
+      return rows.sort((a, b) => Number(a.unlisted) - Number(b.unlisted) || Number(a.finished) - Number(b.finished)
+        || (a.start ?? '').localeCompare(b.start ?? '') || a.symbol.localeCompare(b.symbol));
     }
-    const read: (r: Row) => string | number | null = SORTS[sort.key];
+    const read: (r: Row, p: Platform) => string | number | null = SORTS[sort.key];
     return rows.sort((a, b) => {
-      const x = read(a);
-      const y = read(b);
+      const x = read(a, platform);
+      const y = read(b, platform);
       if (x == null || y == null) {
         return x == null && y == null ? 0 : x == null ? 1 : -1; // no value: last, whichever way
       }
       const by = typeof x === 'string' ? x.localeCompare(y as string) : x - (y as number);
       return sort.up ? by : -by;
     });
-  });
-
-  protected readonly totals = computed(() =>
-    this.rows().reduce(
-      (t, r) => ({
-        contracts: t.contracts + Math.abs(r.kalshi.contracts) + Math.abs(r.polymarket.contracts),
-        unhedged: t.unhedged + r.unhedged,
-        value: t.value + (r.value ?? 0),
-      }),
-      { contracts: 0, unhedged: 0, value: 0 },
-    ),
-  );
+  }
 
   constructor() {
     let wasLive = false;
@@ -368,6 +430,13 @@ export class PositionsView implements OnInit {
       }
       wasLive = live;
     });
+    // live: read the platforms again now and then, so trades on their own sites show
+    const timer = setInterval(() => {
+      if (this.live() && !document.hidden) {
+        void this.loadExchange();
+      }
+    }, EXCHANGE_REFRESH_MS);
+    inject(DestroyRef).onDestroy(() => clearInterval(timer));
   }
 
   ngOnInit(): void {
@@ -420,22 +489,32 @@ export class PositionsView implements OnInit {
     return value === 0 ? '0' : `${Math.abs(value).toLocaleString(undefined, { maximumFractionDigits: 2 })} ${value > 0 ? 'YES' : 'NO'}`;
   }
 
-  /** The holdings' gain or loss at each platform's mid now (YES terms: a short holding gains as the price falls). */
-  private value(symbol: string, h: Record<Platform, Holding>): number | null {
-    const snapshot = this.snapshots().get(symbol);
-    let total = 0;
-    for (const platform of PLATFORMS) {
-      const held = h[platform];
-      if (held.contracts === 0) {
-        continue;
-      }
-      const q = quoteOf(snapshot, platform);
-      if (q.bid == null || q.ask == null || held.average == null) {
-        return null;
-      }
-      total += held.contracts * ((q.bid + q.ask) / 2 - held.average);
+  /** A platform's holding's gain or loss at its mid now (YES terms: a short holding gains as the price falls). */
+  private value(symbol: string, platform: Platform, held: Holding): number | null {
+    if (held.contracts === 0) {
+      return 0;
     }
-    return total;
+    const q = quoteOf(this.snapshots().get(symbol), platform);
+    if (q.bid == null || q.ask == null || held.average == null) {
+      return null;
+    }
+    return held.contracts * ((q.bid + q.ask) / 2 - held.average);
+  }
+
+  protected count(value: number | null): string {
+    if (value == null) {
+      return '–';
+    }
+    return Math.abs(value) < 1e-9 ? '0' : `${Math.abs(value).toLocaleString(undefined, { maximumFractionDigits: 2 })} ${value > 0 ? 'YES' : 'NO'}`;
+  }
+
+  /** The average price paid, NO's priced as NO (1 − the YES price sold at). */
+  protected average(h: Holding): string {
+    if (h.contracts === 0 || h.average == null) {
+      return '–';
+    }
+    const price = h.contracts > 0 ? h.average : 1 - h.average;
+    return price.toFixed(price * 100 % 1 ? 3 : 2);
   }
 
   protected holding(h: Holding): string {

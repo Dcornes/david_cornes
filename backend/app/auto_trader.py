@@ -61,6 +61,7 @@ class Activity:
 
     note: str | None = None
     trades: int = 0
+    skipped: int = 0  # chances passed up as too risky (too_risky)
     last_at: str | None = None
 
 
@@ -95,6 +96,7 @@ class AutoTrader:
     unanswered: dict[int, int] = field(default_factory=dict)  # order id -> its fills not answered yet
     paper_at: dict[str, float] = field(default_factory=dict)  # symbol -> its last paper trade (monotonic)
     sent: deque = field(default_factory=deque)  # when its recent live orders went (monotonic), for over_limit
+    on_stop: object = field(default=None, repr=False)  # called whenever it stops (or is switched off)
 
     def state(self) -> dict:
         return {"on": self.on, "mode": self.mode, "reason": self.reason, "settings": asdict(self.settings),
@@ -106,6 +108,8 @@ class AutoTrader:
         if self.on:
             log.warning("Auto trader stopped: %s", reason)
         self.on, self.reason = False, reason
+        if self.on_stop:
+            self.on_stop()  # its resting orders come down (app/resting.py)
 
     def armed(self, symbol: str) -> bool:
         """Whether it may trade the market now: on, with a quantity, the market one it trades, and
@@ -170,8 +174,57 @@ def adjusted_breakeven(fee: float) -> float:
     return math.ceil(round(fee * 100, 6)) / 100
 
 
-def decide(settings: Settings, snapshot: dict, depth: dict, rates: dict[str, float | None]) -> tuple[str, float] | None:
-    """("buy" or "sell", the limit) if the K − P book is past the adjusted breakeven plus the edge now."""
+# Guards against trading on prices that are probably gone (the 2026-12-10 misses: an "edge" that
+# was one platform's quote lagging the other's sharp move, pulled before an order could reach it).
+# Set on the settings tab (Options): both off unless set.
+MAX_FAST_SECONDS = 10.0  # the longest window the fast-market check can look back over
+MAX_GUARD_CENTS = 50.0
+
+
+class Moves:
+    """Each contract's recent mids on each platform, for fast_market."""
+
+    def __init__(self) -> None:
+        self.mids: dict[tuple[str, str], deque] = {}
+
+    def record(self, snapshot: dict, now: float | None = None) -> None:
+        now = time.monotonic() if now is None else now
+        for quote in snapshot.get("exchanges") or []:
+            try:
+                bid, ask = float(quote["bid"]), float(quote["ask"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            recent = self.mids.setdefault((snapshot["symbol"], quote["exchange"]), deque())
+            recent.append((now, (bid + ask) / 2))
+            while recent and now - recent[0][0] > MAX_FAST_SECONDS:
+                recent.popleft()
+
+    def swing(self, symbol: str, platform: str, seconds: float, now: float | None = None) -> float:
+        """How far its mid ranged over the last `seconds` (dollars)."""
+        now = time.monotonic() if now is None else now
+        mids = [mid for at, mid in self.mids.get((symbol, platform), ()) if now - at <= seconds]
+        return round(max(mids) - min(mids), 4) if mids else 0.0
+
+
+def too_risky(options: "Options", moves: Moves, symbol: str, past: float, platforms=("Kalshi", "Polymarket"),
+              now: float | None = None) -> str | None:
+    """Why not to trade on these prices now, or None (the settings tab's "Skip risky prices"): a fast
+    market (either platform's mid moved fast_move_cents or more within fast_seconds), or a book more
+    than max_past_cents past the threshold. Each is off while unset."""
+    if options.fast_move_cents is not None:
+        for platform in platforms:
+            swing = moves.swing(symbol, platform, options.fast_seconds, now)
+            if swing * 100 >= options.fast_move_cents - 1e-9:
+                return f"Skipped: {platform} moved {swing * 100:.0f}¢ in the last {options.fast_seconds:g} s (prices likely gone)"
+    if options.max_past_cents is not None and past * 100 > options.max_past_cents + 1e-9:
+        return f"Skipped: {past * 100:.0f}¢ past the threshold, more than the {options.max_past_cents:g}¢ allowed (likely a stale quote)"
+    return None
+
+
+def decide(settings: Settings, snapshot: dict, depth: dict, rates: dict[str, float | None],
+           details: dict | None = None) -> tuple[str, float] | None:
+    """("buy" or "sell", the limit) if the K − P book is past the adjusted breakeven plus the edge now.
+    `details`, if given, gets "past": how far past the threshold the book is (dollars)."""
     fee = breakeven(snapshot, rates)
     if fee is None:
         return None
@@ -182,8 +235,12 @@ def decide(settings: Settings, snapshot: dict, depth: dict, rates: dict[str, flo
     ask = next((step[0] for step in steps["ask"] if step[1] >= 1 - 1e-9), None)
     bid = next((step[0] for step in steps["bid"] if step[1] >= 1 - 1e-9), None)
     if ask is not None and ask <= -threshold + 1e-9:
+        if details is not None:
+            details["past"] = round(-threshold - ask, 4)
         return "buy", -threshold
     if bid is not None and bid >= threshold - 1e-9:
+        if details is not None:
+            details["past"] = round(bid - threshold, 4)
         return "sell", threshold
     return None
 
@@ -241,15 +298,30 @@ def load() -> tuple[Settings | None, dict[str, dict[str, Tally]]]:
     return settings, tallies
 
 
-LOAD_OPTIONS = "SELECT paper_delay_on, paper_delay_ms, live_cushion_cents FROM auto_trading_settings WHERE id = 1"
-SAVE_OPTIONS = """
-    INSERT INTO auto_trading_settings (id, paper_delay_on, paper_delay_ms, live_cushion_cents, updated_at)
-    VALUES (1, %(paper_delay_on)s, %(paper_delay_ms)s, %(cushion_cents)s, now())
+REST_COLUMNS = ("order_type", "rest_edge_cents", "worst_hedge_cents", "unhedged_cap", "rest_markets", "min_rest_ms",
+                "settle_stop_seconds", "market_hedge", "market_hedge_cents")
+LOAD_OPTIONS = f"""
+    SELECT paper_delay_on, paper_delay_ms, live_cushion_cents, fast_move_cents, fast_seconds, max_past_cents,
+           {", ".join(REST_COLUMNS)}
+    FROM auto_trading_settings WHERE id = 1
+"""
+SAVE_OPTIONS = f"""
+    INSERT INTO auto_trading_settings (id, paper_delay_on, paper_delay_ms, live_cushion_cents, fast_move_cents,
+                                       fast_seconds, max_past_cents, {", ".join(REST_COLUMNS)}, updated_at)
+    VALUES (1, %(paper_delay_on)s, %(paper_delay_ms)s, %(cushion_cents)s, %(fast_move_cents)s, %(fast_seconds)s,
+            %(max_past_cents)s, {", ".join(f"%({c})s" for c in REST_COLUMNS)}, now())
     ON CONFLICT (id) DO UPDATE
     SET paper_delay_on = EXCLUDED.paper_delay_on, paper_delay_ms = EXCLUDED.paper_delay_ms,
-        live_cushion_cents = EXCLUDED.live_cushion_cents, updated_at = now()
+        live_cushion_cents = EXCLUDED.live_cushion_cents, fast_move_cents = EXCLUDED.fast_move_cents,
+        fast_seconds = EXCLUDED.fast_seconds, max_past_cents = EXCLUDED.max_past_cents,
+        {", ".join(f"{c} = EXCLUDED.{c}" for c in REST_COLUMNS)}, updated_at = now()
 """
 MAX_DELAY_MS = 5000
+ORDER_TYPES = ("ioc", "rest")  # take both at once, or rest on Polymarket and hedge on Kalshi (app/resting.py)
+MAX_UNHEDGED_CAP = 100
+MAX_REST_MS = 60_000
+MAX_SETTLE_STOP_SECONDS = 3600
+MAX_HEDGE_CAP_CENTS = 98.0
 
 
 @dataclass
@@ -259,24 +331,80 @@ class Options:
       the paper book `paper_delay_ms` later, and fills against the prices then. Live orders are
       never held back: they have real latency;
     - the live cushion: how much worse than the price seen each live leg may fill, in cents (see
-      live_orders.cushion). None: LIVE_CUSHION_CENTS, or 2."""
+      live_orders.cushion). None: LIVE_CUSHION_CENTS, or 2;
+    - skip risky prices (the auto trader, paper and live; see too_risky): a fast market, either
+      platform's mid moving fast_move_cents or more within fast_seconds, and a book more than
+      max_past_cents past the threshold. None: that check is off. With resting orders, a fast
+      market pulls them;
+    - the order type: "ioc" takes both platforms at once (immediate-or-cancel), "rest" keeps a
+      post-only order resting on Polymarket priced off Kalshi and hedges each fill on Kalshi
+      (app/resting.py), with its settings: the edge it's priced for beyond Kalshi's fee, the worst
+      a hedge may fill (cents past the Kalshi price it was priced against), unhedged contracts
+      before it stops, markets with resting orders at once, the least time an order rests before
+      it's moved, and how close to settlement (Bitcoin's) it stops resting;
+    - the market hedge (live): when one leg fills and the other doesn't right away, the other is
+      cancelled if it may still be working, then sent again at market for what's missing
+      (live_orders.hedge_at_market), no worse than market_hedge_cents past the price seen for that
+      leg (None: no cap)."""
     paper_delay_on: bool = False
     paper_delay_ms: int = 250
     cushion_cents: float | None = None
+    fast_move_cents: float | None = None
+    fast_seconds: float = 2.0
+    max_past_cents: float | None = None
+    order_type: str = "ioc"
+    rest_edge_cents: float = 3.0
+    worst_hedge_cents: float = 2.0
+    unhedged_cap: int = 0
+    rest_markets: int = 3
+    min_rest_ms: int = 2000
+    settle_stop_seconds: int = 60
+    market_hedge: bool = False
+    market_hedge_cents: float | None = None
 
     def delay(self, live: bool) -> int:
         """Milliseconds to hold a new order back: none for a live one, or with paper latency off."""
         return self.paper_delay_ms if self.paper_delay_on and not live else 0
 
 
-def check_options(paper_delay_on: bool, paper_delay_ms, cushion_cents) -> Options:
+def check_options(paper_delay_on: bool, paper_delay_ms, cushion_cents, fast_move_cents=None, fast_seconds=2.0,
+                  max_past_cents=None, order_type="ioc", rest_edge_cents=3.0, worst_hedge_cents=2.0, unhedged_cap=0,
+                  rest_markets=3, min_rest_ms=2000, settle_stop_seconds=60, market_hedge=False,
+                  market_hedge_cents=None) -> Options:
     """Options, checked (raises ValueError)."""
     from app import live_orders
     if paper_delay_ms != int(paper_delay_ms) or not 0 <= paper_delay_ms <= MAX_DELAY_MS:
         raise ValueError(f"the paper latency must be a whole number of milliseconds, 0 to {MAX_DELAY_MS}")
     if cushion_cents is not None and not 0 <= cushion_cents <= live_orders.MAX_CUSHION_CENTS:
         raise ValueError(f"the cushion must be 0 to {live_orders.MAX_CUSHION_CENTS} cents")
-    return Options(bool(paper_delay_on), int(paper_delay_ms), None if cushion_cents is None else round(float(cushion_cents), 2))
+    if fast_move_cents is not None and not 0 < fast_move_cents <= MAX_GUARD_CENTS:
+        raise ValueError(f"the fast-market move must be above 0 and at most {MAX_GUARD_CENTS:g} cents")
+    if not 0 < fast_seconds <= MAX_FAST_SECONDS:
+        raise ValueError(f"the fast-market window must be above 0 and at most {MAX_FAST_SECONDS:g} seconds")
+    if max_past_cents is not None and not 0 <= max_past_cents <= MAX_GUARD_CENTS:
+        raise ValueError(f"the most past the threshold must be 0 to {MAX_GUARD_CENTS:g} cents")
+    if order_type not in ORDER_TYPES:
+        raise ValueError(f"the order type must be one of {', '.join(ORDER_TYPES)}")
+    if not 0 <= rest_edge_cents <= MAX_GUARD_CENTS:
+        raise ValueError(f"the resting edge must be 0 to {MAX_GUARD_CENTS:g} cents")
+    if not 0 <= worst_hedge_cents <= MAX_GUARD_CENTS:
+        raise ValueError(f"the worst hedge must be 0 to {MAX_GUARD_CENTS:g} cents")
+    whole = lambda v, low, high: v == int(v) and low <= v <= high
+    if not whole(unhedged_cap, 0, MAX_UNHEDGED_CAP):
+        raise ValueError(f"the unhedged cap must be a whole number of contracts, 0 to {MAX_UNHEDGED_CAP}")
+    if not whole(rest_markets, 1, MAX_TOP):
+        raise ValueError(f"the markets with resting orders must be 1 to {MAX_TOP}")
+    if not whole(min_rest_ms, 0, MAX_REST_MS):
+        raise ValueError(f"the least rest must be a whole number of milliseconds, 0 to {MAX_REST_MS}")
+    if not whole(settle_stop_seconds, 0, MAX_SETTLE_STOP_SECONDS):
+        raise ValueError(f"the stop before settlement must be a whole number of seconds, 0 to {MAX_SETTLE_STOP_SECONDS}")
+    if market_hedge_cents is not None and not 0 <= market_hedge_cents <= MAX_HEDGE_CAP_CENTS:
+        raise ValueError(f"the market hedge's worst price must be 0 to {MAX_HEDGE_CAP_CENTS:g} cents past the price seen")
+    cents = lambda v: None if v is None else round(float(v), 2)
+    return Options(bool(paper_delay_on), int(paper_delay_ms), cents(cushion_cents), cents(fast_move_cents),
+                   round(float(fast_seconds), 2), cents(max_past_cents), order_type, cents(rest_edge_cents),
+                   cents(worst_hedge_cents), int(unhedged_cap), int(rest_markets), int(min_rest_ms), int(settle_stop_seconds),
+                   bool(market_hedge), cents(market_hedge_cents))
 
 
 def load_options() -> Options:
@@ -286,7 +414,10 @@ def load_options() -> Options:
         row = connection.execute(LOAD_OPTIONS).fetchone()
     if not row:
         return Options()
-    return Options(bool(row[0]), int(row[1]), None if row[2] is None else float(row[2]))
+    number = lambda v: None if v is None else float(v)
+    return Options(bool(row[0]), int(row[1]), number(row[2]), number(row[3]), float(row[4]), number(row[5]),
+                   str(row[6]), float(row[7]), float(row[8]), int(row[9]), int(row[10]), int(row[11]), int(row[12]),
+                   bool(row[13]), number(row[14]))
 
 
 def save_options(options: Options) -> None:

@@ -17,6 +17,9 @@ import { Funds, SprayOrder, sprayPlan, SprayTable, SprayTicket, sidesOverlap } f
 import { TradeAnalytics } from './trade-analytics';
 import { AutoTraderView } from './auto-trader';
 import { PositionsView } from './positions-view';
+import { TradesView } from './trades-view';
+import { ExchangeOrdersView } from './exchange-orders';
+import { OrdersSent } from './orders-sent';
 import { SettingsView } from './settings-view';
 import { LatencyView } from './latency-view';
 import { dayKey } from './analytics-stats';
@@ -25,7 +28,7 @@ import { CandleSeries, ChartLevel, ChartOrder, LineSeries, TimeChart } from './t
 import {
   ColumnLayout, Layout, loadLayout, movePanel, PanelId, PANELS, resizeColumns, resizePanel, saveLayout, defaultLayout, toggleCollapsed,
 } from './trading-layout';
-import { asKalshiFirst, breakevenFee, estimate, exchangePnl, lockedPnl, working, mid, PricePoint, quoteOf, rangePrices, reserved, unsettled, withSettlements } from './trading-stats';
+import { asKalshiFirst, breakevenFee, estimate, exchangePnl, legQuantity, lockedPnl, working, mid, PricePoint, quoteOf, rangePrices, reserved, unsettled, withSettlements } from './trading-stats';
 
 const PLATFORMS = ['Kalshi', 'Polymarket'];
 const LEVELS = 50; // each platform's levels asked for: enough to fill the ladder's 40 cents
@@ -119,7 +122,7 @@ interface Ticket {
  * platform's paper account. Nothing is sent to either platform.
  */
 @Component({
-  imports: [AutoTraderView, DatePipe, DecimalPipe, DepthLadder, FormsModule, LatencyView, MarketPicker, OrdersGrid, PositionsView, RouterLink, SettingsView, SiteNav, SprayTable, TimeChart, TimeZonePipe, TradeAnalytics, XYChart],
+  imports: [AutoTraderView, DatePipe, DecimalPipe, DepthLadder, FormsModule, LatencyView, MarketPicker, OrdersGrid, OrdersSent, ExchangeOrdersView, TradesView, PositionsView, RouterLink, SettingsView, SiteNav, SprayTable, TimeChart, TimeZonePipe, TradeAnalytics, XYChart],
   providers: [MarketStream],
   selector: 'app-trading-page',
   styleUrls: ['../shared/markets/markets.css', './trading-page.css'],
@@ -283,7 +286,7 @@ export class TradingPage implements OnInit, OnDestroy {
   }
 
   /** The screen's view: the trading panels, the spray table, or the analytics of the fills. */
-  protected readonly view = signal<'trading' | 'spray' | 'analytics' | 'auto' | 'positions' | 'latency' | 'settings'>('trading');
+  protected readonly view = signal<'trading' | 'spray' | 'trades' | 'orders' | 'analytics' | 'auto' | 'positions' | 'latency' | 'settings'>('trading');
   /** The markets still trading, for the positions tab: the games on show and every extra market listed in the market
    * picker or streamed (not the expired ones). */
   protected readonly liveMarkets = computed(() => {
@@ -384,7 +387,7 @@ export class TradingPage implements OnInit, OnDestroy {
       // what's still held: a finished market's holdings closed at its result
       for (const fill of withSettlements(fills, paper.settlements?.filter((x) => x.symbol === symbol))) {
         for (const leg of fill.legs) {
-          positions[leg.platform] = (positions[leg.platform] ?? 0) + (leg.action === 'buy' ? 1 : -1) * fill.quantity;
+          positions[leg.platform] = (positions[leg.platform] ?? 0) + (leg.action === 'buy' ? 1 : -1) * legQuantity(fill, leg);
         }
       }
       const spread = snapshot ? spreadBook(snapshot, 'Kalshi', 'Polymarket') : null;

@@ -198,15 +198,30 @@ def test_the_settings_tab_sets_checks_and_saves_its_options(monkeypatch) -> None
     monkeypatch.setattr(predictions.auto_trader, "save_options", saved.append)
     monkeypatch.setattr(predictions.broadcaster, "options", predictions.auto_trader.Options())
     monkeypatch.setattr(live_orders, "CUSHION_SETTING", None)
+    monkeypatch.setattr(live_orders, "MARKET_HEDGE", False)
+    monkeypatch.setattr(live_orders, "MARKET_HEDGE_CENTS", None)
     monkeypatch.delenv("LIVE_CUSHION_CENTS", raising=False)
     client = local_client(monkeypatch, PaperTrader())
     assert live_orders.cushion() == 0.02  # the default
     body = {"paper_delay_on": True, "paper_delay_ms": 400, "cushion_cents": 1}
     options = client.put("/api/predictions/trading/options", json=body).json()["options"]
-    assert options == {"paper_delay_on": True, "paper_delay_ms": 400, "cushion_cents": 1.0, "cushion_default": 2.0}
+    assert options == {"paper_delay_on": True, "paper_delay_ms": 400, "cushion_cents": 1.0, "cushion_default": 2.0,
+                       "fast_move_cents": None, "fast_seconds": 2.0, "max_past_cents": None, "order_type": "ioc",
+                       "rest_edge_cents": 3.0, "worst_hedge_cents": 2.0, "unhedged_cap": 0, "rest_markets": 3,
+                       "min_rest_ms": 2000, "settle_stop_seconds": 60, "market_hedge": False,
+                       "market_hedge_cents": None}
     assert saved == [predictions.auto_trader.Options(True, 400, 1.0)] and live_orders.cushion() == 0.01
+    body["market_hedge"] = True
+    assert client.put("/api/predictions/trading/options", json=body).json()["options"]["market_hedge"] is True
+    assert live_orders.MARKET_HEDGE is True
+    body["market_hedge_cents"] = 4
+    assert client.put("/api/predictions/trading/options", json=body).json()["options"]["market_hedge_cents"] == 4.0
+    assert live_orders.MARKET_HEDGE_CENTS == 4.0
+    assert client.put("/api/predictions/trading/options", json={**body, "market_hedge_cents": 120}).status_code == 422
     assert predictions.broadcaster.options.delay(live=False) == 400 and predictions.broadcaster.options.delay(live=True) == 0
-    for bad in ({"paper_delay_ms": 70_000}, {"cushion_cents": 11}, {"cushion_cents": -1}):
+    for bad in ({"paper_delay_ms": 70_000}, {"cushion_cents": 11}, {"cushion_cents": -1}, {"order_type": "fok"},
+                {"rest_edge_cents": -1}, {"worst_hedge_cents": 51}, {"unhedged_cap": 1.5}, {"rest_markets": 0},
+                {"min_rest_ms": -5}, {"settle_stop_seconds": 4000}):
         assert client.put("/api/predictions/trading/options", json={**body, **bad}).status_code == 422
     client.put("/api/predictions/trading/options", json={**body, "cushion_cents": None})
     assert live_orders.cushion() == 0.02  # back to the default

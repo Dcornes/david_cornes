@@ -50,6 +50,8 @@ export interface PaperLeg {
   latency_ms?: number | null;
   /** The position in the contract after this leg (YES above zero, NO below); a live leg's is the platform's. */
   position?: number | null;
+  /** The market hedge sent for this leg when it filled less than the other (Settings: Market hedge). */
+  market_hedge?: { quantity: number; filled: number; price: number | null; limit?: number; status: string | null; exchange_order_id?: string | null; message?: string | null };
 }
 
 /** The trading screen's settings tab: paper latency (new paper orders reach the paper book this many milliseconds later,
@@ -60,6 +62,46 @@ export interface TradingOptions {
   cushion_cents: number | null;
   /** The cushion when none is set (LIVE_CUSHION_CENTS on the server, or 2). */
   cushion_default: number;
+  /** The auto trader's risky-price skips: a move this many cents within fast_seconds, and a book more than
+   * max_past_cents past the threshold. Null: that check is off. */
+  fast_move_cents?: number | null;
+  fast_seconds?: number;
+  max_past_cents?: number | null;
+  /** The auto trader's order type: take both platforms at once (immediate-or-cancel), or rest a post-only order on
+   * Polymarket priced off Kalshi and hedge each fill on Kalshi (backend/app/resting.py), with its settings. */
+  order_type?: 'ioc' | 'rest';
+  rest_edge_cents?: number;
+  worst_hedge_cents?: number;
+  unhedged_cap?: number;
+  rest_markets?: number;
+  min_rest_ms?: number;
+  settle_stop_seconds?: number;
+  /** Live: a leg that doesn't fill is cancelled if still working and sent again at market. */
+  market_hedge?: boolean;
+  /** Its worst price, cents past the price seen for the leg (null: no cap). */
+  market_hedge_cents?: number | null;
+}
+
+/** A resting order on Polymarket (the shown team's terms) and the Kalshi price it was priced against. */
+export interface RestingQuote {
+  symbol: string;
+  action: 'buy' | 'sell';
+  price: number;
+  quantity: number;
+  filled: number;
+  kalshi_price: number;
+  live: boolean;
+  state: 'placing' | 'resting' | 'cancelling' | 'done';
+  order_id: string | null;
+}
+
+/** The auto trader's resting orders: those up now, contracts whose hedge is on its way or didn't fill, and markets stopped. */
+export interface RestingState {
+  quotes: RestingQuote[];
+  hedging: number;
+  unhedged: number;
+  stopped: Record<string, string>;
+  notes: Record<string, string>;
 }
 
 export interface PaperFill {
@@ -70,7 +112,10 @@ export interface PaperFill {
   book: BookId;
   side: 'buy' | 'sell';
   price: number;
+  /** Contracts traded: a live fill, those both platforms filled once they answered. */
   quantity: number;
+  /** A live fill cut to what both platforms filled: the contracts the paper book matched. */
+  matched_quantity?: number;
   /** Its order's limit, the book's best price to trade against when the order went in (trading
    * screen; null before it was recorded), and when it went in. */
   limit?: number | null;
@@ -91,6 +136,10 @@ export interface PaperFill {
   at: string;
   /** Not a trade: a finished market's holding closed at its result (see withSettlements). */
   settlement?: boolean;
+  /** Its game's Kalshi market. */
+  ticker?: string | null;
+  /** A resting Polymarket order's fill hedged on Kalshi (the auto trader's other order type). */
+  resting?: boolean;
 }
 
 /** A platform's paper account: positions are YES contracts by symbol (below zero: NO). */
@@ -102,6 +151,8 @@ export interface PaperAccount {
 }
 
 export interface PaperState {
+  /** The auto trader's resting orders (local server). */
+  resting?: RestingState;
   orders: PaperOrder[];
   fills: PaperFill[];
   accounts: Record<string, PaperAccount>;

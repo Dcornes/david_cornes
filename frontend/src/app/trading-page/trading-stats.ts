@@ -76,6 +76,15 @@ export interface ExchangePnl {
  * short YES (NO) at the ask. A contract with some left over and no price now is valued at what
  * it cost (it adds nothing either way), and listed in `unpriced`.
  */
+/**
+ * The contracts a fill's leg really traded: a live leg the platform answered, what it filled (none if
+ * it failed or didn't fill); otherwise the fill's. The server already cuts an answered live fill to
+ * what both legs filled (its P/L too); this keeps a one-sided leg's contracts in the positions.
+ */
+export function legQuantity(fill: PaperFill, leg: PaperFill['legs'][number]): number {
+  return fill.live && leg.status && leg.status !== 'paper' && leg.status !== 'sending' ? (leg.quantity ?? 0) : fill.quantity;
+}
+
 export function exchangePnl(fills: PaperFill[], snapshots: Map<string, MarketSnapshot>, platforms: string[]): Record<string, ExchangePnl> {
   const result: Record<string, ExchangePnl> = {};
   for (const platform of platforms) {
@@ -85,8 +94,8 @@ export function exchangePnl(fills: PaperFill[], snapshots: Map<string, MarketSna
       for (const leg of fill.legs.filter((l) => l.platform === platform)) {
         const entry = bySymbol.get(fill.symbol) ?? { cash: 0, held: 0 };
         const sign = leg.action === 'buy' ? 1 : -1;
-        entry.cash -= sign * leg.price * fill.quantity;
-        entry.held += sign * fill.quantity;
+        entry.cash -= sign * leg.price * legQuantity(fill, leg);
+        entry.held += sign * legQuantity(fill, leg);
         bySymbol.set(fill.symbol, entry);
         fees += leg.fee ?? 0;
       }
@@ -126,8 +135,8 @@ export function lockedPnl(fills: PaperFill[], snapshots: Map<string, MarketSnaps
     for (const leg of fill.legs.filter((l) => platforms.includes(l.platform))) {
       const entry = bySymbol.get(fill.symbol) ?? { cash: 0, held: {} };
       const sign = leg.action === 'buy' ? 1 : -1;
-      entry.cash -= sign * leg.price * fill.quantity;
-      entry.held[leg.platform] = (entry.held[leg.platform] ?? 0) + sign * fill.quantity;
+      entry.cash -= sign * leg.price * legQuantity(fill, leg);
+      entry.held[leg.platform] = (entry.held[leg.platform] ?? 0) + sign * legQuantity(fill, leg);
       bySymbol.set(fill.symbol, entry);
       fees += leg.fee ?? 0;
     }
@@ -293,7 +302,7 @@ export function withSettlements(fills: PaperFill[], settlements: Settlement[] | 
     out.push(fill);
     const entry = held.get(fill.symbol) ?? {};
     for (const leg of fill.legs) {
-      entry[leg.platform] = (entry[leg.platform] ?? 0) + (leg.action === 'buy' ? 1 : -1) * fill.quantity;
+      entry[leg.platform] = (entry[leg.platform] ?? 0) + (leg.action === 'buy' ? 1 : -1) * legQuantity(fill, leg);
     }
     held.set(fill.symbol, entry);
   }
@@ -315,7 +324,7 @@ export function unsettled(fills: PaperFill[], platforms: string[], holds?: (plat
     for (const fill of fills) {
       for (const leg of fill.legs.filter((l) => l.platform === platform)) {
         const entry = bySymbol.get(fill.symbol) ?? { held: 0, cost: 0 };
-        const change = (leg.action === 'buy' ? 1 : -1) * fill.quantity;
+        const change = (leg.action === 'buy' ? 1 : -1) * legQuantity(fill, leg);
         const perContract = change > 0 ? leg.price : 1 - leg.price; // YES bought, or NO bought
         if (entry.held === 0 || Math.sign(entry.held) === Math.sign(change)) {
           entry.cost += Math.abs(change) * perContract; // opening or adding

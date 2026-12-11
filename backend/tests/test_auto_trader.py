@@ -281,3 +281,48 @@ def test_a_platform_without_a_key_says_so(monkeypatch) -> None:
     monkeypatch.setattr(predictions.polymarket_us, "key", lambda: None)
     result = asyncio.run(source.exchange_positions())
     assert result["errors"] == {"Kalshi": "No API key set up", "Polymarket": "No API key set up"} and result["positions"] == {}
+
+
+def test_nothing_is_skipped_by_default() -> None:
+    moves = auto_trader.Moves()
+    snap = lambda bid: {"symbol": "s", "exchanges": [{"exchange": "Kalshi", "bid": str(bid), "ask": str(bid + 0.01)}]}
+    moves.record(snap(0.67), now=100.0)
+    moves.record(snap(0.59), now=100.5)
+    assert auto_trader.too_risky(auto_trader.Options(), moves, "s", 0.20, now=101.0) is None
+
+
+def test_a_fast_market_isnt_traded_with_a_limit_set() -> None:
+    options = auto_trader.Options(fast_move_cents=3, fast_seconds=2)
+    moves = auto_trader.Moves()
+    snap = lambda bid, ask: {"symbol": "Pacers win", "exchanges": [
+        {"exchange": "Kalshi", "bid": str(bid), "ask": str(ask)}, {"exchange": "Polymarket", "bid": "0.61", "ask": "0.62"}]}
+    moves.record(snap(0.67, 0.68), now=100.0)
+    assert auto_trader.too_risky(options, moves, "Pacers win", 0.0, now=100.0) is None
+    moves.record(snap(0.59, 0.60), now=100.5)  # swept 8¢ in half a second
+    assert "Kalshi moved 8¢" in auto_trader.too_risky(options, moves, "Pacers win", 0.0, now=101.0)
+    moves.record(snap(0.69, 0.70), now=103.0)  # settled: the dip has left the window
+    assert auto_trader.too_risky(options, moves, "Pacers win", 0.0, now=103.0) is None
+    wider = auto_trader.Options(fast_move_cents=3, fast_seconds=5)  # a longer window still sees it
+    assert "Kalshi moved" in auto_trader.too_risky(wider, moves, "Pacers win", 0.0, now=103.0)
+
+
+def test_a_book_far_past_the_threshold_is_skipped_only_with_a_cap_set() -> None:
+    capped = auto_trader.Options(max_past_cents=5)
+    assert "more than the 5¢ allowed" in auto_trader.too_risky(capped, auto_trader.Moves(), "s", 0.06)
+    assert auto_trader.too_risky(capped, auto_trader.Moves(), "s", 0.04) is None
+
+
+def test_the_skip_settings_are_checked() -> None:
+    assert auto_trader.check_options(False, 250, None, 3, 2, 5) == auto_trader.Options(False, 250, None, 3.0, 2.0, 5.0)
+    for bad in ((0, 2, None), (3, 0, None), (3, 11, None), (None, 2, -1), (51, 2, None)):
+        with pytest.raises(ValueError):
+            auto_trader.check_options(False, 250, None, *bad)
+
+
+def test_decide_says_how_far_past_the_threshold_the_book_is() -> None:
+    details: dict = {}
+    snapshot = {"symbol": "s", "exchanges": [{"exchange": "Kalshi", "bid": "0.50", "ask": "0.51"},
+                                             {"exchange": "Polymarket", "bid": "0.40", "ask": "0.41"}]}
+    depth = {"Kalshi": {"bids": [(0.50, 10)], "asks": [(0.51, 10)]}, "Polymarket": {"bids": [(0.40, 10)], "asks": [(0.41, 10)]}}
+    decision = auto_trader.decide(auto_trader.Settings(quantity=1, edge=0.01), snapshot, depth, {"Kalshi": 0.07, "Polymarket": 0.0}, details)
+    assert decision and decision[0] == "sell" and details["past"] == round(0.09 - decision[1], 4)

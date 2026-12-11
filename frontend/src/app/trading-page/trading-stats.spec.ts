@@ -1,6 +1,6 @@
 import { MarketSnapshot } from '../shared/markets/market-stream';
 import { PaperFill } from '../predictions-page/paper';
-import { candles, exchangePnl, isToday, lockedPnl, mid, rangePrices, reserved, unsettled, withSettlements, working } from './trading-stats';
+import { candles, exchangePnl, isToday, legQuantity, lockedPnl, mid, rangePrices, reserved, unsettled, withSettlements, working } from './trading-stats';
 
 function snapshot(kalshi: [string, string], polymarket: [string, string]): MarketSnapshot {
   const side = (exchange: string, [bid, ask]: [string, string]) => ({ exchange, bid, ask, bid_quantity: '100', ask_quantity: '100', timestamp: '' });
@@ -153,5 +153,22 @@ describe('unsettled, told what is really held', () => {
   it('leaves out contracts the account no longer holds', () => {
     const f = (symbol: string) => ({ symbol, quantity: 10, at: '', legs: [{ platform: 'Kalshi', action: 'buy', price: 0.3, fee: 0 }] }) as unknown as PaperFill;
     expect(unsettled([f('A'), f('B')], ['Kalshi'], (_, symbol) => symbol === 'A')['Kalshi']).toBeCloseTo(3);
+  });
+
+  it('counts a live leg only for what its platform filled', () => {
+    const live = (kalshi: [string, number], poly: [string, number], quantity = 0): PaperFill => ({
+      order_id: 1, live: true, symbol: 'Cowboys win', book: 'Kalshi-Polymarket', side: 'buy', price: -0.1, quantity, fees: 0,
+      fees_known: true, gross_pnl: 0, net_pnl: 0, total_pnl: 0, at: '2026-12-10T20:00:00Z',
+      legs: [{ platform: 'Kalshi', action: 'buy', price: 0.4, fee: 0, status: kalshi[0], quantity: kalshi[1] },
+             { platform: 'Polymarket', action: 'sell', price: 0.5, fee: 0, status: poly[0], quantity: poly[1] }],
+    });
+    const failed = live(['failed', 0], ['unfilled', 0]);
+    expect(failed.legs.map((l) => legQuantity(failed, l))).toEqual([0, 0]);
+    expect(unsettled([failed], ['Kalshi', 'Polymarket'])).toEqual({ Kalshi: 0, Polymarket: 0 });
+    const oneSided = live(['failed', 0], ['filled', 5]); // Polymarket sold 5 with nothing bought on Kalshi
+    expect(withSettlements([oneSided], []).length).toBe(1);
+    expect(exchangePnl([oneSided], new Map(), ['Kalshi', 'Polymarket'])['Polymarket'].unpriced).toEqual(['Cowboys win']);
+    const sending = live(['sending', 0], ['sending', 0], 5);
+    expect(sending.legs.map((l) => legQuantity(sending, l))).toEqual([5, 5]); // not answered yet: as matched
   });
 });

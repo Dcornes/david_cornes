@@ -230,6 +230,21 @@ class AutoTradingSettings(Base):
     paper_delay_ms: Mapped[int] = mapped_column(Integer, nullable=False, server_default="250")
     # the live cushion (migration 0020): cents worse than the price seen a live leg may fill; null: LIVE_CUSHION_CENTS, or 2
     live_cushion_cents: Mapped[Decimal | None] = mapped_column(Numeric(4, 2))
+    # skip risky prices (migration 0021, auto_trader.too_risky): null leaves that check off
+    fast_move_cents: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
+    fast_seconds: Mapped[Decimal] = mapped_column(Numeric(5, 2), nullable=False, server_default="2")
+    max_past_cents: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
+    order_type: Mapped[str] = mapped_column(Text, nullable=False, server_default="ioc")
+    rest_edge_cents: Mapped[Decimal] = mapped_column(Numeric(5, 2), nullable=False, server_default="3")
+    worst_hedge_cents: Mapped[Decimal] = mapped_column(Numeric(5, 2), nullable=False, server_default="2")
+    unhedged_cap: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    rest_markets: Mapped[int] = mapped_column(Integer, nullable=False, server_default="3")
+    min_rest_ms: Mapped[int] = mapped_column(Integer, nullable=False, server_default="2000")
+    settle_stop_seconds: Mapped[int] = mapped_column(Integer, nullable=False, server_default="60")
+    # the market hedge (migration 0023, live_orders.hedge_at_market)
+    market_hedge: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=false())
+    # its worst price, cents past the price seen (migration 0024); null: no cap
+    market_hedge_cents: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 

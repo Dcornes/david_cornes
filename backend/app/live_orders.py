@@ -42,9 +42,11 @@ a thread of their own (app/order_sender.py), not the server's busy main event lo
 """
 
 import asyncio
+import json
 import logging
 import os
 import time
+import uuid
 from datetime import datetime, timezone
 
 import httpx
@@ -74,6 +76,12 @@ READ_RETRIES = (1.0, 2.0)
 
 
 CUSHION_SETTING: float | None = None  # cents, from the trading screen's settings tab (auto_trader.Options)
+# The settings tab's market hedge (auto_trader.Options.market_hedge): when one leg fills and the other
+# doesn't, cancel the other if it may still be working, then send it again at market for the difference.
+MARKET_HEDGE = False
+# Its worst price: cents past the price seen for the leg it hedges (None: no cap, 99¢ to buy or 1¢ to sell).
+MARKET_HEDGE_CENTS: float | None = None
+MARKET_PRICES = {"buy": 0.99, "sell": 0.01}  # Kalshi takes no market orders: an IOC at the far end of the book is one
 
 
 def default_cushion_cents() -> float:
@@ -337,6 +345,45 @@ def executions_summary(reply: dict) -> tuple[float, float | None, float | None]:
     return filled, (round(cost / filled, 4) if filled and known else None), (round(fees, 6) if filled else None)
 
 
+PM_FINAL_STATES = {"ORDER_STATE_FILLED", "ORDER_STATE_CANCELED", "ORDER_STATE_REJECTED", "ORDER_STATE_EXPIRED"}
+
+
+def polymarket_outcome(reply: dict) -> tuple[str | None, str | None]:
+    """(the order's last state, why it didn't fill in plain words or None) from a synchronous
+    order reply's executions: a rejection's reason, an exchange cancel's, its text."""
+    executions = reply.get("executions") or []
+    if not executions:
+        return None, None
+    last = executions[-1]
+    state = (last.get("order") or {}).get("state")
+    if last.get("type") in ("EXECUTION_TYPE_EXPIRED", "EXECUTION_TYPE_CANCELED", "EXECUTION_TYPE_REJECTED", "EXECUTION_TYPE_FILL"):
+        state = {"EXECUTION_TYPE_EXPIRED": "ORDER_STATE_EXPIRED", "EXECUTION_TYPE_CANCELED": "ORDER_STATE_CANCELED",
+                 "EXECUTION_TYPE_REJECTED": "ORDER_STATE_REJECTED", "EXECUTION_TYPE_FILL": "ORDER_STATE_FILLED"}[last["type"]]
+    kind = last.get("type")
+    reasons = []
+    for execution in executions:
+        # every execution carries both reason fields, at their blank defaults (EXCHANGE_OPTION, UNDEFINED)
+        # unless they apply: a reject reason only on a rejection, a cancel reason only on a cancel
+        for key, applies in (("orderRejectReason", "EXECUTION_TYPE_REJECTED"), ("unsolicitedCancelReason", "EXECUTION_TYPE_CANCELED")):
+            value = execution.get(key) or ""
+            if execution.get("type") == applies and value and not value.endswith(("_UNDEFINED", "_EXCHANGE_OPTION")):
+                reasons.append(value.replace("ORD_REJECT_REASON_", "").replace("UNSOLICITED_CXL_REASON_", "")
+                               .replace("_", " ").lower())
+        text = str(execution.get("text") or "").strip()
+        if text and text.lower() not in ("undefined", "null", "none"):
+            reasons.append(text)
+    final = next((e for e in reversed(executions) if e.get("type") not in (None, "EXECUTION_TYPE_NEW")), last)
+    kind = final.get("type") or kind
+    if kind in ("EXECUTION_TYPE_EXPIRED", "EXECUTION_TYPE_CANCELED") and not reasons:
+        # an immediate-or-cancel order's unfilled rest, ended by the exchange: nothing at its limit on arrival
+        return state, "expired: nothing left at the limit when it arrived (immediate-or-cancel)"
+    described = (state or kind or "?").replace("ORDER_STATE_", "").replace("EXECUTION_TYPE_", "").replace("_", " ").lower()
+    if kind and state == "ORDER_STATE_NEW" and kind != "EXECUTION_TYPE_NEW":
+        described = kind.replace("EXECUTION_TYPE_", "").replace("_", " ").lower()  # the order as of an earlier event
+    why = described + (f": {'; '.join(dict.fromkeys(reasons))}" if reasons else "")
+    return state, why
+
+
 async def send_polymarket(client: httpx.AsyncClient, signer: pm_us.PolymarketUSKey, market: str | None, is_yes: bool,
                           leg: dict, quantity: float, cushion: float, timing: dict | None = None) -> dict:
     """Send a leg to Polymarket US; returns what to add to the leg (prices in the shown team's terms).
@@ -383,8 +430,20 @@ async def send_polymarket(client: httpx.AsyncClient, signer: pm_us.PolymarketUSK
                    "message": "Polymarket US's answer had no executions; check the order there."}
     else:
         filled, average, fee = executions_summary(reply)
+        state, why = polymarket_outcome(reply)
         result |= {"quantity": filled,
                    "status": "filled" if filled >= quantity - 1e-9 else "partial" if filled > 0 else "unfilled"}
+        if result["status"] != "filled":
+            # say why (Polymarket's state and reason); an order not finished when the answer came
+            # (still new or pending after maxBlockTime) may yet fill: unknown, check it
+            result["message"] = f"Polymarket US: {why}" if why else "Polymarket US gave no reason"
+            if state and state not in PM_FINAL_STATES:
+                result["status"] = "unknown"
+                result["message"] += f" (not finished after {body['maxBlockTime']} s; it may still fill: check it)"
+            log.info("Polymarket US order %s for %s didn't fill: %s; executions %s", reply.get("id"), market, result["message"],
+                     json.dumps([{k: e.get(k) for k in ("type", "lastShares", "orderRejectReason", "unsolicitedCancelReason", "text",
+                                                       "transactTime")} | {"state": (e.get("order") or {}).get("state")}
+                                 for e in reply.get("executions") or []]))
         if average is not None:
             result["price"] = average if is_yes else round(1 - average, 4)
         if fee is not None:
@@ -408,6 +467,7 @@ async def send(fill: dict, instruments: dict[str, dict[str, str | None]], key: k
     except (KeyError, TypeError, ValueError):
         waited = 0.0
     timings = [{} for _ in fill["legs"]]
+    seen = {leg["platform"]: leg["price"] for leg in fill["legs"]}  # before the answers put in the prices filled
     own = client is None
     client = client or rate_limits.client(timeout=TIMEOUT)
     try:
@@ -421,15 +481,352 @@ async def send(fill: dict, instruments: dict[str, dict[str, str | None]], key: k
                                             markets.get("polymarket_is_yes", True), leg, fill["quantity"], cushion(),
                                             timing=timing))
         results = await asyncio.gather(*jobs, return_exceptions=True)
+        for leg, result, timing in zip(fill["legs"], results, timings):
+            if "ms" in timing:
+                leg["latency_ms"] = round(waited + timing["ms"])
+            if isinstance(result, BaseException):
+                log.error("Sending the %s leg of trade %s failed", leg["platform"], fill["trade_id"], exc_info=result)
+                result = failed(f"{result.__class__.__name__}: {result}", status="unknown")
+            leg.update(result)
+            log.info("Live %s leg of trade %s: %s", leg["platform"], fill["trade_id"], leg["status"])
+        if MARKET_HEDGE:
+            try:
+                await hedge_at_market(client, fill, markets, key, seen)
+            except Exception:
+                log.exception("The market hedge of trade %s failed", fill["trade_id"])
     finally:
         if own:
             await client.aclose()
-    for leg, result, timing in zip(fill["legs"], results, timings):
-        if "ms" in timing:
-            leg["latency_ms"] = round(waited + timing["ms"])
-        if isinstance(result, BaseException):
-            log.error("Sending the %s leg of trade %s failed", leg["platform"], fill["trade_id"], exc_info=result)
-            result = failed(f"{result.__class__.__name__}: {result}", status="unknown")
-        leg.update(result)
-        log.info("Live %s leg of trade %s: %s", leg["platform"], fill["trade_id"], leg["status"])
     return fill
+
+
+async def _position(client: httpx.AsyncClient, platform: str, markets: dict, key) -> float | None:
+    """The account's position in the leg's market now, in the symbol's YES terms (None: couldn't read it)."""
+    if platform == "Kalshi":
+        return await kalshi_position(client, key, markets["Kalshi"]) if key and markets.get("Kalshi") else None
+    signer = polymarket_us.key()
+    if not signer or not markets.get("Polymarket"):
+        return None
+    return await polymarket_position(client, signer, markets["Polymarket"], markets.get("polymarket_is_yes", True))
+
+
+def market_limit(action: str, seen: float | None, cap_cents: float | None) -> float:
+    """A market hedge's limit: the far end of the book, or with a cap, the price seen plus the cap
+    for a buy (less it for a sell), in 1¢ to 99¢."""
+    if cap_cents is None or seen is None:
+        return MARKET_PRICES[action]
+    return limit_price(action, seen, cap_cents / 100)
+
+
+async def hedge_at_market(client: httpx.AsyncClient, fill: dict, markets: dict, key, seen: dict | None = None) -> None:
+    """One leg filled more than the other: if the short leg may still be working (no final answer),
+    cancel it and count what it filled meanwhile (from the position); then send it again at market
+    (an IOC at 99¢ to buy, 1¢ to sell; with MARKET_HEDGE_CENTS, no worse than that many cents past
+    the price seen for the leg) for what's still missing. The short leg is updated in place:
+    its quantity, average price and fee take in the hedge's, and its "market_hedge" says what was sent.
+    If the short leg can't be confirmed stopped, nothing is sent (it might still fill: two hedges)."""
+    legs = {leg["platform"]: leg for leg in fill["legs"] if leg["platform"] in ("Kalshi", "Polymarket")}
+    if len(legs) != 2 or any(leg.get("status") == "not_sent" for leg in legs.values()):
+        return
+    for platform, leg in legs.items():
+        if leg.get("status") != "unknown":
+            continue
+        order_id = leg.get("exchange_order_id")
+        before = leg.get("position")
+        if not order_id:
+            leg["message"] = (leg.get("message") or "") + " Market hedge: no order id to cancel, so nothing sent."
+            return
+        if platform == "Kalshi":
+            cancelled = await cancel_kalshi_order(client, key, order_id, markets.get("Kalshi"))
+        else:
+            cancelled = await cancel_resting(client, polymarket_us.key(), order_id, markets.get("Polymarket") or "")
+        after = await _position(client, platform, markets, key)
+        if cancelled.get("status") not in ("cancelled", "gone") or before is None or after is None:
+            leg["message"] = (leg.get("message") or "") + f" Market hedge: couldn't confirm the order stopped ({cancelled.get('status')}), so nothing sent."
+            log.warning("Market hedge of trade %s: %s order %s not confirmed stopped", fill["trade_id"], platform, order_id)
+            return
+        sign = 1 if leg["action"] == "buy" else -1
+        more = max(0.0, round(sign * (after - before), 6))
+        leg.update(quantity=(leg.get("quantity") or 0.0) + more, position=after,
+                   status="filled" if (leg.get("quantity") or 0.0) + more >= fill["quantity"] - 1e-9 else "partial" if more else "unfilled",
+                   message=(leg.get("message") or "") + f" Cancelled ({cancelled['status']}); it filled {more:g} meanwhile.")
+    filled = {platform: leg.get("quantity") or 0.0 for platform, leg in legs.items()}
+    short = min(filled, key=filled.get)
+    gap = round(max(filled.values()) - filled[short], 6)
+    if gap <= 1e-9:
+        return
+    leg = legs[short]
+    market_leg = {"action": leg["action"], "price": market_limit(leg["action"], (seen or {}).get(short), MARKET_HEDGE_CENTS)}
+    if short == "Kalshi":
+        result = await send_kalshi(client, key, markets.get("Kalshi"), market_leg, gap, str(uuid.uuid4()), 0.0, 0.0)
+    else:
+        result = await send_polymarket(client, polymarket_us.key(), markets.get("Polymarket"),
+                                       markets.get("polymarket_is_yes", True), market_leg, gap, 0.0)
+    got = result.get("quantity") or 0.0
+    leg["market_hedge"] = {"quantity": gap, "filled": got, "price": result.get("price") if got else None, "limit": market_leg["price"],
+                           "status": result.get("status"), "exchange_order_id": result.get("exchange_order_id"),
+                           "message": result.get("message")}
+    log.warning("Market hedge of trade %s: %s %s %g at market: %s, filled %g", fill["trade_id"], short, leg["action"], gap,
+                result.get("status"), got)
+    if got > 0:
+        had = filled[short]
+        price = result.get("price", market_leg["price"])
+        leg["price"] = round((leg["price"] * had + price * got) / (had + got), 6) if had else price
+        leg["quantity"] = had + got
+        leg["fee"] = round((leg.get("fee") or 0.0) + (result.get("fee") or 0.0), 6)
+        leg["status"] = "filled" if leg["quantity"] >= fill["quantity"] - 1e-9 else "partial"
+        if result.get("position") is not None:
+            leg["position"] = result["position"]
+    leg["message"] = ((leg.get("message") or "") + f" Market hedge: {got:g} of {gap:g} filled ({result.get('status')}).").strip()
+
+
+# --- Resting orders (app/resting.py): a post-only order left on Polymarket US, and its Kalshi hedge ---
+
+PM_CANCEL = "/v1/order/{}/cancel"
+HEDGE_TRIES = 3  # a hedge that doesn't fill in full is tried again, at the same limit, this many times in all
+HEDGE_RETRY_SECONDS = 0.5
+
+
+async def place_resting(client: httpx.AsyncClient, signer: pm_us.PolymarketUSKey, market: str, is_yes: bool,
+                        action: str, price: float, quantity: float) -> dict:
+    """Rest a post-only (maker only: refused rather than taking) good-till-cancel limit order on
+    Polymarket US: `action` the shown team's contracts at `price` (its terms). Returns {"status":
+    "resting", "exchange_order_id"} or {"status": "refused" | "unknown", "message"}."""
+    buy_yes = (action == "buy") == is_yes
+    yes = round(price if is_yes else 1 - price, 4)
+    body = {
+        "marketSlug": market,
+        "type": "ORDER_TYPE_LIMIT",
+        "price": {"value": f"{yes:.4f}", "currency": "USD"},
+        "quantity": quantity,
+        "tif": "TIME_IN_FORCE_GOOD_TILL_CANCEL",
+        "intent": "ORDER_INTENT_BUY_LONG" if buy_yes else "ORDER_INTENT_SELL_LONG",
+        "participateDontInitiate": True,  # post-only
+        "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC",
+    }
+    started = time.monotonic()
+    try:
+        response = await rate_limits.limited(client, rate_limits.POLYMARKET, "POST", pm_us.API + PM_ORDERS,
+                                             lambda: signer.signed("POST", PM_ORDERS), retries=POLYMARKET_ORDER_RETRIES,
+                                             json=body)
+    except httpx.HTTPError as error:
+        return {"status": "unknown",
+                "message": f"No answer from Polymarket US ({error.__class__.__name__}); it may be resting: check it."}
+    finally:
+        latency.record("rest_place:Polymarket", (time.monotonic() - started) * 1000, "live")
+    if response.is_error:
+        return {"status": "refused", "message": f"Polymarket US refused it: HTTP {response.status_code} {response.text[:300]}"}
+    try:
+        reply = response.json()
+    except ValueError:
+        return {"status": "unknown", "message": "Polymarket US's answer wasn't JSON; check it."}
+    if not reply.get("id"):
+        return {"status": "unknown", "message": "Polymarket US's answer had no order id; check it."}
+    return {"status": "resting", "exchange_order_id": reply["id"]}
+
+
+async def cancel_resting(client: httpx.AsyncClient, signer: pm_us.PolymarketUSKey, order_id: str, market: str) -> dict:
+    """Cancel a resting Polymarket US order. {"status": "cancelled"} once Polymarket US took the
+    cancel (an order already gone, filled or cancelled, is refused: "gone"), else "unknown"."""
+    path = PM_CANCEL.format(order_id)
+    started = time.monotonic()
+    try:
+        response = await rate_limits.limited(client, rate_limits.POLYMARKET, "POST", pm_us.API + path,
+                                             lambda: signer.signed("POST", path), retries=POLYMARKET_ORDER_RETRIES,
+                                             json={"marketSlug": market})
+    except httpx.HTTPError as error:
+        return {"status": "unknown", "message": f"No answer from Polymarket US ({error.__class__.__name__})"}
+    finally:
+        latency.record("rest_cancel:Polymarket", (time.monotonic() - started) * 1000, "live")
+    if response.is_error:
+        if response.status_code in (400, 404):
+            return {"status": "gone", "message": f"HTTP {response.status_code} {response.text[:200]}"}
+        return {"status": "unknown", "message": f"Polymarket US refused the cancel: HTTP {response.status_code} {response.text[:200]}"}
+    return {"status": "cancelled"}
+
+
+async def hedge_kalshi(client: httpx.AsyncClient, key: kalshi_ws.KalshiKey | None, ticker: str | None, action: str,
+                       limit: float, quantity: float, tries: int = HEDGE_TRIES,
+                       retry_seconds: float = HEDGE_RETRY_SECONDS) -> dict:
+    """Hedge a resting order's fill on Kalshi: immediate-or-cancel orders to `action` `quantity`
+    contracts at `limit` or better (it fills at the book's prices, best first), tried again while
+    some is left, up to `tries` times. Returns what to put on the fill's Kalshi leg: what filled in
+    all, at its average price, with its fees."""
+    if key is None:
+        return failed("No Kalshi key: the hedge wasn't sent.")
+    filled, cost, fees, fees_known, messages, ids = 0.0, 0.0, 0.0, True, [], []
+    result: dict = {}
+    for attempt in range(tries):
+        left = round(quantity - filled, 6)
+        if left <= 1e-9:
+            break
+        if attempt:
+            await asyncio.sleep(retry_seconds)
+        leg = {"platform": "Kalshi", "action": action, "price": limit}
+        result = await send_kalshi(client, key, ticker, leg, left, str(uuid.uuid4()), 0.0)
+        got = result.get("quantity") or 0.0
+        if got > 0:
+            filled += got
+            cost += got * (result.get("price") or limit)
+            if result.get("fee") is None:
+                fees_known = False
+            fees += result.get("fee") or 0.0
+        if result.get("exchange_order_id"):
+            ids.append(result["exchange_order_id"])
+        if result.get("message"):
+            messages.append(result["message"])
+        if result.get("status") in ("failed", "unknown") and "insufficient" in (result.get("message") or ""):
+            break  # no money for it on Kalshi: trying again won't help
+    status = "filled" if filled >= quantity - 1e-9 else "partial" if filled > 0 else (
+        result.get("status") if result.get("status") in ("failed", "unknown") else "unfilled")
+    hedge = {"status": status, "quantity": round(filled, 6), "limit_price": round(limit, 4),
+             "exchange_order_id": ids[-1] if ids else None, "position": result.get("position"),
+             "message": None if status == "filled" else "; ".join(dict.fromkeys(messages)) or
+             f"Nothing on Kalshi at {limit:.2f} or better after {tries} tries"}
+    if filled > 0:
+        hedge["price"] = round(cost / filled, 4)
+        hedge["fee"] = round(fees, 6) if fees_known else None
+    return hedge
+
+
+# --- The accounts' open (working) orders on each exchange, wherever they were placed (the Orders tab) ---
+
+KALSHI_LIST_ORDERS = "/portfolio/orders"
+KALSHI_CANCEL = "/portfolio/events/orders/{}"
+PM_OPEN_ORDERS = "/v1/orders/open"
+
+
+async def kalshi_open_orders(client: httpx.AsyncClient, key: kalshi_ws.KalshiKey) -> list[dict]:
+    """The Kalshi account's resting orders, newest first, as {order_id, market (ticker), action
+    (buy/sell YES), price (YES), quantity, filled, left, placed, exchange_index}. Raises
+    httpx.HTTPError or ValueError if Kalshi can't be asked."""
+    orders: list[dict] = []
+    cursor = None
+    for _ in range(10):
+        params = {"status": "resting", "limit": 1000} | ({"cursor": cursor} if cursor else {})
+        response = await rate_limits.limited(client, rate_limits.KALSHI_READ, "GET", KALSHI_API + KALSHI_LIST_ORDERS,
+                                             lambda: key.signed("GET", SIGNED_PREFIX + KALSHI_LIST_ORDERS), cost=KALSHI_COST,
+                                             retries=READ_RETRIES, params=params)
+        response.raise_for_status()
+        body = response.json()
+        for order in body.get("orders") or []:
+            outcome = order.get("outcome_side") or order.get("side") or "yes"
+            book = order.get("book_side") or ("bid" if order.get("action") == "buy" else "ask")
+            buys_yes = (book == "bid") == (outcome == "yes")  # buying NO sells YES
+            orders.append({"platform": "Kalshi", "order_id": order.get("order_id"), "market": order.get("ticker"),
+                           "action": "buy" if buys_yes else "sell", "price": number(order.get("yes_price_dollars")),
+                           "quantity": number(order.get("initial_count_fp")), "filled": number(order.get("fill_count_fp")) or 0.0,
+                           "left": number(order.get("remaining_count_fp")), "placed": order.get("created_time"),
+                           "exchange_index": order.get("exchange_index"), "client_order_id": order.get("client_order_id")})
+        cursor = body.get("cursor")
+        if not cursor:
+            break
+    return orders
+
+
+async def cancel_kalshi_order(client: httpx.AsyncClient, key: kalshi_ws.KalshiKey, order_id: str,
+                              ticker: str | None) -> dict:
+    """Cancel a resting Kalshi order (routed to its shard by its market). {"status": "cancelled"},
+    "gone" (Kalshi doesn't have it resting) or "unknown"."""
+    path = KALSHI_CANCEL.format(order_id)
+    params = {"market_ticker": ticker, "exchange_index": -1} if ticker else {}
+    try:
+        response = await rate_limits.limited(client, rate_limits.KALSHI_WRITE, "DELETE", KALSHI_API + path,
+                                             lambda: key.signed("DELETE", SIGNED_PREFIX + path), cost=KALSHI_COST,
+                                             retries=KALSHI_ORDER_RETRIES, params=params)
+    except httpx.HTTPError as error:
+        return {"status": "unknown", "message": f"No answer from Kalshi ({error.__class__.__name__})"}
+    if response.status_code == 404:
+        return {"status": "gone", "message": f"HTTP 404 {response.text[:200]}"}
+    if response.is_error:
+        return {"status": "unknown", "message": f"Kalshi refused the cancel: HTTP {response.status_code} {response.text[:200]}"}
+    return {"status": "cancelled"}
+
+
+async def polymarket_open_orders(client: httpx.AsyncClient, signer: pm_us.PolymarketUSKey) -> list[dict]:
+    """The Polymarket US account's open orders, as {order_id, market (slug), action (buy/sell of
+    the market's YES), price (YES), quantity, filled, left, placed}. Raises httpx.HTTPError or
+    ValueError if it can't be asked."""
+    response = await rate_limits.limited(client, rate_limits.POLYMARKET, "GET", pm_us.API + PM_OPEN_ORDERS,
+                                         lambda: signer.signed("GET", PM_OPEN_ORDERS),
+                                         reserve=rate_limits.POLYMARKET_READ_RESERVE, retries=READ_RETRIES)
+    response.raise_for_status()
+    orders = []
+    for order in response.json().get("orders") or []:
+        intent = order.get("intent") or ""
+        side = order.get("side") or ""
+        buys_yes = intent in ("ORDER_INTENT_BUY_LONG", "ORDER_INTENT_SELL_SHORT") if intent else side in ("ORDER_SIDE_BUY", "BID")
+        orders.append({"platform": "Polymarket", "order_id": order.get("id"), "market": order.get("marketSlug"),
+                       "action": "buy" if buys_yes else "sell", "price": pm_us_number(order.get("price")),
+                       "quantity": pm_us_number(order.get("quantity")), "filled": pm_us_number(order.get("cumQuantity")) or 0.0,
+                       "left": pm_us_number(order.get("leavesQuantity")), "placed": order.get("createTime") or order.get("insertTime"),
+                       "state": order.get("state")})
+    return orders
+
+
+# --- The accounts' own fills on each exchange, wherever the orders were placed (the Trades tab) ---
+
+KALSHI_FILLS = "/portfolio/fills"
+PM_ACTIVITIES = "/v1/portfolio/activities"
+FILL_PAGES = 10
+
+
+async def kalshi_account_fills(client: httpx.AsyncClient, key: kalshi_ws.KalshiKey, since: float) -> list[dict]:
+    """The Kalshi account's fills since a Unix time, newest first, as {fill_id, order_id, market
+    (ticker), action (buy/sell YES), price (YES), quantity, taker, fee, at}. Raises httpx.HTTPError
+    or ValueError if Kalshi can't be asked."""
+    fills: list[dict] = []
+    cursor = None
+    for _ in range(FILL_PAGES):
+        params = {"min_ts": int(since), "limit": 1000} | ({"cursor": cursor} if cursor else {})
+        response = await rate_limits.limited(client, rate_limits.KALSHI_READ, "GET", KALSHI_API + KALSHI_FILLS,
+                                             lambda: key.signed("GET", SIGNED_PREFIX + KALSHI_FILLS), cost=KALSHI_COST,
+                                             retries=READ_RETRIES, params=params)
+        response.raise_for_status()
+        body = response.json()
+        for fill in body.get("fills") or []:
+            outcome = fill.get("outcome_side")
+            if outcome is None:  # the older fields: buying NO sells YES
+                outcome = "yes" if (fill.get("side") == "yes") == (fill.get("action") == "buy") else "no"
+            fills.append({"platform": "Kalshi", "fill_id": fill.get("fill_id") or fill.get("trade_id"), "order_id": fill.get("order_id"),
+                          "market": fill.get("ticker") or fill.get("market_ticker"), "action": "buy" if outcome == "yes" else "sell",
+                          "price": number(fill.get("yes_price_dollars")), "quantity": number(fill.get("count_fp")),
+                          "taker": fill.get("is_taker"), "fee": number(fill.get("fee_cost")), "at": fill.get("created_time")})
+        cursor = body.get("cursor")
+        if not cursor:
+            break
+    return fills
+
+
+async def polymarket_account_fills(client: httpx.AsyncClient, signer: pm_us.PolymarketUSKey, since: str) -> list[dict]:
+    """The Polymarket US account's trades since an ISO time, newest first, as {fill_id, market
+    (slug), price (YES), quantity, taker, at}. Its activity list doesn't say which way a trade went
+    (action None) nor its order id. Raises httpx.HTTPError or ValueError if it can't be asked."""
+    fills: list[dict] = []
+    cursor = None
+    for _ in range(FILL_PAGES):
+        params = {"types": "ACTIVITY_TYPE_TRADE", "limit": 100} | ({"cursor": cursor} if cursor else {})
+        response = await rate_limits.limited(client, rate_limits.POLYMARKET, "GET", pm_us.API + PM_ACTIVITIES,
+                                             lambda: signer.signed("GET", PM_ACTIVITIES),
+                                             reserve=rate_limits.POLYMARKET_READ_RESERVE, retries=READ_RETRIES, params=params)
+        response.raise_for_status()
+        body = response.json()
+        old = False
+        for activity in body.get("activities") or []:
+            trade = activity.get("trade")
+            if not trade:
+                continue
+            at = trade.get("createTime") or trade.get("updateTime") or ""
+            if at and at < since:
+                old = True
+                continue
+            if trade.get("state") in ("TRADE_STATE_BUSTED", "TRADE_STATE_REJECTED"):
+                continue
+            fills.append({"platform": "Polymarket", "fill_id": trade.get("id"), "order_id": None, "market": trade.get("marketSlug"),
+                          "action": None, "price": pm_us_number(trade.get("price")),
+                          "quantity": pm_us_number(trade.get("qtyDecimal") if trade.get("qtyDecimal") is not None else trade.get("qty")),
+                          "taker": trade.get("isAggressor"), "fee": None, "at": at})
+        cursor = body.get("nextCursor")
+        if old or body.get("eof") or not cursor:
+            break
+    return fills

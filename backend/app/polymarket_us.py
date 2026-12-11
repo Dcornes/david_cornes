@@ -33,6 +33,9 @@ PRIVATE_WS = "wss://api.polymarket.us/v1/ws/private"
 PRIVATE_PATH = "/v1/ws/private"
 BALANCES_PATH = "/v1/account/balances"
 SUBSCRIBE = {"subscribe": {"requestId": "balance", "subscriptionType": "SUBSCRIPTION_TYPE_ACCOUNT_BALANCE"}}
+# The account's orders, every market (marketSlugs left out): each execution (a fill, a cancel...) as
+# it happens, for resting orders (app/resting.py)
+SUBSCRIBE_ORDERS = {"subscribe": {"requestId": "orders", "subscriptionType": "SUBSCRIPTION_TYPE_ORDER"}}
 RECONNECT_SECONDS = (1, 60)
 TIMEOUT = 10
 
@@ -83,10 +86,29 @@ async def read_balance(key: PolymarketUSKey, client: httpx.AsyncClient | None = 
             await client.aclose()
 
 
-async def handle(message: dict, key: PolymarketUSKey, on_balance: Callable[[dict], None]) -> None:
+def execution(update: dict) -> dict | None:
+    """An order update's execution as {order_id, market, type, state, shares, price (YES), trade_id}."""
+    found = update.get("execution") if isinstance(update, dict) else None
+    if not isinstance(found, dict):
+        return None
+    order = found.get("order") or {}
+    price = found.get("lastPx")
+    return {"order_id": order.get("id") or found.get("orderId"), "market": order.get("marketSlug"),
+            "type": found.get("type"), "state": order.get("state"), "shares": number(found.get("lastShares")) or 0.0,
+            "price": number(price.get("value") if isinstance(price, dict) else price), "trade_id": found.get("tradeId"),
+            "id": found.get("id")}
+
+
+async def handle(message: dict, key: PolymarketUSKey, on_balance: Callable[[dict], None],
+                 on_order: Callable[[dict], None] | None = None) -> None:
     """One message from the private websocket."""
     if "error" in message:
         raise RuntimeError(f"Polymarket US refused the subscription: {message['error']}")
+    if on_order and "orderSubscriptionUpdate" in message:
+        found = execution(message["orderSubscriptionUpdate"])
+        if found and found["order_id"]:
+            on_order(found)
+        return
     if "accountBalancesSnapshot" in message:
         found = balance(message["accountBalancesSnapshot"].get("balances", []))
         if found:
@@ -100,16 +122,23 @@ async def handle(message: dict, key: PolymarketUSKey, on_balance: Callable[[dict
     # heartbeats and anything else: nothing to do (the connection's pings keep it open)
 
 
-async def stream_balance(key: PolymarketUSKey, on_balance: Callable[[dict], None]) -> None:
-    """Follow the balance until the connection drops."""
+async def stream_balance(key: PolymarketUSKey, on_balance: Callable[[dict], None],
+                         on_order: Callable[[dict], None] | None = None,
+                         on_connected: Callable[[], None] | None = None) -> None:
+    """Follow the balance (and, with on_order, the account's orders) until the connection drops."""
     async with websockets.connect(PRIVATE_WS, additional_headers=key.signed("GET", PRIVATE_PATH), ssl=tls.context()) as ws:
         await ws.send(json.dumps(SUBSCRIBE))
+        if on_order:
+            await ws.send(json.dumps(SUBSCRIBE_ORDERS))
+        if on_connected:
+            on_connected()
         async for text in ws:
-            await handle(json.loads(text), key, on_balance)
+            await handle(json.loads(text), key, on_balance, on_order)
 
 
 async def follow_balance(on_balance: Callable[[dict], None], on_error: Callable[[str], None],
-                         signer: PolymarketUSKey | None = None) -> None:
+                         signer: PolymarketUSKey | None = None, on_order: Callable[[dict], None] | None = None,
+                         on_connected: Callable[[], None] | None = None) -> None:
     """Keep following the balance, reconnecting with growing waits. Until cancelled; returns at
     once without a key."""
     signer = signer or key()
@@ -119,7 +148,7 @@ async def follow_balance(on_balance: Callable[[dict], None], on_error: Callable[
     while True:
         started = time.monotonic()
         try:
-            await stream_balance(signer, on_balance)
+            await stream_balance(signer, on_balance, on_order, on_connected)
             message = "connection closed"
         except Exception as error:  # whatever it was, reconnect
             message = f"{error.__class__.__name__}: {error}"[:200]

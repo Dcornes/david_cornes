@@ -15,8 +15,6 @@ const POLYMARKET = '#c27c0e';
 /** A hedge leg slower than this (ms) is listed as slow. */
 const SLOW_MS = 1000;
 
-/** Fills listed at most (newest first). */
-const ROWS = 200;
 
 /**
  * Execution analytics for the trading screen's fills (paper or live, as on show): slippage from
@@ -366,49 +364,6 @@ const ROWS = 200;
           </div>
         </section>
 
-        <section class="card" aria-label="Fills">
-          <h3>Fill by fill <span class="muted">expected vs filled</span></h3>
-          <div class="scroll tall">
-            <table>
-              <thead>
-                <tr>
-                  <th scope="col">Time</th><th scope="col" class="name">Market</th><th scope="col">Side</th><th scope="col">Qty</th>
-                  <th scope="col" title="Simulated latency: how long the paper order took to reach the book (the Paper latency switch)">Delay</th>
-                  <th scope="col" title="The book's best price when the order was sent">Expected</th><th scope="col">Limit</th><th scope="col">Filled</th>
-                  <th scope="col">Slippage</th><th scope="col" title="Kalshi leg: its best price as it filled → its fill price">Kalshi leg</th>
-                  <th scope="col" title="Polymarket leg: its best price as it filled → its fill price">Poly leg</th><th scope="col">Waited</th><th scope="col">Net P/L ($)</th>
-                </tr>
-              </thead>
-              <tbody>
-                @for (e of listed(); track e.fill.trade_id ?? $index) {
-                  <tr>
-                    <td>{{ e.fill.at | date: 'MMM d, h:mm:ss a' }}</td>
-                    <th scope="row" class="name">{{ e.fill.symbol }}@if (e.fill.live) {<span class="live">live</span>}</th>
-                    <td [class]="e.side">{{ e.side === 'buy' ? 'Buy' : 'Sell' }}</td>
-                    <td>{{ e.quantity | number: '1.0-0' }}</td>
-                    <td>{{ ms(e.fill.delay_ms ?? null) }}</td>
-                    <td>{{ e.arrival ?? '–' }}</td><td>{{ e.limit ?? '–' }}</td><td><strong>{{ e.price }}</strong></td>
-                    <td [class]="tone(e.slippage)">{{ signed(e.slippage) }}</td>
-                    @for (platform of ['Kalshi', 'Polymarket']; track platform) {
-                      @let leg = legOf(e, platform);
-                      <td [class]="leg ? 'leg-' + leg.action : ''" [title]="leg ? leg.action + ' YES' : ''">
-                        @if (leg) {
-                          {{ leg.expected == null ? '–' : (leg.expected * 100 | number: '1.1-1') }} → {{ leg.price * 100 | number: '1.1-1' }}
-                          <span [class]="tone(leg.slippage)">({{ signed(leg.slippage) }})</span>
-                        } @else { – }
-                      </td>
-                    }
-                    <td>{{ wait(e.wait) }}</td>
-                    <td [class]="pnl(e.fill.net_pnl)" [title]="signed(e.net) + ' a contract'">{{ money(e.fill.net_pnl) }}</td>
-                  </tr>
-                }
-              </tbody>
-            </table>
-          </div>
-          @if (executions().length > listed().length) {
-            <p class="muted small">The newest {{ listed().length }} of {{ executions().length }} fills.</p>
-          }
-        </section>
       }
     </div>
   `,
@@ -822,8 +777,6 @@ export class TradeAnalytics {
     }
     return value < 1000 ? `${Math.round(value)}ms` : `${Math.round(value / 100) / 10}s`;
   }
-
-  protected readonly listed = computed(() => [...this.executions()].reverse().slice(0, ROWS));
 
   protected signed(value: number | null | undefined): string {
     if (value == null) {

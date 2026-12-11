@@ -3,16 +3,16 @@ import { defaultLayout, Layout, MAX_COLUMNS, movePanel, parseLayout, resizeColum
 const ids = (layout: Layout) => layout.columns.map((c) => c.panels.map((p) => p.id));
 
 describe('the trading layout', () => {
-  it('starts as drawn: charts and orders left, books and order entry right', () => {
+  it('starts as drawn: charts left, books and order entry right', () => {
     expect(ids(defaultLayout())).toEqual([
-      ['prices', 'spread', 'orders'],
+      ['prices', 'spread'],
       ['ladder', 'entry'],
     ]);
   });
 
   it('moves a panel within its column and to another', () => {
-    const down = movePanel(defaultLayout(), 'prices', 0, 2); // before "orders"
-    expect(ids(down)[0]).toEqual(['spread', 'prices', 'orders']);
+    const down = movePanel(defaultLayout(), 'prices', 0, 2); // to the end
+    expect(ids(down)[0]).toEqual(['spread', 'prices']);
     const across = movePanel(defaultLayout(), 'entry', 0, 0);
     expect(ids(across)[0][0]).toBe('entry');
     expect(ids(across)[1]).toEqual(['ladder']);
@@ -24,7 +24,7 @@ describe('the trading layout', () => {
     const back = movePanel(three, 'entry', 1, 0);
     expect(back.columns.length).toBe(2);
     let full = defaultLayout();
-    for (const id of ['prices', 'entry', 'orders'] as const) {
+    for (const id of ['prices', 'entry', 'spread'] as const) {
       full = movePanel(full, id, full.columns.length, 0);
     }
     expect(full.columns.length).toBe(MAX_COLUMNS);
@@ -36,19 +36,20 @@ describe('the trading layout', () => {
     expect(panels.slice(0, 1).map((p) => [p.id, p.height])).toEqual([['ladder', 820]]); // accounts are fixed now
   });
 
-  it("turns an older layout's two spread charts into one, and its working and filled orders into the orders grid", () => {
+  it("turns an older layout's two spread charts into one, and drops its orders panels (they have their own tab)", () => {
     const old = { columns: [{ width: 1, panels: [
       { id: 'kp-candles', height: 300 }, { id: 'pk-candles', height: 280 }, { id: 'working', height: 200 }, { id: 'filled', height: 260 },
     ] }] };
     const panels = parseLayout(JSON.stringify(old)).columns[0].panels;
-    expect(panels.slice(0, 2).map((p) => [p.id, p.height])).toEqual([['spread', 300], ['orders', 200]]);
+    expect(panels.slice(0, 1).map((p) => [p.id, p.height])).toEqual([['spread', 300]]);
+    expect(panels.some((p) => (p.id as string) === 'orders')).toBe(false);
   });
 
   it('keeps heights within limits, collapses panels and shares width between columns', () => {
     const tall = resizePanel(defaultLayout(), 'prices', 5000);
     expect(tall.columns[0].panels[0].height).toBe(1600);
     expect(resizePanel(defaultLayout(), 'prices', 10).columns[0].panels[0].height).toBe(120);
-    expect(toggleCollapsed(defaultLayout(), 'orders').columns[0].panels[2].collapsed).toBe(true);
+    expect(toggleCollapsed(defaultLayout(), 'spread').columns[0].panels[1].collapsed).toBe(true);
     const widths = resizeColumns(defaultLayout(), 0, 600, 600).columns.map((c) => c.width);
     expect(widths).toEqual([2, 2]);
   });
@@ -57,7 +58,7 @@ describe('the trading layout', () => {
     const saved = JSON.stringify({ columns: [{ width: 2, panels: [{ id: 'entry', height: 300 }, { id: 'nope', height: 1 }, { id: 'entry', height: 1 }] }] });
     const layout = parseLayout(saved);
     expect(layout.columns[0].panels[0]).toEqual({ id: 'entry', height: 300, collapsed: false });
-    expect(layout.columns[0].panels.length).toBe(5);
+    expect(layout.columns[0].panels.length).toBe(4);
     expect(parseLayout('not json')).toEqual(defaultLayout());
     expect(parseLayout(null)).toEqual(defaultLayout());
   });

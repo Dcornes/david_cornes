@@ -20,7 +20,7 @@ import dataclasses
 import logging
 import os
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import httpx
 from fastapi import APIRouter, HTTPException
@@ -28,7 +28,7 @@ from fastapi.responses import StreamingResponse
 from prediction_markets import compare, extras, kalshi, kalshi_ws, tls, polymarket_us as pm_us
 from pydantic import BaseModel
 
-from app import auto_trader, game_scores, latency, live_orders, order_sender, order_store, paper_trading, polymarket_us, rate_limits, spread_history
+from app import auto_trader, game_scores, latency, live_orders, order_sender, order_store, paper_trading, polymarket_us, rate_limits, resting, spread_history
 from app.streaming import QuoteBroadcaster, event_stream, price_changed, run_while_watched, sse
 
 log = logging.getLogger(__name__)
@@ -61,6 +61,7 @@ FROZEN_SECONDS = 120
 FROZEN_OTHER_UPDATES = 20
 FROZEN_CHECK_SECONDS = 10
 EXTRAS_SETTLE_SECONDS = 1.0  # the extra markets' feeds restart once their set has stopped changing this long
+PUBLISH_SOON_SECONDS = 0.5  # resting orders' changes reach the screens at most this often
 LAG_WARN_SECONDS = 0.5  # the event loop held up this long is logged (watch_lag)
 LISTING_GAP_SECONDS = 1.0  # between games listed in the background (Kalshi says 429 when asked too fast)
 LISTINGS_AT_ONCE = 1  # games' extra markets listed at the same time (see GameBroadcaster.list_pairs)
@@ -130,9 +131,16 @@ class GameBroadcaster(QuoteBroadcaster):
         self._refreshing: set[str] = set()
         self.auto = auto_trader.AutoTrader()  # trades markets by itself past a threshold (app/auto_trader.py)
         self.options = auto_trader.Options()  # the settings tab: paper latency and the live cushion
+        self.moves = auto_trader.Moves()  # each contract's recent mids, for the auto trader's fast-market check
         self._auto_waiting: set[str] = set()  # markets whose auto trade is on its way (paper latency)
         self._delayed: set[asyncio.Task] = set()
         self._tick: float | None = None  # when the price being published arrived (perf_counter)
+        # The auto trader's resting orders on Polymarket, hedged on Kalshi (the settings tab's order type; app/resting.py)
+        self.rester = resting.Rester(self.rest_place, self.rest_cancel, self.rest_filled, self.rest_stop)
+        self.auto.on_stop = lambda: self.rester.pull_all("the auto trader stopped")
+        self.order_stream_up = False  # Polymarket US's private websocket (its order updates) is connected
+        self._resting: set[asyncio.Task] = set()  # resting orders' placings, cancels and hedges under way
+        self._publish_soon: asyncio.TimerHandle | None = None  # a coalesced publish waiting (publish_paper_soon)
 
     def publish(self, snapshot: dict) -> None:
         """Publish a contract's new prices, fill any paper orders they reach, and let the auto
@@ -141,13 +149,228 @@ class GameBroadcaster(QuoteBroadcaster):
         try:
             super().publish(snapshot)
             symbol = snapshot["symbol"]
+            self.moves.record(snapshot)  # for the auto trader's fast-market check
             if paper_trading.enabled() and self.paper.has_open(symbol):
                 self.match(symbol, snapshot)
             if self.auto.on and paper_trading.enabled() and not self.halted:
-                self.auto_trade(symbol, snapshot)
+                self.auto_go(symbol, snapshot)
         finally:
             latency.record("tick", (time.perf_counter() - self._tick) * 1000)
             self._tick = None
+
+    def auto_go(self, symbol: str, snapshot: dict) -> None:
+        """The auto trader's turn on new prices, by the settings tab's order type: take both
+        platforms at once (auto_trade), or keep resting orders on Polymarket (rest_trade)."""
+        if self.options.order_type == "rest":
+            self.rest_trade(symbol, snapshot)
+        else:
+            self.auto_trade(symbol, snapshot)
+
+    # --- resting orders (app/resting.py) ---
+
+    def rest_trade(self, symbol: str, snapshot: dict) -> None:
+        """Fill any paper resting orders the new prices trade through, then keep the market's
+        resting orders fair for them (placing, moving or pulling them)."""
+        auto = self.auto
+        quotes = paper_trading.platform_quotes(snapshot)
+        self.rester.paper_fills(symbol, quotes)
+        if not auto.on:  # a fill's hedge may have stopped it
+            return
+        if symbol not in auto.selected or auto.settings.quantity < 1:
+            self.rester.pull_symbol(symbol, "not one of the auto trader's markets")
+            return
+        live = auto.mode == "live"
+        if live and not self.live_status()["on"]:
+            auto.stop("Live trading is off")  # never carries on as paper
+            self.publish_paper()
+            return
+        quantity = auto.settings.quantity
+        with latency.Timer("rest_check", auto.mode):
+            note = self.rester.update(symbol, quotes, self.fee_rates(symbol).get("Kalshi"), self.options, quantity, live,
+                                      self.rest_blocked(symbol, live, quantity))
+        activity = auto.note(symbol)
+        if note and activity.note != note:
+            activity.note, activity.last_at = note, auto_trader.now()
+            self.publish_paper_soon()
+
+    def rest_blocked(self, symbol: str, live: bool, quantity: float) -> str | None:
+        """Why a market can't have resting orders now, or None: a fast market (the settings tab's
+        check), close to settlement, Polymarket's order stream not connected (live: its fills
+        couldn't be seen), or not enough money for an order on each platform."""
+        options = self.options
+        if options.fast_move_cents is not None:
+            risky = auto_trader.too_risky(options, self.moves, symbol, 0.0, PLATFORMS)
+            if risky:
+                return risky.replace("Skipped: ", "fast market: ")
+        pair = self.known_pairs.get(symbol)
+        if pair is not None and pair.group == extras.BTC_GROUP and pair.start:
+            try:
+                left = (datetime.fromisoformat(pair.start.replace("Z", "+00:00")) - datetime.now(timezone.utc)).total_seconds()
+            except ValueError:
+                left = None
+            if left is not None and left < options.settle_stop_seconds:
+                return f"settles in {max(left, 0):.0f} s"
+        if live and not self.order_stream_up:
+            return "Polymarket's order stream isn't connected"
+        for platform in PLATFORMS:
+            available = self.available(platform, live)
+            if available is None:
+                return f"{platform}'s balance isn't known"
+            if live and platform == "Polymarket":  # its buying power leaves out what resting orders hold
+                available += sum(q.left() for q in self.rester.quotes.values() if q.live)
+            if not live:
+                available -= self.rester.held()
+            if available < quantity:
+                return f"not enough on {platform}{'' if live else ' (paper)'}: {available:.2f} for {quantity} contracts"
+        return None
+
+    def _rest_task(self, coroutine) -> None:
+        task = asyncio.get_running_loop().create_task(coroutine)
+        self._resting.add(task)
+        task.add_done_callback(self._resting.discard)
+
+    def rest_place(self, quote: resting.Quote) -> None:
+        """Rester's callback: send a resting order (a paper one rests at once)."""
+        markets = self.instruments().get(quote.symbol, {})
+        quote.is_yes = markets.get("polymarket_is_yes", True)
+        if not quote.live:
+            return
+        market, signer = markets.get("Polymarket"), polymarket_us.key()
+        if not market or signer is None:
+            self.rester.placed(quote, {"status": "refused", "message": "no Polymarket US market" if not market else "no Polymarket US key"})
+            return
+        sending = order_sender.SENDER.submit(lambda client: live_orders.place_resting(
+            client, signer, market, quote.is_yes, quote.action, quote.price, quote.quantity))
+        self._rest_task(self._rest_placed(quote, sending))
+
+    async def _rest_placed(self, quote: resting.Quote, sending: concurrent.futures.Future) -> None:
+        try:
+            result = await asyncio.wrap_future(sending)
+        except Exception as error:
+            log.error("Placing a resting order for %s failed", quote.symbol, exc_info=error)
+            result = {"status": "unknown", "message": f"{error.__class__.__name__}: {error}"}
+        log.info("Resting order %s %g %s at %.2f: %s %s", quote.action, quote.quantity, quote.symbol, quote.price,
+                 result.get("status"), result.get("exchange_order_id") or result.get("message") or "")
+        self.rester.placed(quote, result)
+        self.publish_paper_soon()
+
+    def rest_cancel(self, quote: resting.Quote) -> None:
+        """Rester's callback: pull a resting order (a paper one is gone at once)."""
+        if not quote.live:
+            return
+        market, signer = self.instruments().get(quote.symbol, {}).get("Polymarket"), polymarket_us.key()
+        if not market or signer is None or not quote.order_id:
+            self.rester.cancelled(quote, {"status": "unknown", "message": "no Polymarket US market or key"})
+            return
+        sending = order_sender.SENDER.submit(lambda client: live_orders.cancel_resting(client, signer, quote.order_id, market))
+        self._rest_task(self._rest_cancelled(quote, sending))
+
+    async def _rest_cancelled(self, quote: resting.Quote, sending: concurrent.futures.Future) -> None:
+        try:
+            result = await asyncio.wrap_future(sending)
+        except Exception as error:
+            log.error("Cancelling a resting order for %s failed", quote.symbol, exc_info=error)
+            result = {"status": "unknown", "message": f"{error.__class__.__name__}: {error}"}
+        log.info("Resting order %s for %s cancelled (%s): %s", quote.order_id, quote.symbol, quote.why, result.get("status"))
+        self.rester.cancelled(quote, result)
+        latest = self.latest.get(quote.symbol)
+        if latest and self.auto.on and self.options.order_type == "rest" and not self.halted:
+            self.rest_trade(quote.symbol, latest)  # moving it: the new price goes up now
+        self.publish_paper_soon()
+
+    def rest_filled(self, quote: resting.Quote, shares: float, price: float) -> None:
+        """Rester's callback: some of a resting order filled on Polymarket at `price`. Live: its
+        hedge goes to Kalshi first, before anything else; then it's recorded as an auto trade."""
+        symbol = quote.symbol
+        markets = self.instruments().get(symbol, {})
+        ticker = markets.get("Kalshi")
+        kalshi_action = "sell" if quote.action == "buy" else "buy"
+        limit = resting.hedge_limit(quote, self.options.worst_hedge_cents)
+        sending = None
+        if quote.live:
+            key = kalshi_key()
+            sending = order_sender.SENDER.submit(lambda client: live_orders.hedge_kalshi(
+                client, key, ticker, kalshi_action, limit, shares))
+            kalshi_price, hedged = quote.kalshi_price, None
+        else:  # paper: against Kalshi's book now, at its best price if that's within the limit
+            latest = self.latest.get(symbol) or {}
+            k = paper_trading.platform_quotes(latest).get("Kalshi") or {}
+            best = k.get("bid") if kalshi_action == "sell" else k.get("ask")
+            ok = best is not None and (best >= limit - 1e-9 if kalshi_action == "sell" else best <= limit + 1e-9)
+            kalshi_price, hedged = (best, shares) if ok else (quote.kalshi_price, 0.0)
+        activity = self.auto.note(symbol)
+        activity.trades += 1
+        activity.last_at = auto_trader.now()
+        activity.note = (f"Polymarket filled: {quote.action} {shares:g} at {price:.2f}"
+                         + (": hedging on Kalshi" if quote.live else f"; Kalshi {kalshi_action} {'at ' + format(kalshi_price, '.2f') if hedged else 'missed'}"))
+        fill = None
+        try:
+            order_id = order_store.order_ids(1)[0]
+            side = "sell" if kalshi_action == "sell" else "buy"  # the K − P spread: selling it sells Kalshi
+            order = self.paper.place(symbol, auto_trader.BOOK, side, round(quote.kalshi_price - price, 4), shares, order_id,
+                                     live=quote.live, ticker=ticker, auto=True)
+            fill = self.paper.rest_fill(order, quote.action, price, kalshi_price, shares, self.fee_rates(symbol), hedged,
+                                        quote.order_id if quote.live else None, self.depth(symbol, 1))
+            order_store.save([order], [fill], self.instruments())
+        except Exception:
+            log.exception("Couldn't record a resting order's fill on %s", symbol)
+        if quote.live:
+            self._rest_task(self._rest_hedged(quote, shares, fill, sending))
+        else:
+            self.rester.hedged(quote, shares, hedged, self.options.unhedged_cap,
+                               None if hedged else f"Kalshi's best price was past {limit:.2f}")
+            if fill:
+                self.auto.tally(paper_trading.actual(fill))
+        self.publish_paper_soon()
+
+    async def _rest_hedged(self, quote: resting.Quote, shares: float, fill: dict | None,
+                           sending: concurrent.futures.Future) -> None:
+        try:
+            result = await asyncio.wrap_future(sending)
+        except Exception as error:
+            log.error("Hedging a resting order's fill on %s failed", quote.symbol, exc_info=error)
+            result = live_orders.failed(f"{error.__class__.__name__}: {error}", status="unknown")
+        log.info("Hedge of %g %s on Kalshi: %s %g", shares, quote.symbol, result.get("status"), result.get("quantity") or 0)
+        if fill:
+            fill["legs"][0].update(result)
+            order_store.save([], [fill], self.instruments())
+            self.auto.tally(paper_trading.actual(fill))
+        activity = self.auto.note(quote.symbol)
+        hedged = result.get("quantity") or 0.0
+        activity.note = (f"Hedged on Kalshi: {hedged:g} at {result['price']:.2f}" if hedged >= shares - 1e-9 and result.get("price")
+                         else f"Kalshi hedge {result.get('status')}: {hedged:g} of {shares:g}")
+        self.rester.hedged(quote, shares, hedged, self.options.unhedged_cap, result.get("message"))
+        await self.refresh_balances()
+        self.publish_paper_soon()
+
+    def rest_stop(self, reason: str) -> None:
+        """Rester's callback: stop the auto trader (its orders come down)."""
+        self.auto.stop(reason)
+        self.publish_paper()
+
+    def rest_execution(self, execution: dict) -> None:
+        """Polymarket US's order stream: an execution of one of the account's orders."""
+        self.rester.execution(execution)
+        self.publish_paper_soon()
+
+    async def cancel_resting_on_exit(self) -> None:
+        """The server is stopping (or reloading): cancel live resting orders, which Polymarket keeps
+        (good-till-cancel) and nothing here would follow after."""
+        live = [q for q in self.rester.quotes.values() if q.live and q.order_id and q.state in ("resting", "cancelling")]
+        signer = polymarket_us.key()
+        if not live or signer is None:
+            return
+        async with rate_limits.client(timeout=live_orders.TIMEOUT) as client:
+            for quote in live:
+                market = self.instruments().get(quote.symbol, {}).get("Polymarket") or ""
+                try:
+                    result = await live_orders.cancel_resting(client, signer, quote.order_id, market)
+                except Exception as error:  # still try the others
+                    result = {"status": "unknown", "message": str(error)}
+                log.warning("Server stopping: resting order %s on %s cancelled: %s", quote.order_id, quote.symbol, result.get("status"))
+
+    def order_stream_connected(self) -> None:
+        self.order_stream_up = True
 
     def auto_trade(self, symbol: str, snapshot: dict) -> None:
         """If the auto trader may trade this market and its K − P book is past breakeven plus the
@@ -179,10 +402,20 @@ class GameBroadcaster(QuoteBroadcaster):
         """The auto trader's pre-trade check: whether the prices are past its threshold and both
         legs fit the balances. (side, price, quantity, live) to trade, or None."""
         auto = self.auto
-        decision = auto_trader.decide(auto.settings, snapshot, self.depth(symbol, MATCH_DEPTH), self.fee_rates(symbol))
+        details: dict = {}
+        decision = auto_trader.decide(auto.settings, snapshot, self.depth(symbol, MATCH_DEPTH), self.fee_rates(symbol), details)
         if decision is None:
             return
         side, price = decision
+        risky = auto_trader.too_risky(self.options, self.moves, symbol, details.get("past", 0.0), PLATFORMS)
+        if risky:
+            activity = auto.note(symbol)
+            if activity.note != risky:
+                activity.note = risky
+                activity.skipped += 1
+                log.info("Auto trader, %s: %s", symbol, risky)
+                self.publish_paper()
+            return None
         live = auto.mode == "live"
         if live and not self.live_status()["on"]:
             auto.stop("Live trading is off")  # never carries on as paper
@@ -245,7 +478,8 @@ class GameBroadcaster(QuoteBroadcaster):
             order_store.save([order])
         activity.last_at = auto_trader.now()
         for fill in fills:
-            auto.tally(fill)
+            if not live:  # a live fill counts once both platforms have answered (auto_answered)
+                auto.tally(fill)
         if fills:
             activity.trades += 1
             filled = sum(f["quantity"] for f in fills)
@@ -278,6 +512,7 @@ class GameBroadcaster(QuoteBroadcaster):
             return
         symbol = fill["symbol"]
         activity = self.auto.note(symbol)
+        self.auto.tally(paper_trading.actual(fill))  # only what both platforms filled
         missed = [leg for leg in fill["legs"] if leg.get("status") != "filled"]
         if missed:
             leg = missed[0]
@@ -342,7 +577,13 @@ class GameBroadcaster(QuoteBroadcaster):
         self.publish_paper()
 
     def polymarket_balance_lost(self, message: str) -> None:
-        """Its websocket dropped: keep the last balance, say why it may be stale."""
+        """Its websocket dropped: keep the last balance, say why it may be stale. Its order updates
+        dropped with it: live resting orders' fills can't be seen, so they're pulled (the auto
+        trader stops)."""
+        self.order_stream_up = False
+        if any(q.live for q in self.rester.quotes.values()):
+            self.auto.stop(f"Polymarket's order stream dropped ({message}): resting orders cancelled; "
+                           "check Polymarket for any fill while it was down")
         last = self.exchange_balances.get("Polymarket") or {"available": None, "portfolio_value": None, "at": None}
         self.exchange_balances["Polymarket"] = {**last, "error": f"Reconnecting ({message})"}
         self.publish_paper()
@@ -396,6 +637,7 @@ class GameBroadcaster(QuoteBroadcaster):
         if self.auto.on and self.auto.mode == "live" and not live["on"]:
             self.auto.stop("Live trading is off")  # a paper auto trader carries on
         return self.paper.state() | {"live": live, "exchange_balances": self.exchange_balances, "auto": self.auto.state(),
+                                     "resting": self.rester.state(),
                                      "halted": dict(self.halted),  # platforms down now: why
                                      "options": dataclasses.asdict(self.options)
                                      | {"cushion_default": live_orders.default_cushion_cents()}}
@@ -463,6 +705,94 @@ class GameBroadcaster(QuoteBroadcaster):
                 result["unmatched"]["Polymarket"][market] = count
             for symbol, is_yes in sides or ():
                 positions.setdefault(symbol, {})["Polymarket"] = count if is_yes else -count
+        return result
+
+    async def exchange_orders(self) -> dict:
+        """The real accounts' open orders on both platforms (read from them now), wherever they were
+        placed (here or on the platforms' own sites), with the symbol each is for where it's known,
+        its price and side in the symbol's terms, and whether it's one of the auto trader's resting
+        orders."""
+        result: dict = {"orders": [], "errors": {}, "at": datetime.now(timezone.utc).isoformat()}
+        key, signer = kalshi_key(), polymarket_us.key()
+        reads = {"Kalshi": (lambda client: live_orders.kalshi_open_orders(client, key)) if key else None,
+                 "Polymarket": (lambda client: live_orders.polymarket_open_orders(client, signer)) if signer else None}
+        kalshi_ids, polymarket_ids = self.market_ids()
+        for platform, read in reads.items():
+            if read is None:
+                result["errors"][platform] = "No API key set up"
+                continue
+            try:
+                orders = await order_sender.SENDER.run(read)
+            except (httpx.HTTPError, ValueError) as error:
+                log.warning("Couldn't read %s's open orders (%s)", platform, describe(error))
+                result["errors"][platform] = f"Couldn't read them ({describe(error)})"
+                continue
+            for order in orders:
+                symbol, is_yes = None, True
+                if platform == "Kalshi":
+                    symbol = kalshi_ids.get(order["market"])
+                elif polymarket_ids.get(order["market"]):
+                    symbol, is_yes = polymarket_ids[order["market"]][0]
+                if not is_yes:  # as the symbol's contracts: the other side of the market's YES
+                    order["action"] = "sell" if order["action"] == "buy" else "buy"
+                    order["price"] = None if order["price"] is None else round(1 - order["price"], 4)
+                quote = self.rester.by_order.get(order["order_id"]) if platform == "Polymarket" else None
+                result["orders"].append(order | {"symbol": symbol, "resting": quote is not None})
+        return result
+
+    async def exchange_fills(self, days: float) -> dict:
+        """The real accounts' fills on both platforms over the last few days (read from them now),
+        wherever the orders were placed, with the symbol each is for where it's known (its price
+        and side then in the symbol's terms)."""
+        now = datetime.now(timezone.utc)
+        since = now - timedelta(days=days)
+        result: dict = {"fills": [], "errors": {}, "at": now.isoformat(), "since": since.isoformat()}
+        key, signer = kalshi_key(), polymarket_us.key()
+        reads = {"Kalshi": (lambda client: live_orders.kalshi_account_fills(client, key, since.timestamp())) if key else None,
+                 "Polymarket": (lambda client: live_orders.polymarket_account_fills(
+                     client, signer, since.isoformat().replace("+00:00", "Z"))) if signer else None}
+        kalshi_ids, polymarket_ids = self.market_ids()
+        for platform, read in reads.items():
+            if read is None:
+                result["errors"][platform] = "No API key set up"
+                continue
+            try:
+                fills = await order_sender.SENDER.run(read)
+            except (httpx.HTTPError, ValueError) as error:
+                log.warning("Couldn't read %s's fills (%s)", platform, describe(error))
+                result["errors"][platform] = f"Couldn't read them ({describe(error)})"
+                continue
+            for fill in fills:
+                symbol, is_yes = None, True
+                if platform == "Kalshi":
+                    symbol = kalshi_ids.get(fill["market"])
+                elif polymarket_ids.get(fill["market"]):
+                    symbol, is_yes = polymarket_ids[fill["market"]][0]
+                if not is_yes:
+                    if fill["action"]:
+                        fill["action"] = "sell" if fill["action"] == "buy" else "buy"
+                    fill["price"] = None if fill["price"] is None else round(1 - fill["price"], 4)
+                result["fills"].append(fill | {"symbol": symbol})
+        return result
+
+    async def cancel_exchange_order(self, platform: str, order_id: str, market: str | None) -> dict:
+        """Cancel one open order on its platform (one placed here or on the platform's own site)."""
+        quote = self.rester.by_order.get(order_id) if platform == "Polymarket" else None
+        if platform == "Kalshi":
+            key = kalshi_key()
+            if key is None:
+                return {"status": "unknown", "message": "No Kalshi key set up"}
+            result = await order_sender.SENDER.run(lambda client: live_orders.cancel_kalshi_order(client, key, order_id, market))
+        else:
+            signer = polymarket_us.key()
+            if signer is None:
+                return {"status": "unknown", "message": "No Polymarket US key set up"}
+            result = await order_sender.SENDER.run(lambda client: live_orders.cancel_resting(client, signer, order_id, market or ""))
+        log.warning("Cancelled %s order %s from the Orders tab: %s", platform, order_id, result.get("status"))
+        if quote is not None and quote.state != "done" and result.get("status") in ("cancelled", "gone"):
+            quote.why = "cancelled from the Orders tab"
+            self.rester.cancelled(quote, result)
+            self.publish_paper_soon()
         return result
 
     async def list_pairs(self, client: httpx.AsyncClient, group: str) -> list[extras.Pair]:
@@ -665,6 +995,23 @@ class GameBroadcaster(QuoteBroadcaster):
 
     def publish_paper(self) -> None:
         self._broadcast(sse(self.paper_state(), event="paper"))
+
+    def publish_paper_soon(self) -> None:
+        """Publish the trading state within PUBLISH_SOON_SECONDS, once however many changes ask for it
+        meanwhile: resting orders change many times a second across markets, and each publish sends
+        every fill (hundreds of kB), which hung the page at 10+ a second."""
+        if self._publish_soon is not None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self.publish_paper()
+            return
+        self._publish_soon = loop.call_later(PUBLISH_SOON_SECONDS, self._publish_now)
+
+    def _publish_now(self) -> None:
+        self._publish_soon = None
+        self.publish_paper()
 
     def record_history(self, snapshot: dict) -> None:
         """Only with both platforms' prices: without one (e.g. it's reconnecting), the best bid
@@ -881,8 +1228,12 @@ class GameBroadcaster(QuoteBroadcaster):
             log.exception("Couldn't read back the settings tab's settings")
 
     def set_options(self, options: auto_trader.Options) -> None:
+        if options.order_type != self.options.order_type or options.rest_edge_cents != self.options.rest_edge_cents:
+            self.rester.pull_all("the order type or edge changed")
         self.options = options
         live_orders.CUSHION_SETTING = options.cushion_cents
+        live_orders.MARKET_HEDGE = options.market_hedge
+        live_orders.MARKET_HEDGE_CENTS = options.market_hedge_cents
 
     def tradeable(self) -> list[dict]:
         """The markets the auto trader can trade: those in the trading screen's market picker (the
@@ -911,7 +1262,7 @@ class GameBroadcaster(QuoteBroadcaster):
                 self.watch(pair)
             latest = self.latest.get(symbol)
             if trade and latest and self.auto.on:
-                self.auto_trade(symbol, latest)
+                self.auto_go(symbol, latest)
         if self.auto.selected != before:
             self.publish_paper()  # screens show which markets it trades
 
@@ -1287,7 +1638,9 @@ async def keep_orders(source: GameBroadcaster = broadcaster, every: float = CHEC
     await source.refresh_balances()  # once at the start, so Kalshi's isn't blank until an order is sent
     source.publish_paper()
     # Polymarket US's balance, as it pushes it (only with its API key)
-    balance = asyncio.create_task(polymarket_us.follow_balance(source.polymarket_balance, source.polymarket_balance_lost))
+    balance = asyncio.create_task(polymarket_us.follow_balance(source.polymarket_balance, source.polymarket_balance_lost,
+                                                               on_order=source.rest_execution,
+                                                               on_connected=source.order_stream_connected))
     scores = extra = listings = lag = stalls = suggesting = frozen = None
     try:
         async with rate_limits.public_client(timeout=10, headers={"User-Agent": "davidcornes.com prediction markets"}) as client:
@@ -1304,6 +1657,7 @@ async def keep_orders(source: GameBroadcaster = broadcaster, every: float = CHEC
                 await source.settle_finished(client)
                 await asyncio.sleep(every)
     finally:
+        await source.cancel_resting_on_exit()
         tasks = [t for t in (balance, scores, extra, listings, lag, stalls, suggesting, frozen) if t]
         for task in tasks:
             task.cancel()
@@ -1579,6 +1933,20 @@ class OptionsRequest(BaseModel):
     paper_delay_on: bool
     paper_delay_ms: int  # milliseconds
     cushion_cents: float | None = None  # None: LIVE_CUSHION_CENTS, or 2
+    # skip risky prices (auto_trader.too_risky); None: off
+    fast_move_cents: float | None = None
+    fast_seconds: float = 2.0
+    max_past_cents: float | None = None
+    # the auto trader's order type, and resting orders' settings (app/resting.py)
+    order_type: str = "ioc"
+    rest_edge_cents: float = 3.0
+    worst_hedge_cents: float = 2.0
+    unhedged_cap: int = 0
+    rest_markets: int = 3
+    min_rest_ms: int = 2000
+    settle_stop_seconds: int = 60
+    market_hedge: bool = False  # live: a leg that doesn't fill is sent again at market (live_orders.hedge_at_market)
+    market_hedge_cents: float | None = None  # its worst price, cents past the price seen; None: no cap
 
 
 @router.put("/trading/options")
@@ -1588,7 +1956,12 @@ async def set_trading_options(request: OptionsRequest) -> dict:
     worse than the price seen each live leg may fill)."""
     paper_trader()
     try:
-        options = auto_trader.check_options(request.paper_delay_on, request.paper_delay_ms, request.cushion_cents)
+        options = auto_trader.check_options(request.paper_delay_on, request.paper_delay_ms, request.cushion_cents,
+                                            request.fast_move_cents, request.fast_seconds, request.max_past_cents,
+                                            request.order_type, request.rest_edge_cents, request.worst_hedge_cents,
+                                            request.unhedged_cap, request.rest_markets, request.min_rest_ms,
+                                            request.settle_stop_seconds, request.market_hedge,
+                                            request.market_hedge_cents)
     except ValueError as error:
         raise HTTPException(422, str(error)) from error
     try:
@@ -1670,6 +2043,37 @@ async def exchange_positions() -> dict:
     return await broadcaster.exchange_positions()
 
 
+@router.get("/trading/orders/exchanges")
+async def exchange_orders() -> dict:
+    """The real accounts' open orders, read from Kalshi and Polymarket US now (local server only),
+    wherever they were placed: {"orders": [...], "errors": platform -> why they couldn't be read}."""
+    paper_trader()
+    return await broadcaster.exchange_orders()
+
+
+@router.get("/trading/fills/exchanges")
+async def exchange_fills(days: float = 7) -> dict:
+    """The real accounts' fills over the last few days, read from Kalshi and Polymarket US now
+    (local server only), wherever the orders were placed."""
+    paper_trader()
+    return await broadcaster.exchange_fills(max(0.01, min(days, 90)))
+
+
+class ExchangeCancelRequest(BaseModel):
+    platform: str  # Kalshi or Polymarket
+    order_id: str
+    market: str | None = None  # its Kalshi ticker (routes the cancel to its shard) or Polymarket US market
+
+
+@router.post("/trading/orders/exchanges/cancel")
+async def cancel_exchange_order(request: ExchangeCancelRequest) -> dict:
+    """Cancel one of the real accounts' open orders on its platform."""
+    paper_trader()
+    if request.platform not in PLATFORMS:
+        raise HTTPException(422, f"platform must be one of {', '.join(PLATFORMS)}")
+    return await broadcaster.cancel_exchange_order(request.platform, request.order_id, request.market)
+
+
 @router.get("/trading/auto")
 def auto_trading() -> dict:
     """The auto trader (app/auto_trader.py): on or off (paper or live, and why it stopped), its
@@ -1686,7 +2090,7 @@ def down_message() -> str:
 
 
 @router.post("/trading/auto")
-def set_auto_trading(request: LiveRequest) -> dict:
+async def set_auto_trading(request: LiveRequest) -> dict:  # on the event loop: pulling resting orders starts tasks there
     """Turn the auto trader on or off. It trades live if live trading is on now, else paper, and
     stays that way until switched off."""
     paper_trader()
@@ -1695,6 +2099,8 @@ def set_auto_trading(request: LiveRequest) -> dict:
         raise HTTPException(409, down_message())
     if request.on and not auto.on:
         auto.mode = "live" if broadcaster.live_status()["on"] else "paper"
+    if not request.on:
+        broadcaster.rester.pull_all("the auto trader was switched off")
     auto.on, auto.reason = request.on, None
     if request.on:
         broadcaster.auto_select()
@@ -1722,6 +2128,8 @@ async def set_auto_settings(request: AutoSettingsRequest) -> dict:
     except Exception as error:
         log.exception("Couldn't save the auto trader's settings")
         raise HTTPException(503, "Couldn't save the settings to the database") from error
+    if settings.quantity != broadcaster.auto.settings.quantity:
+        broadcaster.rester.pull_all("the quantity changed")
     broadcaster.auto.settings = settings
     broadcaster.auto_select()
     broadcaster.publish_paper()
