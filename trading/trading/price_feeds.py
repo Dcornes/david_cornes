@@ -14,7 +14,7 @@ from prediction_markets import compare, extras, kalshi, kalshi_ws, polymarket_us
 from app import rate_limits
 from app.streaming import run_while_watched
 
-from trading import broadcaster as bc, common, latency, paper_trading, polymarket_us
+from trading import broadcaster as bc, common, latency, paper_trading, polymarket_us, trade_volume
 from trading.broadcaster import GameBroadcaster
 from trading.common import describe, GAMES, PLATFORMS, SEARCH_RETRY_SECONDS
 from trading.research_routes import keep_suggestions
@@ -24,6 +24,7 @@ log = logging.getLogger(__name__)
 POLL_SECONDS = 2  # Kalshi's prices when there's no API key for its websocket
 SAMPLE_SECONDS = 30  # quiet games get a chart point this often (charts join points up to 90 s apart)
 RESTART_SECONDS = 60  # if streaming fails altogether, start again this much later
+PICK_SECONDS = 60  # ranked by 5-minute volume, the auto trader's markets are picked again this often
 CHECK_SECONDS = 120  # how often to ask Kalshi whether a game is over (and look for games, when short)
 RECONNECT_SECONDS = (1, 30)  # a dropped websocket is retried after 1 s, doubling up to 30 s
 FEES_SECONDS = 6 * 60 * 60  # how often to ask for Kalshi's fees (they rarely change)
@@ -340,7 +341,7 @@ async def keep_orders(source: GameBroadcaster = bc.broadcaster, every: float = C
     balance = asyncio.create_task(polymarket_us.follow_balance(source.polymarket_balance, source.polymarket_balance_lost,
                                                                on_order=source.rest_execution,
                                                                on_connected=source.order_stream_connected))
-    scores = extra = listings = lag = stalls = suggesting = frozen = None
+    scores = extra = listings = lag = stalls = suggesting = frozen = counting = picking = None
     try:
         async with rate_limits.public_client(timeout=10, headers={"User-Agent": "davidcornes.com prediction markets"}) as client:
             scores = asyncio.create_task(source.keep_scores(client))  # the games' live scores
@@ -350,6 +351,9 @@ async def keep_orders(source: GameBroadcaster = bc.broadcaster, every: float = C
             stalls = asyncio.create_task(latency.WATCH.heartbeat())  # what held the loop up (trading/latency.py)
             frozen = asyncio.create_task(source.watch_frozen())  # a platform connected but not trading
             suggesting = asyncio.create_task(keep_suggestions())  # the spray table's suggested pool, kept ready
+            counting = asyncio.create_task(trade_volume.keep_counting(  # each market's last 5 minutes' trades
+                source.traded_5m["Kalshi"], source.traded_5m["Polymarket"], source.volume_markets))
+            picking = asyncio.create_task(keep_picking(source))  # ranked by 5-minute volume: picked again
             while True:
                 await source.watch_order_extras(client)
                 await source.cancel_finished_orders(client)
@@ -357,10 +361,20 @@ async def keep_orders(source: GameBroadcaster = bc.broadcaster, every: float = C
                 await asyncio.sleep(every)
     finally:
         await source.cancel_resting_on_exit()
-        tasks = [t for t in (balance, scores, extra, listings, lag, stalls, suggesting, frozen) if t]
+        tasks = [t for t in (balance, scores, extra, listings, lag, stalls, suggesting, frozen, counting, picking) if t]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def keep_picking(source: GameBroadcaster = bc.broadcaster, every: float = PICK_SECONDS) -> None:
+    """With the auto trader's markets ranked by 5-minute volume (its settings' rank_by), pick them
+    again every `every` seconds, as that volume moves (by total volume, picking them as the markets
+    are listed is enough). Until cancelled."""
+    while True:
+        await asyncio.sleep(every)
+        if source.auto.settings.rank_by == "5m":
+            source.auto_select(trade=False)
 
 
 def warm_tls() -> None:

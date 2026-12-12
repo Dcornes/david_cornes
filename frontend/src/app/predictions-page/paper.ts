@@ -31,6 +31,16 @@ export interface PaperOrder {
   /** Placed by the auto trader, and a paper order's simulated latency (milliseconds). */
   auto?: boolean;
   delay_ms?: number | null;
+  /** The settings it was placed under: a row of trading_strategies (null: from before they were recorded). */
+  strategy?: number | null;
+}
+
+/** A recorded set of settings (trading_strategies): the auto trader tab's and the settings tab's. */
+export interface TradingStrategy {
+  id: number;
+  settings: Record<string, unknown>;
+  options: Record<string, unknown>;
+  created_at: string;
 }
 
 export interface PaperLeg {
@@ -87,6 +97,8 @@ export interface TradingOptions {
   instrument_groups?: string[];
   /** Resting: an order stays put until Kalshi moves more than this many cents (null: off). */
   rest_hold_cents?: number | null;
+  /** Resting: each hedge try after the first, this many cents worse (then at market, with the market hedge on). */
+  hedge_step_cents?: number;
 }
 
 /** A resting order on Polymarket (the shown team's terms) and the Kalshi price it was priced against. */
@@ -211,6 +223,8 @@ export interface AutoSettings {
   min_volume: number;
   /** The most traded markets above min_volume, at most. */
   top: number;
+  /** Most traded by Kalshi's total volume, or by both platforms' contracts traded in the last 5 minutes. */
+  rank_by?: 'total' | '5m';
 }
 
 export interface AutoActivity {

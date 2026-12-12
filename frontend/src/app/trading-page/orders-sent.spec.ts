@@ -1,4 +1,5 @@
 import { TestBed } from '@angular/core/testing';
+import { vi } from 'vitest';
 import { PaperFill, PaperOrder } from '../predictions-page/paper';
 import { dayRange, OrdersSent, sinceTime } from './orders-sent';
 
@@ -89,5 +90,34 @@ describe('the Orders table', () => {
     expect(dayRange('', '')).toEqual([null, null]);
     const [first, last] = dayRange('2026-12-10', '2026-12-10');
     expect(Date.parse(last!) - Date.parse(first!)).toBe(24 * 3600_000);
+  });
+});
+
+describe("an order's strategy", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('links to the settings it was placed under', async () => {
+    const strategy = { id: 3, created_at: '2026-12-12T15:00:00Z', settings: { quantity: 2, rank_by: '5m' },
+      options: { order_type: 'rest', hedge_step_cents: 2, instrument_groups: ['btc_15m', 'btc_hourly'] } };
+    const fetch = vi.fn(async () => new Response(JSON.stringify({ strategies: [strategy], current: 3 })));
+    vi.stubGlobal('fetch', fetch);
+    const fixture = TestBed.createComponent(OrdersSent);
+    fixture.componentRef.setInput('orders', [
+      { id: 7, symbol: 'BTC up', book: 'Kalshi-Polymarket', side: 'buy', price: 0.02, quantity: 1, filled: 0, status: 'open', placed: new Date().toISOString(), strategy: 3 },
+      { id: 6, symbol: 'BTC up', book: 'Kalshi-Polymarket', side: 'buy', price: 0.02, quantity: 1, filled: 0, status: 'open', placed: new Date().toISOString() },
+    ] as PaperOrder[]);
+    fixture.detectChanges();
+    const el = fixture.nativeElement as HTMLElement;
+    const link = el.querySelector('tbody button.link') as HTMLButtonElement;
+    expect(link.textContent!.trim()).toBe('#3');
+    expect(el.querySelectorAll('tbody button.link').length).toBe(1); // the older order has none
+    link.click();
+    await new Promise((r) => setTimeout(r));
+    fixture.detectChanges();
+    expect(fetch).toHaveBeenCalledWith('/api/predictions/trading/strategies?id=3');
+    const shown = el.querySelector('.strategy')!.textContent!;
+    expect(shown).toContain('Strategy #3');
+    expect(shown).toContain('hedge_step_cents');
+    expect(shown).toContain('btc_15m, btc_hourly');
   });
 });

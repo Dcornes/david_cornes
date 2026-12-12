@@ -13,8 +13,11 @@ export interface AutoMarket {
   group: string | null;
   kind: string | null;
   fees: Record<string, number | null>;
-  /** Kalshi's volume (contracts traded). */
+  /** Kalshi's volume (contracts traded since it opened). */
   volume: number;
+  /** Contracts traded in the last 5 minutes on both platforms, and on each. */
+  volume_5m?: number;
+  volume_5m_by?: Record<string, number>;
   /** When its event starts (a game), or when it settles (Bitcoin's markets); ISO time, null if unknown. */
   start?: string | null;
 }
@@ -29,7 +32,7 @@ export function adjustedBreakeven(fee: number): number {
 const ROWS = 150;
 /** The market list is read again this often (games and their markets get listed as they load). */
 const RELOAD_MS = 60_000;
-const DEFAULTS: AutoSettings = { quantity: 0, edge: 0.01, min_volume: 0, top: 25 };
+const DEFAULTS: AutoSettings = { quantity: 0, edge: 0.01, min_volume: 0, top: 25, rank_by: 'total' };
 
 /** A market's row: where its K − P book and thresholds are now, and its auto trades' P/L. */
 interface Row {
@@ -58,6 +61,7 @@ const mid = (q: { bid: number | null; ask: number | null } | null) => (q?.bid !=
 const SORTS = {
   symbol: (r: Row) => r.market.symbol,
   volume: (r: Row) => r.market.volume,
+  volume5m: (r: Row) => r.market.volume_5m ?? 0,
   now: (r: Row) => (r.bid != null && r.ask != null ? (r.bid + r.ask) / 2 : (r.bid ?? r.ask)),
   kalshi: (r: Row) => mid(r.kalshi),
   poly: (r: Row) => mid(r.poly),
@@ -133,6 +137,10 @@ function REST_COLUMNS(columns: { key: SortKey; label: string; title?: string; wi
           [disabled]="resting()" [title]="resting() ? 'Not used with resting orders: their edge is set in the settings tab' : 'Dollars wanted beyond breakeven'" /></label>
         <label>Min volume <input class="num wide" type="number" min="0" step="1000" [value]="draft().min_volume" (input)="edit('min_volume', $event)" title="A market's Kalshi volume (contracts traded), at least" /></label>
         <label>Most traded <input class="num" type="number" min="1" max="100" step="1" [value]="draft().top" (input)="edit('top', $event)" title="Trade this many of the most traded markets above the volume, at most" /></label>
+        <label>by <select [value]="draft().rank_by ?? 'total'" (change)="editRank($event)" title="What most traded means: Kalshi's total volume, or both platforms' contracts traded in the last 5 minutes (picked again every minute)">
+          <option value="total">total volume</option>
+          <option value="5m">5-minute volume</option>
+        </select></label>
         <button type="submit" [disabled]="!changed() || busy()">Save</button>
         <span class="muted">Trading {{ selected().size }} market{{ selected().size === 1 ? '' : 's' }}</span>
         @if (error()) {
@@ -197,6 +205,7 @@ function REST_COLUMNS(columns: { key: SortKey; label: string; title?: string; wi
                     <span class="muted kind">{{ r.market.kind }}</span>
                   </th>
                   <td>{{ r.market.volume | number: '1.0-0' }}</td>
+                  <td [title]="volumeSplit(r.market)">{{ (r.market.volume_5m ?? 0) | number: '1.0-0' }}</td>
                   @if (!resting()) {
                     <td>{{ r.bid == null && r.ask == null ? (r.traded ? 'waiting for prices' : 'not streaming') : price(r.bid) + ' / ' + price(r.ask) }}</td>
                   }
@@ -392,7 +401,8 @@ export class AutoTraderView implements OnInit {
   protected readonly changed = computed(() => {
     const e = this.edits();
     const c = this.current();
-    return !!e && (e.quantity !== c.quantity || e.edge !== c.edge || e.min_volume !== c.min_volume || e.top !== c.top);
+    return !!e && (e.quantity !== c.quantity || e.edge !== c.edge || e.min_volume !== c.min_volume || e.top !== c.top
+      || (e.rank_by ?? 'total') !== (c.rank_by ?? 'total'));
   });
   protected readonly selected = computed(() => new Set(this.state()?.selected ?? []));
   /** The row clicked: highlighted, with its auto trades in rows beneath it; clicking it again closes it. */
@@ -494,8 +504,10 @@ export class AutoTraderView implements OnInit {
       });
     const sort = this.sort();
     if (!sort) {
-      // the markets it trades first, most traded first
-      return rows.sort((a, b) => (order.get(a.market.symbol) ?? 1e9) - (order.get(b.market.symbol) ?? 1e9) || b.market.volume - a.market.volume);
+      // the markets it trades first, most traded first (by the volume it ranks by)
+      const by5m = this.current().rank_by === '5m';
+      return rows.sort((a, b) => (order.get(a.market.symbol) ?? 1e9) - (order.get(b.market.symbol) ?? 1e9)
+        || (by5m ? (b.market.volume_5m ?? 0) - (a.market.volume_5m ?? 0) : 0) || b.market.volume - a.market.volume);
     }
     const read: (r: Row) => string | number | null = SORTS[sort.key];
     return rows.sort((a, b) => {
@@ -534,7 +546,8 @@ export class AutoTraderView implements OnInit {
 
   private readonly iocColumns: { key: SortKey; label: string; title?: string; width: number }[] = [
     { key: 'symbol', label: 'Market', width: 19 },
-    { key: 'volume', label: 'Volume', title: "Kalshi's volume (contracts traded)", width: 6 },
+    { key: 'volume', label: 'Total volume', title: "Kalshi's volume: contracts traded since the market opened", width: 6.5 },
+    { key: 'volume5m', label: '5m volume', title: 'Contracts traded in the last 5 minutes, Kalshi + Polymarket (hover a cell for each)', width: 6 },
     { key: 'now', label: 'K − P now', title: 'The Kalshi − Polymarket book now: bid / ask (sorts by the middle)', width: 8.5 },
     { key: 'kalshi', label: 'Kalshi bid / ask', title: "Kalshi's best bid and ask now, YES (sorts by the middle)", width: 8 },
     { key: 'poly', label: 'Poly bid / ask', title: "Polymarket's best bid and ask now, YES (sorts by the middle)", width: 8 },
@@ -609,6 +622,16 @@ export class AutoTraderView implements OnInit {
   protected edit(key: keyof AutoSettings, event: Event): void {
     const value = +(event.target as HTMLInputElement).value;
     this.edits.set({ ...this.draft(), [key]: Number.isFinite(value) ? value : 0 });
+  }
+
+  protected editRank(event: Event): void {
+    this.edits.set({ ...this.draft(), rank_by: (event.target as HTMLSelectElement).value === '5m' ? '5m' : 'total' });
+  }
+
+  /** A market's 5-minute volume on each platform, for its cell's title. */
+  protected volumeSplit(market: AutoMarket): string {
+    const by = market.volume_5m_by ?? {};
+    return `Last 5 minutes: Kalshi ${Math.round(by['Kalshi'] ?? 0).toLocaleString()} · Polymarket ${Math.round(by['Polymarket'] ?? 0).toLocaleString()}`;
   }
 
   protected async saveSettings(): Promise<void> {

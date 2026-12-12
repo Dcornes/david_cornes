@@ -7,7 +7,7 @@ import json
 import httpx
 import pytest
 
-from trading import auto_trader, broadcaster as bc, listings, live_orders, order_routes, order_store, paper_trading, polymarket_us, resting, routes
+from trading import auto_trader, broadcaster as bc, listings, live_orders, order_routes, order_sender, order_store, paper_trading, polymarket_us, resting, routes
 from tests.test_live_orders import key, pm_signer
 
 RATE = 0.07
@@ -229,6 +229,46 @@ def test_a_hedge_is_tried_again_at_the_same_limit_until_it_fills() -> None:
     assert (hedge["status"], hedge["quantity"], hedge["price"], hedge["fee"]) == ("filled", 2.0, 0.495, 0.035)
 
 
+def kalshi_hedge_client(replies: list[dict], orders: list) -> httpx.AsyncClient:
+    answers = iter(replies)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/portfolio/events/orders") and request.method == "POST":
+            orders.append(json.loads(request.content))
+            return httpx.Response(201, json=next(answers))
+        return httpx.Response(200, json={"fills": [], "market_positions": []})
+    return httpx.AsyncClient(transport=httpx.MockTransport(handle))
+
+
+def test_a_hedge_steps_worse_each_try_then_goes_to_market() -> None:
+    none = {"order_id": "k", "fill_count": "0"}
+    orders: list = []
+    client = kalshi_hedge_client([none, none, none, {"order_id": "km", "fill_count": "1", "average_fill_price": "0.52",
+                                                     "average_fee_paid": "0.0175"}], orders)
+    hedge = asyncio.run(live_orders.hedge_kalshi(client, key(), "KX-DAL", "buy", 0.40, 1, retry_seconds=0, step=0.02,
+                                                 market=True, seen=0.35))
+    assert [o["price"] for o in orders] == ["0.4000", "0.4200", "0.4400", "0.9900"]  # 40, 42, 44, then at market
+    assert (hedge["status"], hedge["quantity"], hedge["price"]) == ("filled", 1.0, 0.52)
+    assert hedge["market_hedge"]["limit"] == 0.99 and hedge["market_hedge"]["filled"] == 1.0
+
+
+def test_a_selling_hedge_steps_down_and_the_market_hedge_keeps_its_cap() -> None:
+    none = {"order_id": "k", "fill_count": "0"}
+    orders: list = []
+    client = kalshi_hedge_client([none, none, none, none], orders)
+    hedge = asyncio.run(live_orders.hedge_kalshi(client, key(), "KX-DAL", "sell", 0.60, 1, retry_seconds=0, step=0.02,
+                                                 market=True, market_cap_cents=10, seen=0.65))
+    assert [o["price"] for o in orders] == ["0.6000", "0.5800", "0.5600", "0.5500"]  # then no lower than 65 − 10
+    assert hedge["status"] == "unfilled" and "0.60 to 0.56" in hedge["message"] and "at market" in hedge["message"]
+
+
+def test_without_the_market_hedge_nothing_is_sent_after_the_last_try() -> None:
+    orders: list = []
+    client = kalshi_hedge_client([{"order_id": "k", "fill_count": "0"}] * 3, orders)
+    hedge = asyncio.run(live_orders.hedge_kalshi(client, key(), "KX-DAL", "buy", 0.40, 1, retry_seconds=0, step=0.02))
+    assert len(orders) == 3 and "market_hedge" not in hedge and hedge["status"] == "unfilled"
+
+
 def test_a_hedge_kalshi_refuses_for_money_isnt_tried_again() -> None:
     calls: list = []
 
@@ -295,7 +335,7 @@ def test_the_auto_trader_rests_on_polymarket_and_hedges_a_fill_on_kalshi(source)
 
 def test_a_paper_hedge_past_the_worst_price_stops_the_auto_trader(source) -> None:
     source.auto_go("Cowboys win", snapshot(0.50, 0.51, 0.45, 0.55))
-    filled = snapshot(0.47, 0.48, 0.45, 0.46)  # Kalshi fell to 0.47: below the 0.48 worst hedge
+    filled = snapshot(0.43, 0.44, 0.45, 0.46)  # Kalshi fell to 0.43: below the 0.44 last try (0.48 worst hedge, two 2¢ steps)
     source.latest["Cowboys win"] = filled
     source.rester.paper_fills("Cowboys win", paper_trading.platform_quotes(filled))
     assert not source.auto.on and "unhedged" in source.auto.reason
@@ -460,3 +500,72 @@ def test_on_the_hour_all_of_bitcoins_markets_are_listed_again(source, monkeypatc
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(source.keep_btc_rolling(None, sleep=sleep, clock=lambda: 3600 * 50 - 10.0))
     assert refreshed == [("BTC", 0)]
+
+
+class InlineSender:
+    """The order sender, running each job on a thread of its own (the tests' mocks take no client)."""
+
+    def submit(self, job):
+        import concurrent.futures
+        return concurrent.futures.ThreadPoolExecutor(1).submit(lambda: asyncio.run(job(None)))
+
+
+def drop_the_order_stream(source, monkeypatch, read) -> tuple[list, resting.Quote]:
+    """A live order resting when Polymarket's order stream drops; `read` answers the REST read of it."""
+    async def cancel(client, signer, order_id, market):
+        return {"status": "cancelled"}
+    monkeypatch.setattr(live_orders, "cancel_resting", cancel)
+    monkeypatch.setattr(live_orders, "polymarket_order", read)
+    monkeypatch.setattr(polymarket_us, "key", pm_signer)
+    monkeypatch.setattr(order_sender, "SENDER", InlineSender())
+    fills: list = []
+    source.rester.on_fill = lambda quote, shares, price: fills.append((quote.order_id, shares, price))
+    source.auto.mode = "live"
+    monkeypatch.setattr(source, "live_status", lambda: {"on": True})
+    source.exchange_balances = {"Kalshi": {"available": 50.0}, "Polymarket": {"available": 50.0}}
+    source.order_stream_connected()
+    quote = resting.Quote("Cowboys win", "buy", 0.46, 2, 0.50, True, state="resting", order_id="pm-7")
+    source.rester.quotes[("Cowboys win", "buy")] = quote
+    source.rester.by_order["pm-7"] = quote
+
+    async def run() -> None:
+        source.polymarket_balance_lost("connection closed")
+        while source._resting:
+            await asyncio.gather(*source._resting)
+    asyncio.run(run())
+    return fills, quote
+
+
+def test_the_order_stream_dropping_pulls_orders_and_hedges_fills_it_missed(source, monkeypatch) -> None:
+    async def read(client, signer, order_id):
+        return {"order_id": order_id, "state": "ORDER_STATE_CANCELED", "filled": 1.0, "left": 0.0}
+    fills, quote = drop_the_order_stream(source, monkeypatch, read)
+    assert source.auto.on  # it stays on: new orders wait for the stream
+    assert not source.rester.quotes and fills == [("pm-7", 1.0, 0.46)]  # the fill nobody saw, hedged
+    assert source.rest_blocked("Cowboys win", True, 1) == "Polymarket's order stream isn't connected"
+    source.rester.execution({"order_id": "pm-7", "type": "EXECUTION_TYPE_FILL", "shares": 1.0, "price": 0.46, "id": "late"})
+    assert len(fills) == 1  # its execution arriving later isn't counted twice
+
+
+def test_nothing_is_hedged_when_the_pulled_order_had_no_unseen_fills(source, monkeypatch) -> None:
+    async def read(client, signer, order_id):
+        return {"order_id": order_id, "state": "ORDER_STATE_CANCELED", "filled": 0.0, "left": 0.0}
+    fills, _ = drop_the_order_stream(source, monkeypatch, read)
+    assert source.auto.on and fills == []
+
+
+def test_an_order_that_cant_be_checked_stops_the_auto_trader(source, monkeypatch) -> None:
+    async def read(client, signer, order_id):
+        raise httpx.ConnectError("down")
+    fills, _ = drop_the_order_stream(source, monkeypatch, read)
+    assert not source.auto.on and "couldn't be checked for fills" in source.auto.reason and fills == []
+
+
+def test_reading_a_polymarket_order() -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/order/pm-7"
+        return httpx.Response(200, json={"order": {"id": "pm-7", "state": "ORDER_STATE_PARTIALLY_FILLED",
+                                                   "cumQuantity": 1.5, "leavesQuantity": 0.5}})
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    assert asyncio.run(live_orders.polymarket_order(client, pm_signer(), "pm-7")) == {
+        "order_id": "pm-7", "state": "ORDER_STATE_PARTIALLY_FILLED", "filled": 1.5, "left": 0.5}

@@ -4,7 +4,8 @@ breakeven, instead of resting orders like the rest of the trading screen.
 Its settings are global (saved in auto_trading_settings, migration 0018): how many contracts a
 trade, the edge (dollars) wanted beyond both platforms' fees, and which markets: the `top` most
 traded of the market picker's markets (games, their extra markets and Bitcoin's) whose Kalshi
-volume is at least `min_volume`. Breakeven is the two legs' taker fees for a contract at each
+volume is at least `min_volume`, most traded by Kalshi's total volume or (rank_by "5m") by both
+platforms' contracts traded in the last 5 minutes (trading/trade_volume.py). Breakeven is the two legs' taker fees for a contract at each
 platform's mid (as on the price ladder's gold lines), rounded out to a whole cent (adjusted_breakeven:
 up for selling at a positive price, down for buying at a negative one), and the edge goes on top. So
 with a 0.0322 breakeven (adjusted: 0.04) and a 0.02 edge it buys the spread once its ask is at −0.06
@@ -54,6 +55,7 @@ class Settings:
     edge: float = 0.01  # dollars wanted beyond breakeven
     min_volume: float = 0.0  # a market's Kalshi volume (contracts traded), at least
     top: int = 25  # the most traded markets above min_volume, at most
+    rank_by: str = "total"  # "most traded": Kalshi's total volume, or "5m": both platforms' last 5 minutes
 
 
 @dataclass
@@ -140,12 +142,15 @@ class AutoTrader:
         self.tallies[mode].setdefault(fill["symbol"], Tally()).add(fill)
 
     def select(self, markets: list[dict]) -> list[str]:
-        """The markets to trade: the `top` most traded with a volume of at least `min_volume` and
-        both fee rates known (so breakeven is). Sets and returns them."""
+        """The markets to trade: the `top` most traded (by rank_by) with a volume of at least
+        `min_volume` and both fee rates known (so breakeven is). Sets and returns them."""
         s = self.settings
         able = [m for m in markets if (m.get("volume") or 0) >= s.min_volume
                 and all((m.get("fees") or {}).get(p) is not None for p in ("Kalshi", "Polymarket"))]
-        able.sort(key=lambda m: m.get("volume") or 0, reverse=True)
+        if s.rank_by == "5m":  # the last 5 minutes on both platforms, then the total
+            able.sort(key=lambda m: (m.get("volume_5m") or 0, m.get("volume") or 0), reverse=True)
+        else:
+            able.sort(key=lambda m: m.get("volume") or 0, reverse=True)
         self.selected = [m["symbol"] for m in able[:s.top]]
         return self.selected
 
@@ -246,7 +251,10 @@ def decide(settings: Settings, snapshot: dict, depth: dict, rates: dict[str, flo
     return None
 
 
-def check_settings(quantity, edge, min_volume, top) -> Settings:
+RANKS = ("total", "5m")  # Settings.rank_by
+
+
+def check_settings(quantity, edge, min_volume, top, rank_by="total") -> Settings:
     """Settings, checked (raises ValueError)."""
     if quantity != int(quantity) or not 0 <= quantity <= MAX_QUANTITY:
         raise ValueError(f"quantity must be a whole number of contracts, 0 to {MAX_QUANTITY}")
@@ -256,7 +264,9 @@ def check_settings(quantity, edge, min_volume, top) -> Settings:
         raise ValueError("the minimum volume can't be below 0")
     if top != int(top) or not 1 <= top <= MAX_TOP:
         raise ValueError(f"the number of markets must be 1 to {MAX_TOP}")
-    return Settings(int(quantity), round(float(edge), 4), float(min_volume), int(top))
+    if rank_by not in RANKS:
+        raise ValueError(f"markets are ranked by one of {', '.join(RANKS)}")
+    return Settings(int(quantity), round(float(edge), 4), float(min_volume), int(top), rank_by)
 
 
 def now() -> str:
@@ -265,13 +275,13 @@ def now() -> str:
 
 # --- Saved settings (auto_trading_settings) and its trades' P/L (orders.auto) ---
 
-LOAD_SETTINGS = "SELECT quantity, edge, min_volume, top FROM auto_trading_settings WHERE id = 1"
+LOAD_SETTINGS = "SELECT quantity, edge, min_volume, top, rank_by FROM auto_trading_settings WHERE id = 1"
 SAVE_SETTINGS = """
-    INSERT INTO auto_trading_settings (id, quantity, edge, min_volume, top, updated_at)
-    VALUES (1, %(quantity)s, %(edge)s, %(min_volume)s, %(top)s, now())
+    INSERT INTO auto_trading_settings (id, quantity, edge, min_volume, top, rank_by, updated_at)
+    VALUES (1, %(quantity)s, %(edge)s, %(min_volume)s, %(top)s, %(rank_by)s, now())
     ON CONFLICT (id) DO UPDATE
     SET quantity = EXCLUDED.quantity, edge = EXCLUDED.edge, min_volume = EXCLUDED.min_volume, top = EXCLUDED.top,
-        updated_at = now()
+        rank_by = EXCLUDED.rank_by, updated_at = now()
 """
 
 
@@ -301,12 +311,13 @@ def load() -> tuple[Settings | None, dict[str, dict[str, Tally]]]:
     review = order_store.review()  # every fill since the paper reset (and every live one), as really traded
     if review:
         tallies = tallies_of(review["fills"])
-    settings = Settings(int(row[0]), float(row[1]), float(row[2]), int(row[3])) if row else None
+    settings = Settings(int(row[0]), float(row[1]), float(row[2]), int(row[3]), row[4] or "total") if row else None
     return settings, tallies
 
 
 REST_COLUMNS = ("order_type", "rest_edge_cents", "worst_hedge_cents", "unhedged_cap", "rest_markets", "min_rest_ms",
-                "settle_stop_seconds", "market_hedge", "market_hedge_cents", "instrument_groups", "rest_hold_cents")
+                "settle_stop_seconds", "market_hedge", "market_hedge_cents", "instrument_groups", "rest_hold_cents",
+                "hedge_step_cents")
 LOAD_OPTIONS = f"""
     SELECT paper_delay_on, paper_delay_ms, live_cushion_cents, fast_move_cents, fast_seconds, max_past_cents,
            {", ".join(REST_COLUMNS)}
@@ -386,7 +397,10 @@ class Options:
       leg (None: no cap);
     - the instrument groups it's active in (INSTRUMENT_GROUPS): it trades only markets in them;
     - the resting hold: a resting order stays put until Kalshi moves more than rest_hold_cents from
-      the price it was priced against (trading/resting.py). None: off, kept fair on every move."""
+      the price it was priced against (trading/resting.py). None: off, kept fair on every move;
+    - the hedge step: a resting order's hedge on Kalshi is tried at its worst-hedge limit, then
+      hedge_step_cents worse on each try after (live_orders.hedge_kalshi); with the market hedge
+      on, what's still missing after the last try is sent at market."""
     paper_delay_on: bool = False
     paper_delay_ms: int = 250
     cushion_cents: float | None = None
@@ -404,6 +418,7 @@ class Options:
     market_hedge_cents: float | None = None
     instrument_groups: list[str] = field(default_factory=lambda: list(INSTRUMENT_GROUPS))
     rest_hold_cents: float | None = None
+    hedge_step_cents: float = 2.0
 
     def delay(self, live: bool) -> int:
         """Milliseconds to hold a new order back: none for a live one, or with paper latency off."""
@@ -413,7 +428,7 @@ class Options:
 def check_options(paper_delay_on: bool, paper_delay_ms, cushion_cents, fast_move_cents=None, fast_seconds=2.0,
                   max_past_cents=None, order_type="ioc", rest_edge_cents=3.0, worst_hedge_cents=2.0, unhedged_cap=0,
                   rest_markets=3, min_rest_ms=2000, settle_stop_seconds=60, market_hedge=False,
-                  market_hedge_cents=None, instrument_groups=None, rest_hold_cents=None) -> Options:
+                  market_hedge_cents=None, instrument_groups=None, rest_hold_cents=None, hedge_step_cents=2.0) -> Options:
     """Options, checked (raises ValueError)."""
     from trading import live_orders
     if paper_delay_ms != int(paper_delay_ms) or not 0 <= paper_delay_ms <= MAX_DELAY_MS:
@@ -445,6 +460,8 @@ def check_options(paper_delay_on: bool, paper_delay_ms, cushion_cents, fast_move
         raise ValueError(f"the market hedge's worst price must be 0 to {MAX_HEDGE_CAP_CENTS:g} cents past the price seen")
     if rest_hold_cents is not None and not 0 <= rest_hold_cents <= MAX_GUARD_CENTS:
         raise ValueError(f"the resting hold must be 0 to {MAX_GUARD_CENTS:g} cents")
+    if not 0 <= hedge_step_cents <= MAX_GUARD_CENTS:
+        raise ValueError(f"the hedge step must be 0 to {MAX_GUARD_CENTS:g} cents")
     groups = list(INSTRUMENT_GROUPS) if instrument_groups is None else list(instrument_groups)
     if unknown := [g for g in groups if g not in INSTRUMENT_GROUPS]:
         raise ValueError(f"unknown instrument groups: {', '.join(map(str, unknown))}")
@@ -453,7 +470,7 @@ def check_options(paper_delay_on: bool, paper_delay_ms, cushion_cents, fast_move
     return Options(bool(paper_delay_on), int(paper_delay_ms), cents(cushion_cents), cents(fast_move_cents),
                    round(float(fast_seconds), 2), cents(max_past_cents), order_type, cents(rest_edge_cents),
                    cents(worst_hedge_cents), int(unhedged_cap), int(rest_markets), int(min_rest_ms), int(settle_stop_seconds),
-                   bool(market_hedge), cents(market_hedge_cents), groups, cents(rest_hold_cents))
+                   bool(market_hedge), cents(market_hedge_cents), groups, cents(rest_hold_cents), cents(hedge_step_cents))
 
 
 def load_options() -> Options:
@@ -469,7 +486,7 @@ def load_options() -> Options:
                    bool(row[13]), number(row[14]),
                    # None: never set, so every group (a group added later is on too)
                    list(INSTRUMENT_GROUPS) if row[15] is None else [g for g in row[15] if g in INSTRUMENT_GROUPS],
-                   number(row[16]))
+                   number(row[16]), 2.0 if row[17] is None else float(row[17]))
 
 
 def save_options(options: Options) -> None:

@@ -36,7 +36,8 @@ SUBSCRIBE = {"subscribe": {"requestId": "balance", "subscriptionType": "SUBSCRIP
 # The account's orders, every market (marketSlugs left out): each execution (a fill, a cancel...) as
 # it happens, for resting orders (trading/resting.py)
 SUBSCRIBE_ORDERS = {"subscribe": {"requestId": "orders", "subscriptionType": "SUBSCRIPTION_TYPE_ORDER"}}
-RECONNECT_SECONDS = (1, 60)
+RECONNECT_SECONDS = (1, 10)  # waits before connecting again: the first, and the most (resting orders wait on it)
+PING_SECONDS = 10  # the private websocket is pinged this often, and dropped (then connected again) if no answer this long
 TIMEOUT = 10
 
 
@@ -126,7 +127,8 @@ async def stream_balance(key: PolymarketUSKey, on_balance: Callable[[dict], None
                          on_order: Callable[[dict], None] | None = None,
                          on_connected: Callable[[], None] | None = None) -> None:
     """Follow the balance (and, with on_order, the account's orders) until the connection drops."""
-    async with websockets.connect(PRIVATE_WS, additional_headers=key.signed("GET", PRIVATE_PATH), ssl=tls.context()) as ws:
+    async with websockets.connect(PRIVATE_WS, additional_headers=key.signed("GET", PRIVATE_PATH), ssl=tls.context(),
+                                  ping_interval=PING_SECONDS, ping_timeout=PING_SECONDS) as ws:
         await ws.send(json.dumps(SUBSCRIBE))
         if on_order:
             await ws.send(json.dumps(SUBSCRIBE_ORDERS))

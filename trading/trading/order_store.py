@@ -6,7 +6,8 @@ client_order_id (from the client_order_ids sequence, see order_ids); each fill i
 `trades` (joined to its order on client_order_id) with its legs in `kalshi_trades` and
 `polymarket_trades` (joined on trade_id). A live order's legs are written again once the platforms
 answer (trading/live_orders.py), with their order and trade (fill) ids, what filled and at what price.
-`live` is false for paper orders.
+`live` is false for paper orders. Each order links to the settings it was placed under
+(`strategy_id`, a row in `trading_strategies`; see record_strategy).
 
 Only a local server writes them (paper trading is local only), and only with a database. Writes go
 through one background thread in order, so a trade is never written before its order and the price
@@ -32,9 +33,11 @@ _writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="order-store")
 
 UPSERT_ORDER = """
     INSERT INTO orders (client_order_id, live, symbol, book, side, limit_price, quantity,
-                        filled, status, reason, ticker, placed_at, arrival_price, clip_quantity, auto, delay_ms, updated_at)
+                        filled, status, reason, ticker, placed_at, arrival_price, clip_quantity, auto, delay_ms,
+                        strategy_id, updated_at)
     VALUES (%(id)s, %(live)s, %(symbol)s, %(book)s, %(side)s, %(price)s,
-            %(quantity)s, %(filled)s, %(status)s, %(reason)s, %(ticker)s, %(placed)s, %(arrival)s, %(clip)s, %(auto)s, %(delay_ms)s, now())
+            %(quantity)s, %(filled)s, %(status)s, %(reason)s, %(ticker)s, %(placed)s, %(arrival)s, %(clip)s, %(auto)s, %(delay_ms)s,
+            %(strategy)s, now())
     ON CONFLICT (client_order_id) DO UPDATE
     SET filled = EXCLUDED.filled, status = EXCLUDED.status, reason = EXCLUDED.reason, updated_at = now()
 """
@@ -49,7 +52,7 @@ INSERT_TRADE = """
 
 LOAD_ORDERS = """
     SELECT client_order_id, symbol, book, side, limit_price, quantity, filled, status, placed_at,
-           live, ticker, reason, arrival_price, clip_quantity, auto, delay_ms
+           live, ticker, reason, arrival_price, clip_quantity, auto, delay_ms, strategy_id
     FROM orders
     WHERE status = 'open' OR client_order_id IN (
         SELECT client_order_id FROM orders WHERE status <> 'open' ORDER BY client_order_id DESC LIMIT %(keep)s)
@@ -67,11 +70,22 @@ LOAD_TRADES = """
 
 REVIEW_ORDERS = """
     SELECT client_order_id, symbol, book, side, limit_price, quantity, filled, status, placed_at,
-           live, ticker, reason, arrival_price, clip_quantity, auto, delay_ms
+           live, ticker, reason, arrival_price, clip_quantity, auto, delay_ms, strategy_id
     FROM orders
     WHERE live OR placed_at > coalesce((SELECT max(reset_at) FROM trading_resets), '-infinity')
     ORDER BY client_order_id
 """  # like LOAD_TRADES: paper orders from before the latest reset are left out
+
+LATEST_STRATEGY = "SELECT id, settings, options FROM trading_strategies ORDER BY id DESC LIMIT 1"
+ADD_STRATEGY = "INSERT INTO trading_strategies (settings, options) VALUES (%(settings)s, %(options)s) RETURNING id"
+LOAD_STRATEGIES = """
+    SELECT id, settings, options, created_at FROM trading_strategies
+    WHERE %(id)s::int IS NULL OR id = %(id)s ORDER BY id DESC
+"""
+
+# The settings in force now (a trading_strategies row): new orders are saved with it. None: not
+# known (no database, or not recorded yet).
+strategy_id: int | None = None
 
 RECORD_RESET = "INSERT INTO trading_resets DEFAULT VALUES"
 RECORD_ADJUSTMENT = "INSERT INTO trading_adjustments (platform, amount) VALUES (%(platform)s, %(amount)s)"
@@ -114,6 +128,32 @@ def load_settlements() -> list[dict] | None:
     with db.pooled_connection() as connection:
         return [{"symbol": symbol, "ticker": ticker, "value": float(value), "at": iso(at)}
                 for symbol, ticker, value, at in connection.execute(LOAD_SETTLEMENTS).fetchall()]
+
+
+def record_strategy(settings: dict, options: dict) -> int | None:
+    """The settings in force now (the auto trader tab's and the settings tab's): the latest
+    trading_strategies row if it's the same, or a new one; and new orders are saved with it from now
+    on. None without a database. Raises if the database fails."""
+    global strategy_id
+    if not enabled():
+        return None
+    with db.pooled_connection() as connection:
+        latest = connection.execute(LATEST_STRATEGY).fetchone()
+        if latest and latest[1] == settings and latest[2] == options:
+            found = latest[0]
+        else:
+            found = connection.execute(ADD_STRATEGY, {"settings": Jsonb(settings), "options": Jsonb(options)}).fetchone()[0]
+    strategy_id = found
+    return found
+
+
+def strategies(strategy: int | None = None) -> list[dict] | None:
+    """Every recorded set of settings, newest first (or only `strategy`'s). None without a database."""
+    if not enabled():
+        return None
+    with db.pooled_connection() as connection:
+        rows = connection.execute(LOAD_STRATEGIES, {"id": strategy}).fetchall()
+    return [{"id": i, "settings": settings, "options": options, "created_at": iso(at)} for i, settings, options, at in rows]
 
 
 def record_reset() -> None:
@@ -209,6 +249,9 @@ def warm_order_ids() -> None:
 def rows(orders: list[paper_trading.Order], fills: list[dict], instruments: dict[str, dict[str, str | None]]) -> tuple:
     """What to write, copied now (the orders keep changing): order rows, trade rows, and
     (platform, leg row) pairs. `instruments` is symbol -> platform -> its market (ticker, token)."""
+    for o in orders:
+        if o.strategy is None:  # placed now: under the settings in force (kept on the order from then on)
+            o.strategy = strategy_id
     order_rows = [dict(vars(o)) for o in orders]
     trade_rows, leg_rows = [], []
     for fill in fills:
@@ -267,6 +310,7 @@ def to_order(row: tuple) -> paper_trading.Order:
                                 status, iso(placed), bool(live), ticker, reason, number(arrival), number(clip))
     order.auto = bool(rest[2]) if len(rest) > 2 else False
     order.delay_ms = int(rest[3]) if len(rest) > 3 and rest[3] is not None else None
+    order.strategy = int(rest[4]) if len(rest) > 4 and rest[4] is not None else None
     return order
 
 

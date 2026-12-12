@@ -30,7 +30,7 @@ from prediction_markets import compare, extras, kalshi
 
 from app.streaming import price_changed, QuoteBroadcaster, sse
 
-from trading import auto_trader, game_scores, latency, paper_trading, resting
+from trading import auto_trader, game_scores, latency, paper_trading, resting, trade_volume
 from trading.auto_execution import AutoExecution
 from trading.common import describe, GAMES, PLATFORMS, SEARCH_RETRY_SECONDS
 from trading.listings import Listings
@@ -109,6 +109,8 @@ class GameBroadcaster(Listings, RestingOrders, AutoExecution, OrderFlow, QuoteBr
         self._list_client: httpx.AsyncClient | None = None  # keep_listings's, for lists listed again in the background
         self._refreshing: set[str] = set()
         self.auto = auto_trader.AutoTrader()  # trades markets by itself past a threshold (trading/auto_trader.py)
+        # Each market's contracts traded in the last 5 minutes on each platform (trading/trade_volume.py)
+        self.traded_5m = {"Kalshi": trade_volume.RecentVolume(), "Polymarket": trade_volume.RecentVolume()}
         self.options = auto_trader.Options()  # the settings tab: paper latency and the live cushion
         self.moves = auto_trader.Moves()  # each contract's recent mids, for the auto trader's fast-market check
         self._auto_waiting: set[str] = set()  # markets whose auto trade is on its way (paper latency)

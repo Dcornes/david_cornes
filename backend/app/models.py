@@ -121,7 +121,20 @@ class Order(Base):
     auto: Mapped[bool] = mapped_column(Boolean, server_default=false())  # placed by the auto trader (migration 0018)
     # a paper order held back this long before it reached the paper book, simulating latency (migration 0020)
     delay_ms: Mapped[int | None] = mapped_column(Integer)
+    # the settings it was placed under (migration 0029, trading_strategies); null: from before
+    strategy_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("trading_strategies.id"), index=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class TradingStrategy(Base):
+    """A set of the auto trader tab's settings and the settings tab's, as saved (migration 0029):
+    each order links to the one it was placed under (orders.strategy_id)."""
+
+    __tablename__ = "trading_strategies"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    settings: Mapped[dict] = mapped_column(JSONB)  # the auto trader tab's (auto_trader.Settings)
+    options: Mapped[dict] = mapped_column(JSONB)  # the settings tab's (auto_trader.Options)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class Trade(Base):
@@ -228,6 +241,8 @@ class AutoTradingSettings(Base):
     edge: Mapped[float] = mapped_column(Numeric(6, 4), nullable=False, server_default="0.01")  # dollars beyond breakeven
     min_volume: Mapped[float] = mapped_column(Numeric(16, 2), nullable=False, server_default="0")  # Kalshi contracts traded
     top: Mapped[int] = mapped_column(Integer, nullable=False, server_default="25")  # the most traded markets, at most
+    # "total": most traded by Kalshi's total volume; "5m": by both platforms' last 5 minutes (migration 0027)
+    rank_by: Mapped[str] = mapped_column(Text, nullable=False, server_default="total")
     # the trading screen's settings tab (migration 0020): paper latency (new paper orders, the page's and the auto
     # trader's, held back this long)
     paper_delay_on: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=false())
@@ -253,6 +268,8 @@ class AutoTradingSettings(Base):
     instrument_groups: Mapped[list[str] | None] = mapped_column(ARRAY(Text))
     # resting: an order stays put until Kalshi moves more than this many cents (0026); null: off
     rest_hold_cents: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
+    # resting: each hedge try after the first, this many cents worse (0028, live_orders.hedge_kalshi)
+    hedge_step_cents: Mapped[Decimal] = mapped_column(Numeric(5, 2), nullable=False, server_default="2")
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 

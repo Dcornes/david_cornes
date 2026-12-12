@@ -296,6 +296,7 @@ class Order:
     unconfirmed: int = 0  # live fills of it whose legs haven't been answered yet
     auto: bool = False  # placed by the auto trader (trading/auto_trader.py)
     delay_ms: int | None = None  # a paper order the page held back this long first, simulating latency
+    strategy: int | None = None  # the settings it was placed under (trading_strategies; see order_store.strategy_id)
 
     def working(self) -> float:
         """How much of it is working now (what can fill, and what holds money)."""

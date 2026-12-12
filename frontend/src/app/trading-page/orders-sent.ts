@@ -1,6 +1,6 @@
 import { DatePipe, DecimalPipe } from '@angular/common';
 import { Component, computed, input, signal } from '@angular/core';
-import { PaperFill, PaperOrder } from '../predictions-page/paper';
+import { PaperFill, PaperOrder, TradingStrategy } from '../predictions-page/paper';
 import { Hedge, hedgeOfAll, TradeLegs } from './trade-legs';
 
 interface Row {
@@ -90,13 +90,32 @@ const ROWS = 300;
         @if (filtered()) { <button type="button" class="clear" (click)="clear()">Clear filters</button> }
         <span class="muted">{{ matching().length }} of {{ all().length }} orders · {{ unhedgedCount() }} unhedged</span>
       </div>
+      @if (strategyId() != null) {
+        <div class="strategy" role="region" [attr.aria-label]="'Strategy ' + strategyId()">
+          <p><strong>Strategy #{{ strategyId() }}</strong>
+            @if (strategy(); as s) { <span class="muted">recorded {{ s.created_at | date: 'MMM d, h:mm:ss a' }}</span> }
+            <button type="button" class="clear" (click)="strategyId.set(null)">Close</button></p>
+          @if (strategyError()) {
+            <p class="error" role="alert">{{ strategyError() }}</p>
+          } @else if (strategy(); as s) {
+            <div class="sets">
+              <dl><dt class="head">Auto trader tab</dt>
+                @for (e of entries(s.settings); track e[0]) { <dt>{{ e[0] }}</dt><dd>{{ e[1] }}</dd> }</dl>
+              <dl><dt class="head">Settings tab</dt>
+                @for (e of entries(s.options); track e[0]) { <dt>{{ e[0] }}</dt><dd>{{ e[1] }}</dd> }</dl>
+            </div>
+          } @else {
+            <p class="muted">Loading…</p>
+          }
+        </div>
+      }
       <div class="scroll">
         <table>
           <thead>
             <tr>
               <th scope="col"><span class="visually-hidden">Open</span></th>
               <th scope="col">Placed</th><th scope="col" class="name">Market</th><th scope="col">Side</th><th scope="col">Limit</th>
-              <th scope="col">Qty</th><th scope="col">Filled</th><th scope="col">Status</th><th scope="col">Fills</th><th scope="col">Last fill</th>
+              <th scope="col">Qty</th><th scope="col">Filled</th><th scope="col">Status</th><th scope="col" title="The settings it was placed under (both tabs'): click to see them">Strategy</th><th scope="col">Fills</th><th scope="col">Last fill</th>
               <th scope="col" title="Whether every fill's two legs filled the same number of contracts">Hedged</th>
               <th scope="col">Net P/L ($)</th>
             </tr>
@@ -119,6 +138,11 @@ const ROWS = 300;
                 <td>{{ r.order.quantity | number: '1.0-2' }}</td>
                 <td>{{ r.order.filled | number: '1.0-2' }}</td>
                 <td [title]="r.order.reason ?? ''">{{ r.order.status }}{{ r.order.reason ? ' (' + r.order.reason + ')' : '' }}</td>
+                <td>
+                  @if (r.order.strategy != null) {
+                    <button type="button" class="link" (click)="showStrategy(r.order.strategy)" [title]="'Show the settings it was placed under (strategy ' + r.order.strategy + ')'">#{{ r.order.strategy }}</button>
+                  } @else { <span class="muted">–</span> }
+                </td>
                 <td>{{ r.fills.length }}</td>
                 <td class="muted">{{ r.fills.length ? (r.fills[r.fills.length - 1].at | date: 'MMM d, h:mm:ss.SSS a') : '–' }}</td>
                 <td [class]="'hedge ' + r.hedge.state" [title]="r.hedge.label">{{ hedgeText(r.hedge) }}</td>
@@ -128,7 +152,7 @@ const ROWS = 300;
                 @for (f of r.fills; track $index) {
                   <tr class="detail">
                     <td></td>
-                    <td colspan="11">
+                    <td colspan="12">
                       <p class="small"><strong>Fill {{ $index + 1 }}</strong> · {{ f.at | date: 'h:mm:ss.SSS a' }} · {{ f.quantity | number: '1.0-2' }} at {{ f.price | number: '1.2-4' }}{{ f.resting ? ' · resting' : '' }}</p>
                       <app-trade-legs [fill]="f" />
                     </td>
@@ -136,7 +160,7 @@ const ROWS = 300;
                 }
               }
             } @empty {
-              <tr><td colspan="12" class="muted">{{ all().length ? 'No orders match the filters.' : 'No orders yet.' }}</td></tr>
+              <tr><td colspan="13" class="muted">{{ all().length ? 'No orders match the filters.' : 'No orders yet.' }}</td></tr>
             }
           </tbody>
         </table>
@@ -178,6 +202,15 @@ const ROWS = 300;
     .hedge.unhedged { color: #d4a017; font-weight: 700; }
     .hedge.waiting, .hedge.none { color: var(--muted); }
     tr.unhedged > td:first-child { box-shadow: inset 3px 0 #d4a017; }
+    .link { padding: 0; border: 0; background: none; color: var(--accent, #2563eb); text-decoration: underline; font: inherit; cursor: pointer; }
+    .strategy { margin-bottom: 0.5rem; padding: 0.5rem 0.75rem; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
+    .strategy p { display: flex; align-items: center; gap: 0.75rem; margin: 0 0 0.4rem; }
+    .strategy .sets { display: flex; flex-wrap: wrap; gap: 2rem; }
+    .strategy dl { display: grid; grid-template-columns: auto auto; gap: 0.1rem 1rem; margin: 0; font-size: 0.75rem; }
+    .strategy dt.head { grid-column: 1 / -1; font-weight: 600; margin-bottom: 0.2rem; }
+    .strategy dt { color: var(--muted); }
+    .strategy dd { margin: 0; font-variant-numeric: tabular-nums; }
+    .error { color: #e34948; }
   `,
 })
 export class OrdersSent {
@@ -185,6 +218,40 @@ export class OrdersSent {
   /** The fills on show (live or paper, as the orders), oldest first. */
   readonly fills = input<PaperFill[]>([]);
   readonly live = input(false);
+
+  /** The strategy shown (an order's Strategy link), and what it is. */
+  protected readonly strategyId = signal<number | null>(null);
+  protected readonly strategy = signal<TradingStrategy | null>(null);
+  protected readonly strategyError = signal('');
+
+  protected async showStrategy(id: number): Promise<void> {
+    if (this.strategyId() === id) {
+      this.strategyId.set(null);
+      return;
+    }
+    this.strategyId.set(id);
+    this.strategy.set(null);
+    this.strategyError.set('');
+    try {
+      const response = await fetch(`/api/predictions/trading/strategies?id=${id}`);
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+      const found = ((await response.json()) as { strategies: TradingStrategy[] }).strategies[0];
+      if (this.strategyId() === id) {
+        this.strategy.set(found ?? null);
+      }
+    } catch (error) {
+      if (this.strategyId() === id) {
+        this.strategyError.set(`Couldn't read strategy ${id} (${(error as Error).message})`);
+      }
+    }
+  }
+
+  /** A strategy's settings as name and value, in their order. */
+  protected entries(values: Record<string, unknown>): [string, string][] {
+    return Object.entries(values).map(([k, v]) => [k, v == null ? '–' : Array.isArray(v) ? v.join(', ') : String(v)]);
+  }
 
   protected readonly search = signal('');
   protected readonly statuses = STATUSES;

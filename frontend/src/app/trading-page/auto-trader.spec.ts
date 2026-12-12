@@ -87,4 +87,32 @@ describe('AutoTraderView', () => {
     expect(el.textContent).toContain('Poly buy order');
     expect(el.textContent).toContain('0.42 (K 0.50)');
   });
+
+  it("shows each market's 5-minute volume, and saves ranking by it", async () => {
+    const market = { symbol: 'BTC up 15m 1:15PM ET Dec 11', title: '', group: 'BTC', kind: '15 min · 1:15PM ET Dec 11', volume: 1_329_317,
+      volume_5m: 191_294.18, volume_5m_by: { Kalshi: 190_628.54, Polymarket: 665.64 }, fees: { Kalshi: 0.07, Polymarket: 0 }, start: null };
+    const fetch = vi.fn(async (url: string, init?: RequestInit) =>
+      new Response(JSON.stringify(init?.method === 'PUT' ? { ...JSON.parse(init.body as string), selected: [] } : { markets: [market] })));
+    vi.stubGlobal('fetch', fetch);
+    const fixture = TestBed.createComponent(AutoTraderView);
+    fixture.componentRef.setInput('state', { on: false, mode: 'paper', reason: null, selected: [market.symbol], activity: {}, pnl: { paper: {}, live: {} },
+      settings: { quantity: 1, edge: 0.01, min_volume: 0, top: 25, rank_by: 'total' } } as AutoState);
+    fixture.detectChanges();
+    await fixture.whenStable();
+    await new Promise((r) => setTimeout(r));
+    fixture.detectChanges();
+    const el = fixture.nativeElement as HTMLElement;
+    expect([...el.querySelectorAll('thead th')].map((th) => th.textContent!.trim())).toContain('5m volume');
+    const cell = [...el.querySelectorAll('tbody td')].find((td) => td.textContent!.trim() === '191,294')!;
+    expect(cell.getAttribute('title')).toBe('Last 5 minutes: Kalshi 190,629 · Polymarket 666');
+
+    const rank = el.querySelector('form.settings select') as HTMLSelectElement;
+    rank.value = '5m';
+    rank.dispatchEvent(new Event('change'));
+    fixture.detectChanges();
+    (el.querySelector('form.settings button[type=submit]') as HTMLButtonElement).click();
+    await new Promise((r) => setTimeout(r));
+    const put = fetch.mock.calls.find(([, init]) => init?.method === 'PUT')!;
+    expect(JSON.parse(put[1]!.body as string).rank_by).toBe('5m');
+  });
 });

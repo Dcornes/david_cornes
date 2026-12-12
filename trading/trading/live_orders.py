@@ -584,7 +584,7 @@ async def hedge_at_market(client: httpx.AsyncClient, fill: dict, markets: dict, 
 # --- Resting orders (trading/resting.py): a post-only order left on Polymarket US, and its Kalshi hedge ---
 
 PM_CANCEL = "/v1/order/{}/cancel"
-HEDGE_TRIES = 3  # a hedge that doesn't fill in full is tried again, at the same limit, this many times in all
+HEDGE_TRIES = 3  # a hedge that doesn't fill in full is tried this many times in all (each a hedge step worse)
 HEDGE_RETRY_SECONDS = 0.5
 
 
@@ -626,6 +626,24 @@ async def place_resting(client: httpx.AsyncClient, signer: pm_us.PolymarketUSKey
     return {"status": "resting", "exchange_order_id": reply["id"]}
 
 
+PM_ORDER = "/v1/order/{}"
+
+
+async def polymarket_order(client: httpx.AsyncClient, signer: pm_us.PolymarketUSKey, order_id: str) -> dict:
+    """One of the Polymarket US account's orders, as {order_id, state, filled (contracts, all told),
+    left}. Raises httpx.HTTPError or ValueError if it can't be asked."""
+    path = PM_ORDER.format(order_id)
+    response = await rate_limits.limited(client, rate_limits.POLYMARKET, "GET", pm_us.API + path,
+                                         lambda: signer.signed("GET", path),
+                                         reserve=rate_limits.POLYMARKET_READ_RESERVE, retries=READ_RETRIES)
+    response.raise_for_status()
+    order = response.json().get("order") or {}
+    if not order:
+        raise ValueError(f"Polymarket US sent no order for {order_id}")
+    return {"order_id": order.get("id") or order_id, "state": order.get("state"),
+            "filled": pm_us_number(order.get("cumQuantity")) or 0.0, "left": pm_us_number(order.get("leavesQuantity"))}
+
+
 async def cancel_resting(client: httpx.AsyncClient, signer: pm_us.PolymarketUSKey, order_id: str, market: str) -> dict:
     """Cancel a resting Polymarket US order. {"status": "cancelled"} once Polymarket US took the
     cancel (an order already gone, filled or cancelled, is refused: "gone"), else "unknown"."""
@@ -646,29 +664,36 @@ async def cancel_resting(client: httpx.AsyncClient, signer: pm_us.PolymarketUSKe
     return {"status": "cancelled"}
 
 
+def stepped_limit(action: str, limit: float, step: float, attempt: int) -> float:
+    """A hedge try's limit: `limit` on the first (attempt 0), `step` dollars worse on each after (higher
+    to buy, lower to sell), in 1¢ to 99¢."""
+    price = limit + step * attempt if action == "buy" else limit - step * attempt
+    return round(min(0.99, max(0.01, price)), 2)
+
+
 async def hedge_kalshi(client: httpx.AsyncClient, key: kalshi_ws.KalshiKey | None, ticker: str | None, action: str,
                        limit: float, quantity: float, tries: int = HEDGE_TRIES,
-                       retry_seconds: float = HEDGE_RETRY_SECONDS) -> dict:
+                       retry_seconds: float = HEDGE_RETRY_SECONDS, step: float = 0.0, market: bool = False,
+                       market_cap_cents: float | None = None, seen: float | None = None) -> dict:
     """Hedge a resting order's fill on Kalshi: immediate-or-cancel orders to `action` `quantity`
     contracts at `limit` or better (it fills at the book's prices, best first), tried again while
-    some is left, up to `tries` times. Returns what to put on the fill's Kalshi leg: what filled in
-    all, at its average price, with its fees."""
+    some is left, up to `tries` times, each `step` dollars worse than the one before. With `market`,
+    what's still missing then is sent at market (an IOC at 99¢ to buy, 1¢ to sell; with
+    market_cap_cents, no worse than that many cents past `seen`, the price it was priced against),
+    and the leg's "market_hedge" says what was sent. Returns what to put on the fill's Kalshi leg:
+    what filled in all, at its average price, with its fees."""
     if key is None:
         return failed("No Kalshi key: the hedge wasn't sent.")
     filled, cost, fees, fees_known, messages, ids = 0.0, 0.0, 0.0, True, [], []
     result: dict = {}
-    for attempt in range(tries):
-        left = round(quantity - filled, 6)
-        if left <= 1e-9:
-            break
-        if attempt:
-            await asyncio.sleep(retry_seconds)
-        leg = {"platform": "Kalshi", "action": action, "price": limit}
-        result = await send_kalshi(client, key, ticker, leg, left, str(uuid.uuid4()), 0.0)
+    broke = False  # no money for it on Kalshi: trying again (or at market) won't help
+
+    def add(result: dict, price: float) -> float:
+        nonlocal filled, cost, fees, fees_known
         got = result.get("quantity") or 0.0
         if got > 0:
             filled += got
-            cost += got * (result.get("price") or limit)
+            cost += got * (result.get("price") or price)
             if result.get("fee") is None:
                 fees_known = False
             fees += result.get("fee") or 0.0
@@ -676,14 +701,43 @@ async def hedge_kalshi(client: httpx.AsyncClient, key: kalshi_ws.KalshiKey | Non
             ids.append(result["exchange_order_id"])
         if result.get("message"):
             messages.append(result["message"])
+        return got
+
+    last = limit
+    for attempt in range(tries):
+        left = round(quantity - filled, 6)
+        if left <= 1e-9:
+            break
+        if attempt:
+            await asyncio.sleep(retry_seconds)
+        last = stepped_limit(action, limit, step, attempt)
+        result = await send_kalshi(client, key, ticker, {"platform": "Kalshi", "action": action, "price": last},
+                                   left, str(uuid.uuid4()), 0.0)
+        add(result, last)
         if result.get("status") in ("failed", "unknown") and "insufficient" in (result.get("message") or ""):
-            break  # no money for it on Kalshi: trying again won't help
+            broke = True
+            break
+    tried = f"{limit:.2f}" if last == limit else f"{limit:.2f} to {last:.2f}"
+    market_hedge = None
+    left = round(quantity - filled, 6)
+    if market and left > 1e-9 and not broke:
+        price = market_limit(action, seen, market_cap_cents)
+        result = await send_kalshi(client, key, ticker, {"platform": "Kalshi", "action": action, "price": price},
+                                   left, str(uuid.uuid4()), 0.0)
+        got = add(result, price)
+        market_hedge = {"quantity": left, "filled": got, "price": result.get("price") if got else None, "limit": price,
+                        "status": result.get("status"), "exchange_order_id": result.get("exchange_order_id"),
+                        "message": result.get("message")}
+        log.warning("Market hedge on Kalshi (%s): %s %g at market (limit %.2f): %s, filled %g", ticker, action, left,
+                    price, result.get("status"), got)
     status = "filled" if filled >= quantity - 1e-9 else "partial" if filled > 0 else (
         result.get("status") if result.get("status") in ("failed", "unknown") else "unfilled")
-    hedge = {"status": status, "quantity": round(filled, 6), "limit_price": round(limit, 4),
+    hedge = {"status": status, "quantity": round(filled, 6), "limit_price": round(last, 4),
              "exchange_order_id": ids[-1] if ids else None, "position": result.get("position"),
              "message": None if status == "filled" else "; ".join(dict.fromkeys(messages)) or
-             f"Nothing on Kalshi at {limit:.2f} or better after {tries} tries"}
+             f"Nothing on Kalshi at {tried} or better after {tries} tries" + (" or at market" if market_hedge else "")}
+    if market_hedge:
+        hedge["market_hedge"] = market_hedge
     if filled > 0:
         hedge["price"] = round(cost / filled, 4)
         hedge["fee"] = round(fees, 6) if fees_known else None

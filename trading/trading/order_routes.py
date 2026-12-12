@@ -216,6 +216,7 @@ class OptionsRequest(BaseModel):
     market_hedge_cents: float | None = None  # its worst price, cents past the price seen; None: no cap
     rest_hold_cents: float | None = None  # resting: leave an order be until Kalshi moves more than this; None: off
     instrument_groups: list[str] | None = None  # the groups the auto trader is active in (auto_trader.INSTRUMENT_GROUPS); None: all
+    hedge_step_cents: float = 2.0  # resting: each hedge try after the first, this much worse
 
 
 @router.put("/trading/options")
@@ -231,7 +232,7 @@ async def set_trading_options(request: OptionsRequest) -> dict:
                                             request.unhedged_cap, request.rest_markets, request.min_rest_ms,
                                             request.settle_stop_seconds, request.market_hedge,
                                             request.market_hedge_cents, request.instrument_groups,
-                                            request.rest_hold_cents)
+                                            request.rest_hold_cents, request.hedge_step_cents)
     except ValueError as error:
         raise HTTPException(422, str(error)) from error
     try:
@@ -240,6 +241,7 @@ async def set_trading_options(request: OptionsRequest) -> dict:
         log.exception("Couldn't save the settings tab's settings")
         raise HTTPException(503, "Couldn't save the settings to the database") from error
     bc.broadcaster.set_options(options)
+    await bc.broadcaster.record_strategy()
     bc.broadcaster.publish_paper()
     return bc.broadcaster.paper_state()
 
@@ -298,6 +300,7 @@ async def set_live_trading(request: LiveRequest) -> dict:
             except Exception:
                 log.exception("Couldn't save the paper latency switched off")
             bc.broadcaster.set_options(options)
+            await bc.broadcaster.record_strategy()
     bc.broadcaster.live_on = request.on
     bc.broadcaster.publish_paper()
     return bc.broadcaster.live_status()
@@ -385,6 +388,7 @@ class AutoSettingsRequest(BaseModel):
     edge: float  # dollars wanted beyond breakeven
     min_volume: float = 0  # a market's Kalshi volume, at least
     top: int = 25  # the most traded markets, at most
+    rank_by: str = "total"  # most traded by Kalshi's total volume, or "5m": both platforms' last 5 minutes
 
 
 @router.put("/trading/auto/settings")
@@ -392,7 +396,8 @@ async def set_auto_settings(request: AutoSettingsRequest) -> dict:
     """Set the auto trader's settings (for every market it trades), and pick its markets again."""
     paper_trader()
     try:
-        settings = auto_trader.check_settings(request.quantity, request.edge, request.min_volume, request.top)
+        settings = auto_trader.check_settings(request.quantity, request.edge, request.min_volume, request.top,
+                                               request.rank_by)
     except ValueError as error:
         raise HTTPException(422, str(error)) from error
     try:
@@ -403,6 +408,7 @@ async def set_auto_settings(request: AutoSettingsRequest) -> dict:
     if settings.quantity != bc.broadcaster.auto.settings.quantity:
         bc.broadcaster.rester.pull_all("the quantity changed")
     bc.broadcaster.auto.settings = settings
+    await bc.broadcaster.record_strategy()
     bc.broadcaster.auto_select()
     bc.broadcaster.publish_paper()
     return bc.broadcaster.auto.state()

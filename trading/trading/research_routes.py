@@ -354,6 +354,23 @@ async def trading_review() -> dict:
     return found
 
 
+@router.get("/trading/strategies")
+async def trading_strategies(id: int | None = None) -> dict:
+    """The settings orders were placed under (trading_strategies: both tabs' settings, a row each
+    time they changed), newest first, or only `id`'s; and which is in force now. Local only."""
+    paper_trader()
+    try:
+        found = await asyncio.to_thread(order_store.strategies, id)
+    except Exception as error:
+        log.exception("Couldn't read the strategies")
+        raise HTTPException(502, f"Couldn't read the strategies ({describe(error)})") from error
+    if found is None:
+        raise HTTPException(503, "Strategies need a database (DATABASE_URL)")
+    if id is not None and not found:
+        raise HTTPException(404, f"No strategy {id}")
+    return {"strategies": found, "current": order_store.strategy_id}
+
+
 @router.get("/trading/history")
 async def trading_history(symbol: str) -> dict:
     """The past two days of a contract's prices on both platforms, a point a minute: [time ms, Kalshi's

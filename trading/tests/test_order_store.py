@@ -2,7 +2,7 @@ import asyncio
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from trading import auto_trader, broadcaster as bc, common, live_orders, order_store, routes
+from trading import auto_trader, broadcaster as bc, common, live_orders, order_store, paper_trading, routes
 from trading.paper_trading import PaperTrader
 
 
@@ -212,7 +212,7 @@ def test_the_settings_tab_sets_checks_and_saves_its_options(monkeypatch) -> None
                        "min_rest_ms": 2000, "settle_stop_seconds": 60, "market_hedge": False,
                        "market_hedge_cents": None,
                        "instrument_groups": ["football", "basketball", "soccer", "btc_daily", "btc_hourly", "btc_15m"],
-                       "rest_hold_cents": None}
+                       "rest_hold_cents": None, "hedge_step_cents": 2.0}
     assert saved == [auto_trader.Options(True, 400, 1.0)] and live_orders.cushion() == 0.01
     body["market_hedge"] = True
     assert client.put("/api/predictions/trading/options", json=body).json()["options"]["market_hedge"] is True
@@ -224,7 +224,7 @@ def test_the_settings_tab_sets_checks_and_saves_its_options(monkeypatch) -> None
     assert bc.broadcaster.options.delay(live=False) == 400 and bc.broadcaster.options.delay(live=True) == 0
     for bad in ({"paper_delay_ms": 70_000}, {"cushion_cents": 11}, {"cushion_cents": -1}, {"order_type": "fok"},
                 {"rest_edge_cents": -1}, {"worst_hedge_cents": 51}, {"unhedged_cap": 1.5}, {"rest_markets": 0},
-                {"min_rest_ms": -5}, {"settle_stop_seconds": 4000}, {"instrument_groups": ["hockey"]}, {"rest_hold_cents": -1}):
+                {"min_rest_ms": -5}, {"settle_stop_seconds": 4000}, {"instrument_groups": ["hockey"]}, {"rest_hold_cents": -1}, {"hedge_step_cents": -1}):
         assert client.put("/api/predictions/trading/options", json={**body, **bad}).status_code == 422
     client.put("/api/predictions/trading/options", json={**body, "cushion_cents": None})
     assert live_orders.cushion() == 0.02  # back to the default
@@ -298,3 +298,48 @@ def test_the_background_pick_of_the_auto_traders_markets_keeps_to_the_groups_on(
     assert not source.pick_auto_markets(markets)  # the same again: unchanged
     import inspect  # every pick goes through it: no call to AutoTrader.select of its own
     assert "self.auto.select(self.tradeable())" not in inspect.getsource(bc.GameBroadcaster.watch_order_extras)
+
+
+class StrategyDb:
+    """A fake database connection holding trading_strategies rows."""
+
+    def __init__(self, rows: list[tuple]) -> None:
+        self.rows = rows
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> None:
+        pass
+
+    def execute(self, sql: str, params: dict | None = None):
+        rows = self.rows
+        if sql.startswith("INSERT INTO trading_strategies"):
+            row = (len(rows) + 1, params["settings"].obj, params["options"].obj)
+            rows.append(row)
+            found = [(row[0],)]
+        elif "LIMIT 1" in sql:
+            found = rows[-1:]
+        else:
+            found = [r + ("2026-12-12T10:00:00+00:00",) for r in reversed(rows) if params["id"] in (None, r[0])]
+        return type("Result", (), {"fetchone": lambda self: found[0] if found else None, "fetchall": lambda self: found})()
+
+
+def test_orders_are_saved_with_the_settings_in_force_when_placed(monkeypatch) -> None:
+    db = StrategyDb([])
+    monkeypatch.setattr(order_store, "enabled", lambda: True)
+    monkeypatch.setattr(order_store.db, "pooled_connection", lambda: db)
+    monkeypatch.setattr(order_store, "strategy_id", None)
+    settings, options = {"quantity": 1, "edge": 0.06}, {"order_type": "rest", "hedge_step_cents": 2.0}
+    assert order_store.record_strategy(settings, options) == 1
+    assert order_store.record_strategy(dict(settings), dict(options)) == 1  # the same again: no new row
+    first = paper_trading.Order(1, "BTC up", "Kalshi-Polymarket", "buy", -0.05, 1)
+    order_rows, _, _ = order_store.rows([first], [], {})
+    assert order_rows[0]["strategy"] == 1 and first.strategy == 1
+    assert order_store.record_strategy(settings, options | {"hedge_step_cents": 3.0}) == 2  # changed: a new row
+    later = paper_trading.Order(2, "BTC up", "Kalshi-Polymarket", "buy", -0.05, 1)
+    order_rows, _, _ = order_store.rows([first, later], [], {})
+    assert [r["strategy"] for r in order_rows] == [1, 2]  # an order keeps the settings it was placed under
+    assert [s["id"] for s in order_store.strategies()] == [2, 1]
+    assert order_store.strategies(1)[0]["options"] == options
+    assert order_store.to_order((5, "s", "b", "buy", 0.1, 1, 0, "open", "t", False, None, None, None, None, False, None, 2)).strategy == 2

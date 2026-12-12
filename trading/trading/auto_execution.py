@@ -2,6 +2,7 @@
 (trading/auto_trader.py) and sending its orders.
 """
 
+import dataclasses
 import asyncio
 import logging
 import time
@@ -200,6 +201,15 @@ class AutoExecution:
             self.set_options(await asyncio.to_thread(auto_trader.load_options))
         except Exception:
             log.exception("Couldn't read back the settings tab's settings")
+        await self.record_strategy()
+
+    async def record_strategy(self) -> None:
+        """Record the settings in force now (both tabs'), so new orders link to them (order_store.strategy_id)."""
+        try:
+            await asyncio.to_thread(order_store.record_strategy, dataclasses.asdict(self.auto.settings),
+                                    dataclasses.asdict(self.options))
+        except Exception:
+            log.exception("Couldn't record the settings in force")
 
     def set_options(self, options: auto_trader.Options) -> None:
         if (options.order_type != self.options.order_type or options.rest_edge_cents != self.options.rest_edge_cents
@@ -216,19 +226,41 @@ class AutoExecution:
     def tradeable(self) -> list[dict]:
         """The markets the auto trader can trade: those in the trading screen's market picker (the
         games on show, every game's extra markets listed, and Bitcoin's), not finished, with their
-        Kalshi volume and when each starts (a game) or settles (Bitcoin's)."""
+        Kalshi volume, both platforms' contracts traded in the last 5 minutes (volume_5m, and each
+        platform's in volume_5m_by), and when each starts (a game) or settles (Bitcoin's)."""
+        shown = self.games()
+        matchups = {g["symbol"]: m for g, m in zip(shown, self.matchups)}  # games() is in matchups' order
+
+        def ids(symbol: str) -> dict:
+            """The game's winner market on each platform, for its 5-minute volume."""
+            m = matchups.get(symbol)
+            return {"kalshi_ticker": m.kalshi.tickers.get(m.kalshi.away) if m else None,
+                    "polymarket_market": m.polymarket.market if m else None}
         games = [{"symbol": g["symbol"], "title": g.get("title", ""), "group": g.get("id"), "kind": "Winner",
-                  "fees": g.get("fees") or {}, "volume": g.get("volume") or 0, "start": g.get("start")} for g in self.games()]
+                  "fees": g.get("fees") or {}, "volume": g.get("volume") or 0, "start": g.get("start"), **ids(g["symbol"])}
+                 for g in shown]
         seen = {g["symbol"] for g in games}
         now = datetime.now(timezone.utc).isoformat()
         extras_listed = [{"symbol": p.symbol, "title": p.title, "group": p.group, "kind": p.kind,
                           "fees": {"Kalshi": p.kalshi_rate, "Polymarket": p.polymarket_rate}, "volume": p.volume,
-                          "start": p.start}
+                          "start": p.start, "kalshi_ticker": p.kalshi_ticker, "polymarket_market": p.polymarket_market}
                          for p in self.known_pairs.values()
                          if not p.expired and p.symbol not in seen
                          # Bitcoin's hourly markets: only those still to settle
                          and not (p.group == extras.BTC_GROUP and (p.start or "") <= now)]
-        return games + sorted(extras_listed, key=lambda m: (m["group"] or "", m["kind"] or "", m["symbol"]))
+        markets = games + sorted(extras_listed, key=lambda m: (m["group"] or "", m["kind"] or "", m["symbol"]))
+        for m in markets:
+            by = {"Kalshi": self.traded_5m["Kalshi"].get(m["kalshi_ticker"]),
+                  "Polymarket": self.traded_5m["Polymarket"].get(m["polymarket_market"])}
+            m["volume_5m_by"], m["volume_5m"] = by, round(sum(by.values()), 2)
+        return markets
+
+    def volume_markets(self) -> list[str]:
+        """The Polymarket markets whose trades are counted (trading/trade_volume.py): those of the
+        markets the auto trader can pick, in the instrument groups on."""
+        groups = set(self.options.instrument_groups)
+        return [m["polymarket_market"] for m in self.tradeable()
+                if m["polymarket_market"] and auto_trader.instrument_group(m) in groups]
 
     def auto_select(self, markets: list[dict] | None = None, trade: bool = True) -> None:
         """Pick the auto trader's markets again (from `markets`, else the tradeable ones), stream

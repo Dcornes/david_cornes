@@ -12,7 +12,7 @@ from prediction_markets import extras
 from app import rate_limits
 
 from trading import auto_trader, common, latency, live_orders, order_sender, order_store, paper_trading, polymarket_us, resting
-from trading.common import PLATFORMS
+from trading.common import PLATFORMS, describe
 
 log = logging.getLogger(__name__)
 
@@ -133,9 +133,31 @@ class RestingOrders:
             result = {"status": "unknown", "message": f"{error.__class__.__name__}: {error}"}
         log.info("Resting order %s for %s cancelled (%s): %s", quote.order_id, quote.symbol, quote.why, result.get("status"))
         self.rester.cancelled(quote, result)
+        if quote.live and not self.order_stream_up and result.get("status") in ("cancelled", "gone"):
+            await self._check_fills(quote)  # its fills may have gone unseen: ask Polymarket
         latest = self.latest.get(quote.symbol)
         if latest and self.auto.on and self.options.order_type == "rest" and not self.halted:
             self.rest_trade(quote.symbol, latest)  # moving it: the new price goes up now
+        self.publish_paper_soon()
+
+    async def _check_fills(self, quote: resting.Quote) -> None:
+        """Polymarket's order stream was down while this order rested: read what it filled in all
+        from the REST API and hedge any fill not seen. If it can't be read, the auto trader stops."""
+        signer = polymarket_us.key()
+        try:
+            if signer is None:
+                raise ValueError("no Polymarket US key")
+            order = await asyncio.wrap_future(order_sender.SENDER.submit(
+                lambda client: live_orders.polymarket_order(client, signer, quote.order_id)))
+        except Exception as error:
+            log.error("Couldn't read resting order %s on %s to check its fills", quote.order_id, quote.symbol, exc_info=error)
+            self.auto.stop(f"{quote.symbol}: Polymarket's order stream was down and resting order {quote.order_id} couldn't "
+                           f"be checked for fills ({describe(error)}): check Polymarket")
+            return
+        more = self.rester.checked_fills(quote, order["filled"])
+        if more:
+            log.warning("Resting order %s on %s filled %g unseen while Polymarket's order stream was down: hedging now",
+                        quote.order_id, quote.symbol, more)
         self.publish_paper_soon()
 
     def rest_filled(self, quote: resting.Quote, shares: float, price: float) -> None:
@@ -146,16 +168,21 @@ class RestingOrders:
         ticker = markets.get("Kalshi")
         kalshi_action = "sell" if quote.action == "buy" else "buy"
         limit = resting.hedge_limit(quote, self.options.worst_hedge_cents, self.options.rest_hold_cents)
+        step = self.options.hedge_step_cents / 100  # each try after the first, this much worse
+        market = self.options.market_hedge  # then the rest at market
         sending = None
         if quote.live:
             key = common.kalshi_key()
             sending = order_sender.SENDER.submit(lambda client: live_orders.hedge_kalshi(
-                client, key, ticker, kalshi_action, limit, shares))
+                client, key, ticker, kalshi_action, limit, shares, step=step, market=market,
+                market_cap_cents=self.options.market_hedge_cents, seen=quote.kalshi_price))
             kalshi_price, hedged = quote.kalshi_price, None
-        else:  # paper: against Kalshi's book now, at its best price if that's within the limit
+        else:  # paper: against Kalshi's book now, at its best price if that's within the last try's limit (or at market)
             latest = self.latest.get(symbol) or {}
             k = paper_trading.platform_quotes(latest).get("Kalshi") or {}
             best = k.get("bid") if kalshi_action == "sell" else k.get("ask")
+            limit = (live_orders.market_limit(kalshi_action, quote.kalshi_price, self.options.market_hedge_cents) if market
+                     else live_orders.stepped_limit(kalshi_action, limit, step, live_orders.HEDGE_TRIES - 1))
             ok = best is not None and (best >= limit - 1e-9 if kalshi_action == "sell" else best <= limit + 1e-9)
             kalshi_price, hedged = (best, shares) if ok else (quote.kalshi_price, 0.0)
         activity = self.auto.note(symbol)

@@ -79,6 +79,11 @@ export const INSTRUMENT_GROUPS = [
                 <input #worstBox type="number" class="num" min="0" [max]="maxGuard" step="0.5" [value]="o.worst_hedge_cents ?? 2"
                   [disabled]="saving()" (change)="save({ worst_hedge_cents: +worstBox.value }, worstBox, 'worst_hedge_cents')" /> ¢ past Kalshi’s price
               </label>
+              <label>Hedge step
+                <input #stepBox type="number" class="num" min="0" [max]="maxGuard" step="0.5" [value]="o.hedge_step_cents ?? 2"
+                  [disabled]="saving()" aria-label="Each hedge try after the first, this many cents worse"
+                  (change)="save({ hedge_step_cents: +stepBox.value }, stepBox, 'hedge_step_cents')" /> ¢ worse each try
+              </label>
               <label>Most unhedged
                 <input #capBox type="number" class="num" min="0" [max]="maxUnhedged" step="1" [value]="o.unhedged_cap ?? 0"
                   [disabled]="saving()" (change)="save({ unhedged_cap: +capBox.value }, capBox, 'unhedged_cap')" /> contracts
@@ -104,7 +109,7 @@ export const INSTRUMENT_GROUPS = [
               </label>
             </div>
             <p class="muted">
-              Edge {{ o.rest_edge_cents ?? 3 }}¢ beyond Kalshi’s fee; a hedge may fill up to {{ o.worst_hedge_cents ?? 2 }}¢ worse;
+              Edge {{ o.rest_edge_cents ?? 3 }}¢ beyond Kalshi’s fee; a hedge is tried 3 times on Kalshi: {{ hedgeTries(o) }}{{ o.market_hedge ? ', then at market (the market hedge, below)' : '' }};
               {{ (o.unhedged_cap ?? 0) === 0 ? 'the first unhedged contract stops it' : 'stops past ' + o.unhedged_cap + ' unhedged contracts' }}.
               @if (o.rest_hold_cents) {
                 An order stays put (not moved or pulled for Kalshi’s price) until Kalshi moves more than {{ o.rest_hold_cents }}¢ from the price
@@ -156,7 +161,8 @@ export const INSTRUMENT_GROUPS = [
             the other leg may still be working (no final answer from its platform), it is cancelled first and what it filled
             meanwhile is counted; if that can’t be confirmed, nothing more is sent. Without a worst price, a market order
             can fill well past the price seen; with one, it fills no worse than that many cents past the price seen for the
-            leg, and whatever doesn’t fill there is left unhedged. Paper trades are not affected.
+            leg, and whatever doesn’t fill there is left unhedged. Resting orders’ hedges are sent at market after their last
+            try on Kalshi misses. Paper trades are not affected.
           </p>
           <div class="controls">
             <label class="switch" [class.on]="o.market_hedge">
@@ -307,6 +313,13 @@ export class SettingsView {
   }
 
   /** What an order held still clears at worst: edge less the hold. */
+  /** How far past Kalshi's price each hedge try may fill: the worst hedge (plus the hold), then a step more each try. */
+  protected hedgeTries(o: TradingOptions): string {
+    const first = (o.worst_hedge_cents ?? 2) + (o.rest_hold_cents ?? 0);
+    const step = o.hedge_step_cents ?? 2;
+    return [0, 1, 2].map((i) => `${Math.round((first + step * i) * 100) / 100}¢`).join(', ') + ' past the price it was priced against';
+  }
+
   protected holdNote(o: TradingOptions): string {
     const left = Math.round(((o.rest_edge_cents ?? 3) - (o.rest_hold_cents ?? 0)) * 100) / 100;
     return left < 0 ? `a loss of up to ${-left}¢ a contract` : `at least ${left}¢ a contract`;
@@ -339,6 +352,7 @@ export class SettingsView {
           settle_stop_seconds: next.settle_stop_seconds ?? 60, market_hedge: !!next.market_hedge,
           market_hedge_cents: next.market_hedge_cents ?? null,
           instrument_groups: next.instrument_groups ?? null, rest_hold_cents: next.rest_hold_cents ?? null,
+          hedge_step_cents: next.hedge_step_cents ?? 2,
         }),
       });
       if (response.ok) {

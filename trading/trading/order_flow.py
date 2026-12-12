@@ -72,12 +72,13 @@ class OrderFlow:
 
     def polymarket_balance_lost(self, message: str) -> None:
         """Its websocket dropped: keep the last balance, say why it may be stale. Its order updates
-        dropped with it: live resting orders' fills can't be seen, so they're pulled (the auto
-        trader stops)."""
+        dropped with it: live resting orders' fills can't be seen, so they're pulled, and each one's
+        fills are then read from the REST API and any not seen are hedged (resting_orders._check_fills).
+        The auto trader stays on: no new resting orders go up until the stream is back."""
         self.order_stream_up = False
         if any(q.live for q in self.rester.quotes.values()):
-            self.auto.stop(f"Polymarket's order stream dropped ({message}): resting orders cancelled; "
-                           "check Polymarket for any fill while it was down")
+            log.warning("Polymarket's order stream dropped (%s): pulling live resting orders until it's back", message)
+            self.rester.pull_all("Polymarket's order stream dropped")
         last = self.exchange_balances.get("Polymarket") or {"available": None, "portfolio_value": None, "at": None}
         self.exchange_balances["Polymarket"] = {**last, "error": f"Reconnecting ({message})"}
         self.publish_paper()

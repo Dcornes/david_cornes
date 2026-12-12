@@ -77,6 +77,7 @@ class Quote:
     why: str | None = None  # why it was pulled
     is_yes: bool = True  # Polymarket's market is the shown team's YES (else its prices are 1 − ours)
     gap_since: float | None = None  # Kalshi's depth to hedge on has been missing since (monotonic)
+    checked: bool = False  # its fills were read from Polymarket's REST API (the order stream was down): later executions are ignored
 
     def left(self) -> float:
         return round(self.quantity - self.filled, 6)
@@ -320,7 +321,7 @@ class Rester:
                 while len(self.early) > 100:
                     del self.early[next(iter(self.early))]
             return
-        if key in self.seen:
+        if key in self.seen or quote.checked:
             return
         self.seen.append(key)
         kind = execution.get("type") or ""
@@ -357,6 +358,21 @@ class Rester:
                 self._fill(quote, shares, quote.price)
 
     # --- hedges ---
+
+    def checked_fills(self, quote: Quote, filled: float) -> float:
+        """A pulled order's fills, all told, as Polymarket's REST API says (its order stream was down, so
+        some may not have been seen): any not seen yet are filled (and hedged) now, at its price (a
+        post-only order fills at its own price). Executions for it after this are ignored. Returns
+        the contracts filled now."""
+        quote.checked = True
+        more = round(min(filled, quote.quantity) - quote.filled, 6)
+        if more <= 1e-9:
+            return 0.0
+        quote.filled = round(quote.filled + more, 6)
+        if quote.state != "done":
+            self._done(quote)
+        self._fill(quote, more, quote.price)
+        return more
 
     def _fill(self, quote: Quote, shares: float, price: float) -> None:
         self.hedging = round(self.hedging + shares, 6)

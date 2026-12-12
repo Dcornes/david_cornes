@@ -41,7 +41,7 @@ describe('SettingsView', () => {
     expect(fetchMock).toHaveBeenCalledWith('/api/predictions/trading/options', expect.objectContaining({ method: 'PUT' }));
     expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ paper_delay_on: true, paper_delay_ms: 250, cushion_cents: 3, fast_move_cents: null, fast_seconds: 2, max_past_cents: null,
       order_type: 'ioc', rest_edge_cents: 3, worst_hedge_cents: 2, unhedged_cap: 0, rest_markets: 3, min_rest_ms: 2000, settle_stop_seconds: 60, market_hedge: false, market_hedge_cents: null,
-      instrument_groups: null, rest_hold_cents: null });
+      instrument_groups: null, rest_hold_cents: null, hedge_step_cents: 2 });
     expect(emitted).toEqual([state]);
   });
 
