@@ -68,7 +68,26 @@ export interface PaperLeg {
   /** The market hedge sent for this leg when it filled less than the other (Settings: Market hedge). */
   market_hedge?: { quantity: number; filled: number; price: number | null; limit?: number; status: string | null; exchange_order_id?: string | null; message?: string | null };
   /** Hedges done by hand and recorded on this leg (the Trades tab's Record hedge): already taken into its quantity, price and fee. */
-  manual_hedges?: { quantity: number; price: number; fee: number; fill_id: string | null; at: string | null; recorded_at?: string }[];
+  manual_hedges?: { quantity: number; price: number; fee: number; fill_id: string | null; at: string | null; recorded_at?: string;
+    /** Sent to Kalshi from the Trades tab (not done elsewhere): the Kalshi order it filled from. */
+    order_id?: string | null; sent?: boolean }[];
+  /** The latest hedge order sent to Kalshi from the Trades tab for this leg: its fills are recorded as hedges by hand as they come. */
+  kalshi_order?: KalshiHedgeOrder | null;
+}
+
+/** A hedge order sent to Kalshi from the Trades tab: at market (immediate-or-cancel) or a limit order left resting on the book. */
+export interface KalshiHedgeOrder {
+  order_id: string | null;
+  kind: 'market' | 'limit';
+  action: 'buy' | 'sell';
+  /** The limit, YES dollars (99¢ to buy or 1¢ to sell at market). */
+  price: number;
+  quantity: number;
+  filled: number;
+  /** resting (on the book), filled, cancelled, done (an IOC's rest cancelled), refused or unknown. */
+  status: string;
+  placed_at: string;
+  message?: string | null;
 }
 
 /** The trading screen's settings tab: paper latency (new paper orders reach the paper book this many milliseconds later,
@@ -177,6 +196,32 @@ export interface PaperFill {
   /** A live fill: the P/L the paper book expected when it matched (gross_pnl and net_pnl are from what the legs filled at). */
   expected_gross_pnl?: number;
   expected_net_pnl?: number;
+  /** Contracts one leg filled beyond the other (an open position), marked at what closing them would bring now
+   * (markFill): already in gross_pnl and net_pnl. Absent when the trade is fully hedged. */
+  open_pnl?: number;
+  /** net_pnl without open_pnl: the hedged contracts' locked P/L less every fee paid. */
+  realized_net_pnl?: number;
+  /** Each open leg's mark; `price` null when there's no price for it (then left out of open_pnl). */
+  open_marks?: OpenMark[];
+}
+
+/** How a fill's unhedged contracts on one platform were marked (markFill). */
+export interface OpenMark {
+  platform: string;
+  /** buy: long YES (marked at the bid); sell: short YES (at the ask). */
+  action: 'buy' | 'sell';
+  contracts: number;
+  price: number | null;
+  /** result: the market settled at it; bid/ask: the platform's book now; last: the last price the server saw. */
+  source: 'result' | 'bid' | 'ask' | 'last' | null;
+}
+
+/** The server's prices for marking open positions in markets not on show now, and finished markets' results. */
+export interface PositionMark {
+  /** What a YES paid (1 or 0) once the market settled. */
+  result?: number | null;
+  /** The last bid and ask seen, by platform. */
+  quotes?: Record<string, { bid: number | null; ask: number | null }>;
 }
 
 /** A platform's paper account: positions are YES contracts by symbol (below zero: NO). */
@@ -204,6 +249,8 @@ export interface PaperState {
   options?: TradingOptions;
   /** Finished markets the paper accounts were paid out on since their last reset (local server). */
   settlements?: Settlement[];
+  /** By symbol: prices and results for marking open positions (markFill) in markets not on show now (local server). */
+  marks?: Record<string, PositionMark>;
 }
 
 /** A finished market: what was held of it closed at its result (value: what a YES paid, 1 or 0). */

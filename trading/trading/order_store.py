@@ -288,9 +288,12 @@ def rows(orders: list[paper_trading.Order], fills: list[dict], instruments: dict
 
 
 def hedge_json(leg: dict) -> dict | None:
-    """What a leg's market_hedge column keeps: its market hedge, and the hedges recorded by hand
-    (paper_trading.record_hedge) under "manual"."""
+    """What a leg's market_hedge column keeps: its market hedge, the hedges recorded by hand
+    (paper_trading.record_hedge) under "manual", and the hedge order sent to Kalshi from the Trades
+    tab (kalshi_hedge) under "kalshi_order"."""
     value = dict(leg.get("market_hedge") or {})
+    if leg.get("kalshi_order"):
+        value["kalshi_order"] = leg["kalshi_order"]
     if leg.get("manual_hedges"):
         value["manual"] = leg["manual_hedges"]
         if leg.get("hand_base"):
@@ -358,6 +361,8 @@ def to_leg(platform: str, row: tuple) -> dict:
                 leg["manual_hedges"] = manual
             if base := market_hedge.pop("manual_base", None):
                 leg["hand_base"] = base
+            if order := market_hedge.pop("kalshi_order", None):
+                leg["kalshi_order"] = order
             if market_hedge:
                 leg["market_hedge"] = market_hedge
     return leg

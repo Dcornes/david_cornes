@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 import httpx
 from prediction_markets import compare, kalshi
 
-from trading import common, latency, live_orders, order_sender, order_store, paper_trading, polymarket_us
+from trading import common, kalshi_hedge, latency, live_orders, order_sender, order_store, paper_trading, polymarket_us
 from trading.common import describe, MATCH_DEPTH
 
 log = logging.getLogger(__name__)
@@ -135,7 +135,28 @@ class OrderFlow:
                                      "resting": self.rester.state(),
                                      "halted": dict(self.halted),  # platforms down now: why
                                      "options": dataclasses.asdict(self.options)
-                                     | {"cushion_default": live_orders.default_cushion_cents()}}
+                                     | {"cushion_default": live_orders.default_cushion_cents()},
+                                     "marks": self.position_marks()}
+
+    def position_marks(self) -> dict[str, dict]:
+        """For each market a fill holds an open position in (paper_trading.open_position): its
+        result once it finished (live; the paper accounts' are their settlements) and its last bid
+        and ask by platform, for the page to mark it when the market isn't on show."""
+        marks: dict[str, dict] = {}
+        for fill in self.paper.fills:
+            symbol = fill["symbol"]
+            if symbol in marks or not paper_trading.open_position(fill):
+                continue
+            mark: dict = {}
+            if symbol in self.results:
+                mark["result"] = self.results[symbol]
+            snapshot = self.latest.get(symbol)
+            quotes = ({platform: {"bid": q["bid"], "ask": q["ask"]} for platform, q in paper_trading.platform_quotes(snapshot).items()}
+                      if snapshot else self.last_quotes.get(symbol))
+            if quotes:
+                mark["quotes"] = quotes
+            marks[symbol] = mark
+        return marks
 
     def cancel(self, orders: list[paper_trading.Order]) -> None:
         """Save and show cancelled orders."""
@@ -304,6 +325,8 @@ class OrderFlow:
             log.info("Read back %d open orders and %d fills", len(self.paper.open_orders()), len(loaded[1]))
             self.publish_paper()
             order_store.warm_order_ids()  # ids ready, so the first order needn't wait on the database
+            for trade_id in kalshi_hedge.resting_trades(self.paper.fills):  # hedge orders left resting on Kalshi
+                kalshi_hedge.watch(self, trade_id)
 
     async def cancel_finished_orders(self, client: httpx.AsyncClient) -> None:
         """Cancel open orders on games that are over but not on show (e.g. ones read back after a
@@ -333,7 +356,12 @@ class OrderFlow:
         contract's Kalshi market (that of its latest fill), once Kalshi has its result, closes at
         it on both platforms (YES pays $1, NO nothing). Live positions the exchanges settle."""
         held = self.paper.held_markets()  # ticker -> symbol
-        tickers = sorted(held)
+        # live fills' open positions: their markets' results, to mark them at (position_marks)
+        open_live = {fill.get("ticker") or self.instruments().get(fill["symbol"], {}).get("Kalshi"): fill["symbol"]
+                     for fill in self.paper.fills if fill.get("live") and fill["symbol"] not in self.results
+                     and paper_trading.open_position(fill)}
+        open_live.pop(None, None)
+        tickers = sorted(set(held) | set(open_live))
         markets: list[dict] = []
         for start in range(0, len(tickers), 100):
             chunk = tickers[start:start + 100]
@@ -345,12 +373,18 @@ class OrderFlow:
                 log.warning("Couldn't check whether held markets have settled (%s)", describe(error))
                 return
         settled = []
+        resulted = False
         for market in markets:
             ticker, result = market.get("ticker"), market.get("result")
+            if ticker in open_live and market.get("status") in kalshi.FINISHED and result in ("yes", "no"):
+                self.results[open_live[ticker]] = 1.0 if result == "yes" else 0.0
+                resulted = True
             if ticker in held and market.get("status") in kalshi.FINISHED and result in ("yes", "no"):
                 settlement = self.paper.settle(held[ticker], ticker, 1.0 if result == "yes" else 0.0)
                 if settlement:
                     settled.append(settlement)
+        if resulted and not settled:
+            self.publish_paper()
         if settled:
             log.info("Settled the paper positions in %d finished markets", len(settled))
             try:

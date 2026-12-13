@@ -1,9 +1,11 @@
 import { DatePipe, DecimalPipe } from '@angular/common';
 import { Component, computed, input, OnInit, signal } from '@angular/core';
-import { PaperFill, PaperLeg, PaperOrder } from '../predictions-page/paper';
+import { KalshiHedgeOrder, PaperFill, PaperLeg, PaperOrder, PositionMark } from '../predictions-page/paper';
+import { MarketSnapshot } from '../shared/markets/market-stream';
 import { dayKey, execution, Execution, inDays, presetDays } from './analytics-stats';
 import { asked, filled, hedgeOf, waiting } from './trade-legs';
 import { Expansion } from './expansion';
+import { markFill, quoteOf } from './trading-stats';
 
 /** A row of the trades table: a fill, or an order that ended with nothing filled. */
 type Entry = { kind: 'trade'; e: Execution; key: string } | { kind: 'unfilled'; order: PaperOrder; key: string };
@@ -41,6 +43,17 @@ interface HedgeForm {
   replace?: number | null;
 }
 
+/** The Trades tab's Kalshi limit order form: a hedge order left resting on Kalshi for a trade's short Kalshi leg. */
+interface KalshiOrderForm {
+  tradeId: string;
+  symbol: string;
+  action: string;
+  /** Contracts missing and not already on a resting order. */
+  free: number;
+  quantity: number;
+  price: number | null;
+}
+
 /** The exchange fills not sent from here: Kalshi's by order id; Polymarket's (no order id) by market, price, quantity and time. */
 export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], seconds: number): ExchangeFill[] {
   const kalshiIds = new Set<string>();
@@ -49,6 +62,12 @@ export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], secon
   const polymarketLegs: { symbol: string; price: number; left: number; at: number }[] = [];
   for (const fill of fills) {
     for (const leg of fill.legs) {
+      if (leg.platform === 'Kalshi') { // hedges sent to Kalshi from the Trades tab
+        (leg.manual_hedges ?? []).forEach((h) => h.order_id && kalshiIds.add(h.order_id));
+        if (leg.kalshi_order?.order_id) {
+          kalshiIds.add(leg.kalshi_order.order_id);
+        }
+      }
       if (leg.platform === 'Kalshi' && leg.exchange_order_id) {
         kalshiIds.add(leg.exchange_order_id);
       } else if (leg.platform === 'Polymarket' && (leg.quantity ?? 0) > 0) {
@@ -172,7 +191,7 @@ export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], secon
                 <td class="hedge" [class]="'hedge ' + h.state">{{ h.state === 'hedged' ? 'Yes' : h.state === 'unhedged' ? 'No (' + (h.unhedged | number: '1.0-2') + ')' : h.state === 'waiting' ? 'Waiting' : 'Neither filled' }}@if (byHand(e.fill)) {<span class="tag" title="Hedged by hand, recorded here">by hand</span>}</td>
                 <td>{{ wait(e.wait) }}</td>
                 <td [title]="feeSplit(e.fill)">{{ e.fill.fees | number: '1.2-4' }}</td>
-                <td [class]="pnl(e.fill.net_pnl)" [title]="e.fill.expected_net_pnl == null ? '' : 'From what the legs filled at; the paper book expected ' + money(e.fill.expected_net_pnl)">{{ money(e.fill.net_pnl) }}</td>
+                <td [class]="pnl(e.fill.net_pnl)" [title]="pnlTitle(e.fill)">{{ money(e.fill.net_pnl) }}@if (e.fill.open_marks) {<span class="tag open" [class.unpriced]="unpriced(e.fill)">{{ unpriced(e.fill) ? 'open, no price' : 'open' }}</span>}</td>
               </tr>
               @if (open) {
               @for (leg of e.fill.legs; track leg.platform) {
@@ -218,26 +237,75 @@ export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], secon
                   <tr class="leg market-hedge by-hand">
                     <td class="toggle-cell"></td>
                     <td>{{ (m.at ?? m.recorded_at ?? e.fill.at) | date: 'MMM d, h:mm:ss a' }}</td>
-                    <th scope="row" class="name">↳ Hedge by hand <span class="muted">{{ leg.platform }} · {{ e.fill.symbol }}{{ m.fill_id ? ' · fill ' + m.fill_id : '' }}</span></th>
+                    <th scope="row" class="name">{{ m.sent ? '↳ Hedge sent to Kalshi' : '↳ Hedge by hand' }} <span class="muted">{{ leg.platform }} · {{ e.fill.symbol }}{{ m.sent && m.order_id ? ' · order ' + m.order_id : m.fill_id ? ' · fill ' + m.fill_id : '' }}</span></th>
                     <td [class]="leg.action">{{ leg.action === 'buy' ? 'Buy' : 'Sell' }} YES</td>
                     <td>{{ m.quantity | number: '1.0-2' }}</td>
                     <td>–</td><td>–</td><td>–</td>
                     <td><strong>{{ cents(m.price) }}</strong></td>
                     <td>–</td><td>–</td>
-                    <td colspan="2" class="left">recorded by hand
+                    <td colspan="2" class="left">@if (m.sent) { sent from here } @else { recorded by hand
                       <button type="button" class="record" (click)="editHedge(e.fill, k, leg.platform, i)">Edit</button>
-                      <button type="button" class="record" (click)="removeHedge(e.fill, leg.platform, i)">Remove</button>
+                      <button type="button" class="record" (click)="removeHedge(e.fill, leg.platform, i)">Remove</button> }
                     </td>
                     <td>–</td><td>–</td><td>{{ m.fee | number: '1.2-4' }}</td><td>–</td>
                   </tr>
                 }
               }
+              @if (openOrder(e.fill); as o) {
+                <tr class="leg market-hedge kalshi-order">
+                  <td class="toggle-cell"></td>
+                  <td>{{ o.placed_at | date: 'MMM d, h:mm:ss a' }}</td>
+                  <th scope="row" class="name">↳ Kalshi limit order <span class="muted">Kalshi · {{ e.fill.symbol }}{{ o.order_id ? ' · order ' + o.order_id : '' }}</span></th>
+                  <td [class]="o.action">{{ o.action === 'buy' ? 'Buy' : 'Sell' }} YES</td>
+                  <td>{{ o.quantity | number: '1.0-2' }}</td>
+                  <td>–</td><td>–</td>
+                  <td>{{ cents(o.price) }}</td>
+                  <td>–</td><td>–</td><td>–</td>
+                  <td colspan="6" class="left">{{ o.filled | number: '1.0-2' }} of {{ o.quantity | number: '1.0-2' }} filled ({{ o.status }}){{ o.message ? ' · ' + o.message : '' }}
+                    <button type="button" class="record" [disabled]="sending()" (click)="checkOrder(e.fill)" title="Read the order's fills from Kalshi now (the server also checks every few seconds)">Check</button>
+                    @if (o.status === 'resting') {
+                      <button type="button" class="record" [disabled]="sending()" (click)="cancelOrder(e.fill)">Cancel order</button>
+                    }
+                  </td>
+                </tr>
+              }
               @if (shortLeg(e.fill); as s) {
                 <tr class="leg market-hedge missing">
                   <td class="toggle-cell"></td><td></td>
-                  <th scope="row" class="name">↳ No hedge <span class="muted">{{ s.platform }}: {{ s.action }} {{ s.missing | number: '1.0-2' }} YES missing</span></th>
+                  <th scope="row" class="name">↳ No hedge <span class="muted">{{ s.platform }}: {{ s.action }} {{ s.missing | number: '1.0-2' }} YES missing{{ s.resting > 1e-9 ? ', ' + (s.resting | number: '1.0-2') + ' on a resting order' : '' }}</span></th>
                   <td colspan="14" class="left">
                     <button type="button" class="record" (click)="startHedge(e.fill, k)" [title]="'Record a hedge you did by hand on ' + s.platform + ' (nothing is sent to the exchange)'">+ Add hedge by hand</button>
+                    @if (s.platform === 'Kalshi' && s.free > 1e-9) {
+                      <button type="button" class="record send" [disabled]="sending()" (click)="hedgeAtMarket(e.fill)" [title]="'Send a real order to Kalshi now: ' + s.action + ' ' + s.free + ' YES at market (immediate-or-cancel)'">Hedge on Kalshi at market</button>
+                      <button type="button" class="record send" [disabled]="sending()" (click)="startOrder(e.fill, k)" title="Leave a real limit order resting on Kalshi; its fills are recorded on this trade as they come">Limit order on Kalshi…</button>
+                    }
+                    @if (sendError()?.tradeId === e.fill.trade_id) { <span class="error small" role="alert">{{ sendError()!.message }}</span> }
+                  </td>
+                </tr>
+              }
+              @if (orderForm()?.tradeId === e.fill.trade_id) {
+                @let o = orderForm()!;
+                <tr class="detail">
+                  <td class="toggle-cell"></td>
+                  <td colspan="16">
+                    <form class="hedge-form kalshi-form" (submit)="$event.preventDefault(); placeOrder()" [attr.aria-label]="'Place a Kalshi limit order to hedge ' + e.fill.symbol">
+                      <h4>Limit order on Kalshi <span class="muted">{{ o.action }} YES, up to {{ o.free | number: '1.0-2' }}. A real order: it rests on Kalshi until it fills or you cancel it.</span></h4>
+                      @if (kalshiTop(o.symbol); as top) {
+                        <p class="small top-of-book">Kalshi now:
+                          <button type="button" class="link" (click)="setOrder({ price: top.bid })" [disabled]="top.bid == null" title="Use the best bid as the limit">bid {{ top.bid == null ? '–' : cents(top.bid) + '¢' }}{{ top.bidSize == null ? '' : ' × ' + (top.bidSize | number: '1.0-0') }}</button>
+                          ·
+                          <button type="button" class="link" (click)="setOrder({ price: top.ask })" [disabled]="top.ask == null" title="Use the best ask as the limit">ask {{ top.ask == null ? '–' : cents(top.ask) + '¢' }}{{ top.askSize == null ? '' : ' × ' + (top.askSize | number: '1.0-0') }}</button>
+                          <span class="muted">({{ o.action === 'buy' ? 'at the ask or above it fills now; below it rests' : 'at the bid or below it fills now; above it rests' }})</span>
+                        </p>
+                      } @else {
+                        <p class="muted small top-of-book">No Kalshi prices for this market on the page now.</p>
+                      }
+                      <label>Contracts <input class="num" type="number" min="0" [max]="o.free" step="any" required [value]="o.quantity" (input)="setOrder({ quantity: +$any($event.target).value })" /></label>
+                      <label>YES limit <input class="num" type="number" min="0.01" max="0.99" step="0.01" required [value]="o.price ?? ''" (input)="setOrder({ price: $any($event.target).value === '' ? null : +$any($event.target).value })" /> $</label>
+                      <button type="submit" class="primary" [disabled]="sending() || o.price == null || !(o.quantity > 0) || o.quantity > o.free + 1e-9">{{ sending() ? 'Sending…' : 'Place order' }}</button>
+                      <button type="button" (click)="orderForm.set(null)">Cancel</button>
+                      @if (orderError()) { <p class="error small">{{ orderError() }}</p> }
+                    </form>
                   </td>
                 </tr>
               }
@@ -374,6 +442,11 @@ export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], secon
     .hedge-form .picks { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 0.3rem; margin: 0; padding: 0; list-style: none; }
     .hedge-form .picks button.picked { outline: 2px solid var(--accent); }
     .hedge-form .error { color: var(--neg, #c0392b); }
+    td .error { color: var(--neg, #c0392b); margin-left: 0.5rem; }
+    button.record.send { border-color: var(--accent); }
+    .tag.open { margin-left: 0.3rem; }
+    .tag.open.unpriced { color: var(--neg, #c0392b); }
+    .top-of-book button.link:disabled { opacity: 0.5; }
   `,
 })
 export class TradesView implements OnInit {
@@ -382,6 +455,10 @@ export class TradesView implements OnInit {
   readonly live = input(false);
   /** The orders on show (live or paper, as the screen is). */
   readonly orders = input<PaperOrder[]>([]);
+  /** Prices now, and the server's marks and paper results, to mark the review's open positions (markFill). */
+  readonly snapshots = input<Map<string, MarketSnapshot>>(new Map());
+  readonly marks = input<Record<string, PositionMark>>({});
+  readonly results = input<Map<string, number>>(new Map());
 
   protected readonly platforms = ['Kalshi', 'Polymarket'];
   /** Every fill since the paper accounts' last reset (and every live one), from the database. */
@@ -435,8 +512,9 @@ export class TradesView implements OnInit {
   protected readonly saving = signal(false);
   protected readonly formError = signal('');
 
-  /** A live trade's leg that came up short (a hedge done by hand can be recorded on it), or null. */
-  protected shortLeg(fill: PaperFill): { platform: string; action: string; missing: number } | null {
+  /** A live trade's leg that came up short (a hedge done by hand can be recorded on it, or a Kalshi hedge sent), or null:
+   * its contracts missing, those on a resting Kalshi hedge order, and those free for a new one. */
+  protected shortLeg(fill: PaperFill): { platform: string; action: string; missing: number; resting: number; free: number } | null {
     if (!fill.live || fill.settlement) {
       return null;
     }
@@ -447,7 +525,133 @@ export class TradesView implements OnInit {
     const most = Math.max(...fill.legs.map((l) => (['filled', 'partial'].includes(l.status ?? '') ? (l.quantity ?? 0) : 0)));
     const got = leg.status === 'partial' ? (leg.quantity ?? 0) : 0;
     const missing = Math.round((Math.max(most, fill.matched_quantity ?? fill.quantity) - got) * 1e6) / 1e6;
-    return missing > 1e-9 ? { platform: leg.platform, action: leg.action, missing } : null;
+    const o = leg.kalshi_order;
+    const resting = o?.status === 'resting' ? Math.max(0, o.quantity - o.filled) : 0;
+    const free = Math.round(Math.max(0, missing - resting) * 1e6) / 1e6;
+    return missing > 1e-9 ? { platform: leg.platform, action: leg.action, missing, resting, free } : null;
+  }
+
+  /** The trade's Kalshi hedge order to show: one resting, or one whose outcome isn't known. */
+  protected openOrder(fill: PaperFill): KalshiHedgeOrder | null {
+    const o = fill.legs.find((l) => l.platform === 'Kalshi')?.kalshi_order;
+    return o && ['resting', 'unknown'].includes(o.status) ? o : null;
+  }
+
+  /** The Kalshi limit order form open now (one at a time), whether an order is being sent, and the last refusal. */
+  protected readonly orderForm = signal<KalshiOrderForm | null>(null);
+  protected readonly orderError = signal('');
+  protected readonly sending = signal(false);
+  protected readonly sendError = signal<{ tradeId: string; message: string } | null>(null);
+
+  /** Kalshi's best bid and ask now (YES, in the trade's terms) with their sizes, or null with no prices on the page. */
+  protected kalshiTop(symbol: string): { bid: number | null; bidSize: number | null; ask: number | null; askSize: number | null } | null {
+    const q = this.snapshots().get(symbol)?.exchanges.find((x) => x.exchange === 'Kalshi');
+    if (!q) {
+      return null;
+    }
+    const num = (v: string | null | undefined) => (v == null || v === '' ? null : Number(v));
+    return { bid: num(q.bid), bidSize: num(q.bid_quantity), ask: num(q.ask), askSize: num(q.ask_quantity) };
+  }
+
+  /** Whether some of a trade's open contracts have no price to mark them at (left out of its P/L). */
+  protected unpriced(fill: PaperFill): boolean {
+    return !!fill.open_marks?.some((m) => m.price == null);
+  }
+
+  /** The P/L cell's note: how the open contracts were marked, and what the paper book expected. */
+  protected pnlTitle(fill: PaperFill): string {
+    const notes: string[] = [];
+    if (fill.open_marks) {
+      const how = { result: 'settled at', bid: 'bid now', ask: 'ask now', last: 'last seen' } as const;
+      notes.push(`Locked ${this.money(fill.realized_net_pnl ?? 0)} on the hedged contracts after fees, plus ${this.money(fill.open_pnl ?? 0)} open:`);
+      for (const m of fill.open_marks) {
+        notes.push(`${m.platform} ${m.action === 'buy' ? 'long' : 'short'} ${m.contracts} YES: `
+          + (m.price == null ? 'no price now, left out' : `${how[m.source!]} ${this.cents(m.price)}¢`));
+      }
+    }
+    if (fill.expected_net_pnl != null) {
+      notes.push(`From what the legs filled at; the paper book expected ${this.money(fill.expected_net_pnl)}.`);
+    }
+    return notes.join('\n');
+  }
+
+  protected setOrder(change: Partial<KalshiOrderForm>): void {
+    this.orderForm.update((f) => (f ? { ...f, ...change } : f));
+  }
+
+  protected startOrder(fill: PaperFill, key: string): void {
+    const s = this.shortLeg(fill);
+    if (!s || !fill.trade_id) {
+      return;
+    }
+    this.form.set(null);
+    const top = this.kalshiTop(fill.symbol);
+    // the side that fills it at once as the starting price: the ask to buy, the bid to sell
+    const price = (s.action === 'buy' ? top?.ask : top?.bid) ?? null;
+    this.orderForm.set({ tradeId: fill.trade_id, symbol: fill.symbol, action: s.action, free: s.free, quantity: s.free, price });
+    this.orderError.set('');
+    this.expand.open(key);
+  }
+
+  /** Send the missing contracts to Kalshi at market (an immediate-or-cancel order at 99¢ to buy, 1¢ to sell), once confirmed. */
+  protected async hedgeAtMarket(fill: PaperFill): Promise<void> {
+    const s = this.shortLeg(fill);
+    if (!s || !fill.trade_id || !confirm(`Send a real order to Kalshi now: ${s.action} ${s.free} YES of ${fill.symbol} at market `
+      + `(immediate-or-cancel at up to ${s.action === 'buy' ? '99¢' : 'down to 1¢'})? What fills is recorded on this trade.`)) {
+      return;
+    }
+    const error = await this.sendOrder(fill.trade_id, 'POST', { kind: 'market', quantity: s.free });
+    this.sendError.set(error ? { tradeId: fill.trade_id, message: error } : null);
+  }
+
+  protected async placeOrder(): Promise<void> {
+    const o = this.orderForm();
+    const fill = this.all().find((f) => f.trade_id === o?.tradeId);
+    if (!o || o.price == null || !fill || !confirm(`Place a real limit order on Kalshi: ${o.action} ${o.quantity} YES of ${fill.symbol} `
+      + `at ${Math.round(o.price * 100)}¢ or better? It rests on Kalshi until it fills or you cancel it.`)) {
+      return;
+    }
+    const error = await this.sendOrder(o.tradeId, 'POST', { kind: 'limit', quantity: o.quantity, price: o.price });
+    if (error) {
+      this.orderError.set(error);
+    } else {
+      this.orderForm.set(null);
+    }
+  }
+
+  protected async checkOrder(fill: PaperFill): Promise<void> {
+    const error = fill.trade_id ? await this.sendOrder(fill.trade_id, 'POST', null, '/check') : null;
+    this.sendError.set(error && fill.trade_id ? { tradeId: fill.trade_id, message: error } : null);
+  }
+
+  protected async cancelOrder(fill: PaperFill): Promise<void> {
+    if (!fill.trade_id || !confirm(`Cancel the Kalshi hedge order on ${fill.symbol}? What already filled stays recorded.`)) {
+      return;
+    }
+    const error = await this.sendOrder(fill.trade_id, 'DELETE', null);
+    this.sendError.set(error ? { tradeId: fill.trade_id, message: error } : null);
+  }
+
+  /** A call to the trade's Kalshi hedge order (place, check or cancel); the trades are read again after. Returns why it failed, or ''. */
+  private async sendOrder(tradeId: string, method: string, body: object | null, path = ''): Promise<string> {
+    this.sending.set(true);
+    try {
+      const response = await fetch(`/api/predictions/trading/fills/${encodeURIComponent(tradeId)}/kalshi-hedge${path}`, {
+        method,
+        ...(body ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}),
+      });
+      const reply = await response.json().catch(() => null);
+      await this.load();
+      if (!response.ok) {
+        return `Not sent: ${reply?.detail ?? `HTTP ${response.status}`}`;
+      }
+      const o = reply?.order as KalshiHedgeOrder | undefined;
+      return o && ['refused', 'unknown'].includes(o.status) ? `Kalshi: ${o.message ?? o.status}` : '';
+    } catch (error) {
+      return `Not sent: ${(error as Error).message}`;
+    } finally {
+      this.sending.set(false);
+    }
   }
 
   protected byHand(fill: PaperFill): boolean {
@@ -459,6 +663,7 @@ export class TradesView implements OnInit {
     if (!s || !fill.trade_id) {
       return;
     }
+    this.orderForm.set(null);
     this.form.set({ tradeId: fill.trade_id, platform: s.platform, action: s.action, missing: s.missing, quantity: s.missing, price: null, fee: null, fillId: null, at: null });
     this.formError.set('');
     this.expand.open(key);
@@ -574,7 +779,9 @@ export class TradesView implements OnInit {
       return shown;
     }
     const seen = new Set(review.map((f) => f.trade_id));
-    return [...review.filter((f) => !!f.live === this.live() && !f.settlement), ...shown.filter((f) => !f.trade_id || !seen.has(f.trade_id))]
+    const snapshots = this.snapshots(), marks = this.marks(), results = this.results();
+    return [...review.filter((f) => !!f.live === this.live() && !f.settlement).map((f) => markFill(f, snapshots, marks, results)),
+      ...shown.filter((f) => !f.trade_id || !seen.has(f.trade_id))]
       .sort((a, b) => a.at.localeCompare(b.at));
   });
 

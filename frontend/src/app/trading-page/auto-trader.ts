@@ -576,11 +576,25 @@ export class AutoTraderView implements OnInit {
     });
   }
 
+  /** The server's P/L by market (paper or live, as shown) with each market's open positions marked at today's prices:
+   * the open P/L of its auto trades on the page (markFill), which the server's running totals don't move with. */
+  protected readonly talliesNow = computed<Record<string, AutoTally>>(() => {
+    const live = this.pnlMode() === 'live';
+    const tallies = { ...(this.state()?.pnl?.[this.pnlMode()] ?? {}) };
+    for (const f of this.fills()) {
+      if (f.auto && !!f.live === live && f.open_pnl && tallies[f.symbol]) {
+        const t = tallies[f.symbol];
+        tallies[f.symbol] = { ...t, gross: t.gross + f.open_pnl, net: t.net + f.open_pnl };
+      }
+    }
+    return tallies;
+  });
+
   protected readonly rows = computed<Row[]>(() => {
     const words = this.search().trim().toLowerCase().split(/\s+/).filter(Boolean);
     const selected = this.selected();
     const order = new Map((this.state()?.selected ?? []).map((s, i) => [s, i]));
-    const tallies = this.state()?.pnl?.[this.pnlMode()] ?? {};
+    const tallies = this.talliesNow();
     const activity = this.state()?.activity ?? {};
     const edge = this.current().edge;
     const quotes = new Map((this.restingState()?.quotes ?? []).filter((q) => q.state !== 'done').map((q) => [`${q.symbol}|${q.action}`, q]));
@@ -701,7 +715,7 @@ export class AutoTraderView implements OnInit {
     ));
   /** Every market's P/L (of the mode shown), not just the rows listed. */
   protected readonly totals = computed<AutoTally | null>(() => {
-    const all = Object.values(this.state()?.pnl?.[this.pnlMode()] ?? {});
+    const all = Object.values(this.talliesNow());
     if (!all.length) {
       return null;
     }

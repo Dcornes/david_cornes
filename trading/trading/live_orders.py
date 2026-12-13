@@ -196,9 +196,10 @@ async def kalshi_fill_ids(client: httpx.AsyncClient, key: kalshi_ws.KalshiKey, o
 
 async def send_kalshi(client: httpx.AsyncClient, key: kalshi_ws.KalshiKey, ticker: str | None, leg: dict,
                       quantity: float, client_order_id: str, cushion: float, fills_delay: float = FILLS_DELAY,
-                      timing: dict | None = None) -> dict:
+                      timing: dict | None = None, tif: str = "immediate_or_cancel") -> dict:
     """Send a leg to Kalshi; returns what to add to the leg. `timing` gets the order's round trip
-    ("ms") once Kalshi answers (or the connection fails)."""
+    ("ms") once Kalshi answers (or the connection fails). `tif`: immediate_or_cancel, or
+    good_till_canceled for an order left resting (a hedge sent from the Trades tab)."""
     timing = {} if timing is None else timing
     if not ticker:
         return failed("No Kalshi market for this contract.")
@@ -209,7 +210,7 @@ async def send_kalshi(client: httpx.AsyncClient, key: kalshi_ws.KalshiKey, ticke
         "side": "bid" if leg["action"] == "buy" else "ask",
         "count": f"{quantity:.2f}",
         "price": f"{limit:.4f}",
-        "time_in_force": "immediate_or_cancel",
+        "time_in_force": tif,
         "self_trade_prevention_type": "taker_at_cross",
     }
     started = time.monotonic()
@@ -839,18 +840,51 @@ async def kalshi_account_fills(client: httpx.AsyncClient, key: kalshi_ws.KalshiK
                                              retries=READ_RETRIES, params=params)
         response.raise_for_status()
         body = response.json()
-        for fill in body.get("fills") or []:
-            outcome = fill.get("outcome_side")
-            if outcome is None:  # the older fields: buying NO sells YES
-                outcome = "yes" if (fill.get("side") == "yes") == (fill.get("action") == "buy") else "no"
-            fills.append({"platform": "Kalshi", "fill_id": fill.get("fill_id") or fill.get("trade_id"), "order_id": fill.get("order_id"),
-                          "market": fill.get("ticker") or fill.get("market_ticker"), "action": "buy" if outcome == "yes" else "sell",
-                          "price": number(fill.get("yes_price_dollars")), "quantity": number(fill.get("count_fp")),
-                          "taker": fill.get("is_taker"), "fee": number(fill.get("fee_cost")), "at": fill.get("created_time")})
+        fills.extend(kalshi_fill(fill) for fill in body.get("fills") or [])
         cursor = body.get("cursor")
         if not cursor:
             break
     return fills
+
+
+def kalshi_fill(fill: dict) -> dict:
+    """One of Kalshi's fills as {fill_id, order_id, market, action (buy/sell YES), price (YES), quantity, taker, fee, at}."""
+    outcome = fill.get("outcome_side")
+    if outcome is None:  # the older fields: buying NO sells YES
+        outcome = "yes" if (fill.get("side") == "yes") == (fill.get("action") == "buy") else "no"
+    return {"platform": "Kalshi", "fill_id": fill.get("fill_id") or fill.get("trade_id"), "order_id": fill.get("order_id"),
+            "market": fill.get("ticker") or fill.get("market_ticker"), "action": "buy" if outcome == "yes" else "sell",
+            "price": number(fill.get("yes_price_dollars")), "quantity": number(fill.get("count_fp")),
+            "taker": fill.get("is_taker"), "fee": number(fill.get("fee_cost")), "at": fill.get("created_time")}
+
+
+async def kalshi_order_fills(client: httpx.AsyncClient, key: kalshi_ws.KalshiKey, order_id: str) -> list[dict]:
+    """One Kalshi order's fills so far (kalshi_fill). Raises httpx.HTTPError or ValueError if Kalshi can't be asked."""
+    fills: list[dict] = []
+    cursor = None
+    for _ in range(FILL_PAGES):
+        params = {"order_id": order_id, "limit": 1000} | ({"cursor": cursor} if cursor else {})
+        response = await rate_limits.limited(client, rate_limits.KALSHI_READ, "GET", KALSHI_API + KALSHI_FILLS,
+                                             lambda: key.signed("GET", SIGNED_PREFIX + KALSHI_FILLS), cost=KALSHI_COST,
+                                             retries=READ_RETRIES, params=params)
+        response.raise_for_status()
+        body = response.json()
+        fills.extend(kalshi_fill(fill) for fill in body.get("fills") or [] if fill.get("order_id") in (None, order_id))
+        cursor = body.get("cursor")
+        if not cursor:
+            break
+    return fills
+
+
+async def kalshi_order_resting(client: httpx.AsyncClient, key: kalshi_ws.KalshiKey, order_id: str, ticker: str | None) -> bool:
+    """Whether a Kalshi order still rests on the book (in its market's resting orders). Raises
+    httpx.HTTPError or ValueError if Kalshi can't be asked."""
+    params = {"status": "resting", "limit": 1000} | ({"ticker": ticker} if ticker else {})
+    response = await rate_limits.limited(client, rate_limits.KALSHI_READ, "GET", KALSHI_API + KALSHI_LIST_ORDERS,
+                                         lambda: key.signed("GET", SIGNED_PREFIX + KALSHI_LIST_ORDERS), cost=KALSHI_COST,
+                                         retries=READ_RETRIES, params=params)
+    response.raise_for_status()
+    return any(order.get("order_id") == order_id for order in response.json().get("orders") or [])
 
 
 async def polymarket_account_fills(client: httpx.AsyncClient, signer: pm_us.PolymarketUSKey, since: str) -> list[dict]:

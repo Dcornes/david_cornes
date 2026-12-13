@@ -1,5 +1,5 @@
 import { MarketSnapshot } from '../shared/markets/market-stream';
-import { PaperFill, Settlement } from '../predictions-page/paper';
+import { OpenMark, PaperFill, PositionMark, Settlement } from '../predictions-page/paper';
 
 /** A moment's prices (dollars): time (ms), Kalshi's mid price, Polymarket's, then each one's bid and ask. */
 export type PricePoint = [
@@ -160,6 +160,63 @@ export function lockedPnl(fills: PaperFill[], snapshots: Map<string, MarketSnaps
     }
   }
   return { gross, fees, net: gross - fees, unpriced };
+}
+
+/** The contracts a fill's leg really filled, to find the open ones: a live leg's once answered (none if it failed or
+ * didn't fill; all of them while it's sending), a paper leg's own count, or the fill's. */
+function legFilled(fill: PaperFill, leg: PaperFill['legs'][number]): number {
+  const status = leg.status;
+  if (!status || status === 'paper') {
+    return leg.quantity ?? fill.quantity;
+  }
+  if (status === 'sending') {
+    return fill.quantity;
+  }
+  return ['filled', 'partial'].includes(status) ? (leg.quantity ?? 0) : 0;
+}
+
+/**
+ * A fill with its open position in its P/L: the contracts a leg filled beyond the trade's hedged ones (say sold 3 on
+ * Polymarket, nothing on Kalshi) marked at what closing them would bring now, on that leg's own platform: the bid
+ * for contracts held long, the ask for ones held short. Once the market settled, its result (1 or 0) instead; off
+ * show, the last price the server saw. The hedged contracts keep their locked P/L. A fill with nothing open comes
+ * back as it is. Open contracts with no price at all are left out of the P/L and marked price null.
+ */
+export function markFill(fill: PaperFill, snapshots: Map<string, MarketSnapshot>, marks?: Record<string, PositionMark>,
+  results?: Map<string, number>): PaperFill {
+  if (fill.settlement) {
+    return fill;
+  }
+  const open: OpenMark[] = [];
+  let pnl = 0;
+  for (const leg of fill.legs) {
+    const contracts = Math.round((legFilled(fill, leg) - fill.quantity) * 1e6) / 1e6;
+    if (contracts <= 1e-9) {
+      continue;
+    }
+    const long = leg.action === 'buy';
+    const mark = marks?.[fill.symbol];
+    const result = (fill.live ? undefined : results?.get(fill.symbol)) ?? mark?.result ?? null; // paper settlements are the paper accounts'
+    const live = quoteOf(snapshots.get(fill.symbol), leg.platform);
+    const now = long ? live.bid : live.ask;
+    const last = mark?.quotes?.[leg.platform]?.[long ? 'bid' : 'ask'] ?? null;
+    const [price, source]: [number | null, OpenMark['source']] = result != null ? [result, 'result']
+      : now != null ? [now, long ? 'bid' : 'ask'] : last != null ? [last, 'last'] : [null, null];
+    open.push({ platform: leg.platform, action: leg.action, contracts, price, source });
+    if (price != null) {
+      pnl += contracts * (long ? price - leg.price : leg.price - price);
+    }
+  }
+  if (!open.length) {
+    return fill;
+  }
+  pnl = Math.round(pnl * 1e6) / 1e6;
+  return { ...fill, gross_pnl: fill.gross_pnl + pnl, net_pnl: fill.net_pnl + pnl, open_pnl: pnl, realized_net_pnl: fill.net_pnl, open_marks: open };
+}
+
+/** Paper fills' markets that settled after them, at their result: symbol -> what a YES paid. */
+export function settledResults(settlements: Settlement[] | undefined): Map<string, number> {
+  return new Map((settlements ?? []).map((s) => [s.symbol, s.value]));
 }
 
 /** Whether a time (ISO) is today, in the browser's time zone. */

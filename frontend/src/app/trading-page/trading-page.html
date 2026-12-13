@@ -172,7 +172,7 @@
     <app-spray-table [games]="games() ?? []" [extras]="extraLists()" [snapshots]="snapshots()" [funds]="funds()"
                      [live]="!!liveTrading()?.on" (expand)="listExtras($event)" (open)="viewMarket($event)" />
   } @else if (view() === 'trades') {
-    <app-trades-view [fills]="shownFills()" [orders]="shownOrders()" [live]="isLive()" />
+    <app-trades-view [fills]="shownFills()" [orders]="shownOrders()" [live]="isLive()" [snapshots]="snapshots()" [marks]="marks()" [results]="paperResults()" />
   } @else if (view() === 'orders') {
     <div class="orders-tab">
       @if (isLive()) {
@@ -181,11 +181,11 @@
       <app-orders-sent [orders]="shownOrders()" [fills]="shownFills()" [live]="isLive()" />
     </div>
   } @else if (view() === 'analytics') {
-    <app-trade-analytics [fills]="shownFills()" [orders]="shownOrders()" [live]="isLive()" />
+    <app-trade-analytics [fills]="shownFills()" [orders]="shownOrders()" [live]="isLive()" [snapshots]="snapshots()" [marks]="marks()" [results]="paperResults()" />
   } @else if (view() === 'auto') {
     <app-auto-trader [state]="paper()?.auto ?? null" [orderType]="paper()?.options?.order_type ?? 'ioc'" [restEdge]="paper()?.options?.rest_edge_cents ?? 3"
                      [restingState]="paper()?.resting ?? null" [options]="paper()?.options ?? null" [snapshots]="snapshots()" [paperFunds]="paperFunds()" [liveFunds]="exchangeFunds()" [live]="liveTrading()"
-                     [fills]="paper()?.fills ?? []" (open)="viewMarket($event)" />
+                     [fills]="markedFills()" (open)="viewMarket($event)" />
   } @else if (view() === 'latency') {
     <app-latency-view [live]="isLive()" />
   } @else if (view() === 'settings') {

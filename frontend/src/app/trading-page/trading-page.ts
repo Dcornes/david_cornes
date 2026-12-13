@@ -29,7 +29,7 @@ import { CandleSeries, ChartLevel, ChartOrder, LineSeries, TimeChart } from './t
 import {
   ColumnLayout, Layout, loadLayout, movePanel, PanelId, PANELS, resizeColumns, resizePanel, saveLayout, defaultLayout, toggleCollapsed,
 } from './trading-layout';
-import { asKalshiFirst, breakevenFee, estimate, exchangePnl, legQuantity, lockedPnl, working, mid, PricePoint, quoteOf, rangePrices, reserved, unsettled, withSettlements } from './trading-stats';
+import { asKalshiFirst, breakevenFee, estimate, exchangePnl, legQuantity, lockedPnl, markFill, working, mid, PricePoint, quoteOf, rangePrices, reserved, settledResults, unsettled, withSettlements } from './trading-stats';
 
 const PLATFORMS = ['Kalshi', 'Polymarket'];
 const LEVELS = 50; // each platform's levels asked for: enough to fill the ladder's 40 cents
@@ -319,7 +319,17 @@ export class TradingPage implements OnInit, OnDestroy {
   );
   /** The orders and fills on show (live or paper), oldest first, for the analytics. */
   protected readonly shownOrders = computed(() => (this.paper()?.orders ?? []).filter((o) => !!o.live === this.isLive()));
-  protected readonly shownFills = computed(() => (this.paper()?.fills ?? []).filter((f) => !!f.live === this.isLive()));
+  protected readonly shownFills = computed(() => this.markedFills().filter((f) => !!f.live === this.isLive()));
+  /** The server's prices and results for marking open positions off show, and the paper accounts' settled markets. */
+  protected readonly marks = computed(() => this.paper()?.marks ?? {});
+  protected readonly paperResults = computed(() => settledResults(this.paper()?.settlements));
+  /** Every fill with its open position (contracts one leg filled beyond the other) marked at today's prices in its P/L. */
+  protected readonly markedFills = computed(() => {
+    const snapshots = this.snapshots();
+    const marks = this.marks();
+    const results = this.paperResults();
+    return (this.paper()?.fills ?? []).map((f) => markFill(f, snapshots, marks, results));
+  });
 
   /** The order entry panel's tab: one order, or a range of them. */
   protected readonly entryTab = signal<'single' | 'range'>('single');
@@ -340,7 +350,7 @@ export class TradingPage implements OnInit, OnDestroy {
   protected readonly working = computed(() =>
     (this.paper()?.orders ?? []).filter((o) => o.status === 'open' && !!o.live === this.isLive()).reverse(),
   );
-  protected readonly fills = computed(() => (this.paper()?.fills ?? []).filter((f) => !!f.live === this.isLive()).reverse());
+  protected readonly fills = computed(() => this.markedFills().filter((f) => !!f.live === this.isLive()).reverse());
   /** The contract on show's working orders on the Kalshi − Polymarket book, for the ladder. */
   protected readonly ladderOrders = computed<LadderOrder[]>(() =>
     this.working()

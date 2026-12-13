@@ -7,10 +7,11 @@ import copy
 import dataclasses
 import logging
 
+import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from trading import auto_trader, broadcaster as bc, common, latency, live_orders, order_store, paper_trading
+from trading import auto_trader, broadcaster as bc, common, kalshi_hedge, latency, live_orders, order_store, paper_trading
 from trading.broadcaster import paper_trader
 from trading.common import PLATFORMS
 
@@ -408,6 +409,68 @@ async def remove_hedge(trade_id: str, platform: str, index: int) -> dict:
         raise HTTPException(422, str(error)) from error
     log.warning("Removed a hedge by hand from trade %s: %s %g at %.4f", trade_id, platform, removed["quantity"], removed["price"])
     return saved(fill, in_memory)
+
+
+class KalshiHedgeRequest(BaseModel):
+    kind: str  # "market" (an IOC at the far end of the book) or "limit" (left resting)
+    quantity: float  # contracts
+    price: float | None = None  # a limit's YES dollars
+
+
+def kalshi_rate(fill: dict) -> float | None:
+    return bc.broadcaster.fee_rates(fill["symbol"]).get("Kalshi")
+
+
+@router.post("/trading/fills/{trade_id}/kalshi-hedge")
+async def send_kalshi_hedge(trade_id: str, request: KalshiHedgeRequest) -> dict:
+    """Send a hedge to Kalshi for a live trade whose Kalshi leg came up short (kalshi_hedge.send):
+    a real order, at market or a limit left resting. What fills is recorded on the trade as a hedge
+    by hand; a resting order is then watched and its fills recorded as they come."""
+    async with kalshi_hedge.lock(trade_id):
+        fill, in_memory = await find_fill(trade_id)
+        try:
+            kalshi_hedge.check(fill, request.kind, request.quantity, request.price)
+            had = kalshi_hedge.hedged_quantity(fill)
+            ticker = bc.broadcaster.instruments().get(fill["symbol"], {}).get("Kalshi")
+            order = await kalshi_hedge.send(fill, request.kind, request.quantity, request.price, ticker, kalshi_rate(fill))
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+        if (more := kalshi_hedge.hedged_quantity(fill) - had) > 1e-9:
+            bc.broadcaster.rester.hand_hedged(fill["symbol"], more)
+        shown = saved(fill, in_memory)
+    if order["status"] in ("resting", "unknown") and order.get("order_id"):
+        kalshi_hedge.watch(bc.broadcaster, trade_id)
+    return shown | {"order": order}
+
+
+@router.post("/trading/fills/{trade_id}/kalshi-hedge/check")
+async def check_kalshi_hedge(trade_id: str) -> dict:
+    """Read a trade's Kalshi hedge order from Kalshi now: record its new fills, and whether it rests."""
+    try:
+        rests = await kalshi_hedge.step(bc.broadcaster, trade_id)
+    except (httpx.HTTPError, ValueError) as error:
+        raise HTTPException(502, f"Couldn't read it from Kalshi ({common.describe(error)})") from error
+    fill, _ = await find_fill(trade_id)
+    if rests:
+        kalshi_hedge.watch(bc.broadcaster, trade_id)
+    return {"fill": paper_trading.actual(fill), "order": (kalshi_hedge.kalshi_leg(fill) or {}).get("kalshi_order")}
+
+
+@router.delete("/trading/fills/{trade_id}/kalshi-hedge")
+async def cancel_kalshi_hedge(trade_id: str) -> dict:
+    """Cancel a trade's resting Kalshi hedge order; what it filled stays recorded."""
+    async with kalshi_hedge.lock(trade_id):
+        fill, in_memory = await find_fill(trade_id)
+        had = kalshi_hedge.hedged_quantity(fill)
+        try:
+            order = await kalshi_hedge.cancel(fill, kalshi_rate(fill))
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+        except httpx.HTTPError as error:
+            raise HTTPException(502, f"Cancelled, but its fills couldn't be read ({common.describe(error)}): Check it") from error
+        if (more := kalshi_hedge.hedged_quantity(fill) - had) > 1e-9:
+            bc.broadcaster.rester.hand_hedged(fill["symbol"], more)
+        return saved(fill, in_memory) | {"order": order}
 
 
 @router.get("/trading/fills/exchanges")

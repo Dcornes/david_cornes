@@ -1,6 +1,6 @@
 import { MarketSnapshot } from '../shared/markets/market-stream';
 import { PaperFill } from '../predictions-page/paper';
-import { candles, exchangePnl, isToday, legQuantity, lockedPnl, mid, rangePrices, reserved, unsettled, withSettlements, working } from './trading-stats';
+import { candles, exchangePnl, isToday, legQuantity, lockedPnl, markFill, mid, rangePrices, reserved, unsettled, withSettlements, working } from './trading-stats';
 
 function snapshot(kalshi: [string, string], polymarket: [string, string]): MarketSnapshot {
   const side = (exchange: string, [bid, ask]: [string, string]) => ({ exchange, bid, ask, bid_quantity: '100', ask_quantity: '100', timestamp: '' });
@@ -170,5 +170,49 @@ describe('unsettled, told what is really held', () => {
     expect(exchangePnl([oneSided], new Map(), ['Kalshi', 'Polymarket'])['Polymarket'].unpriced).toEqual(['Cowboys win']);
     const sending = live(['sending', 0], ['sending', 0], 5);
     expect(sending.legs.map((l) => legQuantity(sending, l))).toEqual([5, 5]); // not answered yet: as matched
+  });
+});
+
+describe('markFill: a trade\'s open position in its P/L', () => {
+  // Polymarket sold 3 YES at 56¢, Kalshi's buy filled nothing: the server's P/L is only the fee paid.
+  const oneSided = {
+    order_id: 1, trade_id: 't1', live: true, symbol: 'Cowboys win', book: 'Kalshi-Polymarket', side: 'buy', price: -0.12,
+    quantity: 0, matched_quantity: 3, fees: 0.02, fees_known: true, gross_pnl: 0, net_pnl: -0.02, total_pnl: 0, at: '2026-12-13T00:47:47Z',
+    legs: [
+      { platform: 'Kalshi', action: 'buy', price: 0.44, fee: 0, status: 'unfilled', quantity: 0 },
+      { platform: 'Polymarket', action: 'sell', price: 0.56, fee: 0.02, status: 'filled', quantity: 3 },
+    ],
+  } as unknown as PaperFill;
+  const prices = new Map([['Cowboys win', snapshot(['0.45', '0.46'], ['0.50', '0.52'])]]);
+
+  it('marks the outright position at what buying it back on its own platform costs now', () => {
+    const marked = markFill(oneSided, prices);
+    expect(marked.open_pnl).toBeCloseTo(0.12); // short 3 at 56¢, Polymarket's ask 52¢
+    expect(marked.net_pnl).toBeCloseTo(0.10);
+    expect(marked.realized_net_pnl).toBe(-0.02);
+    expect(marked.open_marks).toEqual([{ platform: 'Polymarket', action: 'sell', contracts: 3, price: 0.52, source: 'ask' }]);
+  });
+
+  it('leaves a hedged trade as it is, and marks only what one leg filled beyond the other', () => {
+    const hedged = { ...oneSided, quantity: 3, legs: [{ ...oneSided.legs[0], status: 'filled', quantity: 3 }, oneSided.legs[1]] } as PaperFill;
+    expect(markFill(hedged, prices)).toBe(hedged);
+    const partly = { ...oneSided, quantity: 1, legs: [{ ...oneSided.legs[0], status: 'partial', quantity: 1 }, oneSided.legs[1]] } as PaperFill;
+    expect(markFill(partly, prices).open_marks![0].contracts).toBe(2);
+  });
+
+  it('uses the result once settled, the last price the server saw off show, and leaves out what has no price', () => {
+    expect(markFill(oneSided, prices, { 'Cowboys win': { result: 0 } }).open_pnl).toBeCloseTo(1.68); // YES paid nothing
+    const off = markFill(oneSided, new Map(), { 'Cowboys win': { quotes: { Polymarket: { bid: 0.6, ask: 0.61 } } } });
+    expect(off.open_pnl).toBeCloseTo(-0.15);
+    expect(off.open_marks![0].source).toBe('last');
+    const none = markFill(oneSided, new Map());
+    expect(none.open_pnl).toBe(0);
+    expect(none.open_marks![0].price).toBeNull();
+  });
+
+  it('settles a paper trade at its paper settlement, not a live one', () => {
+    const results = new Map([['Cowboys win', 1]]);
+    expect(markFill({ ...oneSided, live: false }, prices, undefined, results).open_pnl).toBeCloseTo(-1.32);
+    expect(markFill(oneSided, prices, undefined, results).open_marks![0].source).toBe('ask');
   });
 });

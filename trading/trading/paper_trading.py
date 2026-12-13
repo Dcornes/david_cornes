@@ -145,7 +145,8 @@ def remove_hedge(fill: dict, platform: str, index: int) -> dict:
     leg.pop("hand_base", None)
     for h in keep:
         record_hedge(fill, platform, h["quantity"], h["price"], h["fee"], h.get("fill_id"), h.get("at"))
-        leg["manual_hedges"][-1]["recorded_at"] = h.get("recorded_at")
+        # when it was recorded, and for a hedge sent to Kalshi from the Trades tab its order (kalshi_hedge)
+        leg["manual_hedges"][-1] |= {k: h[k] for k in ("recorded_at", "order_id", "sent") if k in h}
     return removed
 
 
@@ -155,6 +156,25 @@ def answered(fill: dict) -> bool:
 
 
 LEG_FILLED = ("filled", "partial")
+
+
+def open_position(fill: dict) -> bool:
+    """Whether one of a fill's legs filled contracts beyond those both filled (an open position,
+    which the Trades tab marks at today's prices)."""
+    if fill.get("settlement") or not fill.get("legs"):
+        return False
+    real = actual(fill)
+    for leg in fill["legs"]:
+        status = leg.get("status")
+        if status == "sending":
+            return False
+        if not status or status == "paper":
+            got = float(leg["quantity"]) if leg.get("quantity") is not None else float(fill["quantity"])
+        else:
+            got = float(leg.get("quantity") or 0.0) if status in LEG_FILLED else 0.0
+        if got - float(real["quantity"]) > 1e-9:
+            return True
+    return False
 
 
 def actual(fill: dict) -> dict:

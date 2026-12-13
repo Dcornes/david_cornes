@@ -1,11 +1,12 @@
 import { DatePipe, DecimalPipe } from '@angular/common';
 import { Component, computed, DestroyRef, effect, inject, input, signal, untracked } from '@angular/core';
-import { PaperFill, PaperOrder, TradingStrategy } from '../predictions-page/paper';
+import { PaperFill, PaperOrder, PositionMark, TradingStrategy } from '../predictions-page/paper';
+import { MarketSnapshot } from '../shared/markets/market-stream';
 import {
   busiestMinutes, byFillPrice, fillGroups, polymarketPrice, byWait, cumulative, byMid, dailyPnl, dayKey, execution, fillMid, inDays, midAdvice, rollingAverage, presetDays, Execution, fillByDistance, fillRate, groupBy, smallFills, hedgeOutcomes, hedges, histogram, legsByPlatform, Markout, MARKOUT_MINUTES, markouts,
   markoutSummary, netByMarket, summarize,
 } from './analytics-stats';
-import { PricePoint } from './trading-stats';
+import { markFill, PricePoint } from './trading-stats';
 import { LegendItem, Trend, XYChart, XYPoint } from './xy-chart';
 import { INSTRUMENT_GROUPS } from './settings-view';
 import { GroupPicker, picked } from './group-picker';
@@ -518,6 +519,10 @@ export class TradeAnalytics {
   readonly orders = input<PaperOrder[]>([]);
   /** Live fills and orders are on show (else paper ones). */
   readonly live = input(false);
+  /** Prices now, and the server's marks and paper results, to mark the review's open positions (markFill). */
+  readonly snapshots = input<Map<string, MarketSnapshot>>(new Map());
+  readonly marks = input<Record<string, PositionMark>>({});
+  readonly results = input<Map<string, number>>(new Map());
 
   // --- The days looked at: a preset or any range of dates (days start at local midnight) ---
   protected readonly presets = [
@@ -562,7 +567,9 @@ export class TradeAnalytics {
       return this.fills();
     }
     const seen = new Set(review.fills.map((f) => f.trade_id));
-    return [...review.fills.filter((f) => !!f.live === this.live()), ...this.fills().filter((f) => !f.trade_id || !seen.has(f.trade_id))]
+    const snapshots = this.snapshots(), marks = this.marks(), results = this.results();
+    return [...review.fills.filter((f) => !!f.live === this.live()).map((f) => markFill(f, snapshots, marks, results)),
+      ...this.fills().filter((f) => !f.trade_id || !seen.has(f.trade_id))]
       .sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
   });
   /** Every order the same way (the latest copy of each). */

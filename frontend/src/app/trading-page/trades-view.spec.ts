@@ -100,6 +100,135 @@ describe('the trades table', () => {
     expect(post[0]).toBe('/api/predictions/trading/fills/m1/hedge');
     expect(JSON.parse(post[1]!.body as string)).toEqual({ platform: 'Kalshi', quantity: 3, price: 0.51, fee: 0.06, fill_id: 'k-9', at: '2026-12-13T00:55:00Z' });
   });
+  describe('hedging on Kalshi from the trade', () => {
+    const shortTrade = (kalshi: object = {}) => ({
+      order_id: 9, trade_id: 'm1', live: true, resting: true, symbol: 'Miami (FL) win', book: 'Kalshi-Polymarket', side: 'buy', price: -0.12,
+      quantity: 0, matched_quantity: 3, fees: 0, fees_known: true, gross_pnl: 0, net_pnl: 0, total_pnl: 0, at: '2026-12-13T00:47:47Z',
+      legs: [
+        { platform: 'Kalshi', action: 'buy', price: 0.44, fee: 0, status: 'unfilled', quantity: 0, limit_price: 0.52, ...kalshi },
+        { platform: 'Polymarket', action: 'sell', price: 0.56, fee: 0, status: 'filled', quantity: 3 },
+      ],
+    } as unknown as PaperFill);
+    async function show(fill: PaperFill, reply: object = { fill, order: { status: 'resting' } }) {
+      const fetch = vi.fn(async (url: string) => ({ ok: true, json: () => Promise.resolve(
+        url.includes('/kalshi-hedge') ? reply : url.includes('/exchanges') ? { fills: [], errors: {}, at: '' } : { fills: [fill], orders: [] }) }));
+      vi.stubGlobal('fetch', fetch);
+      const fixture = TestBed.createComponent(TradesView);
+      fixture.componentRef.setInput('live', true);
+      fixture.detectChanges();
+      showAll(fixture.nativeElement as HTMLElement);
+      await fixture.whenStable();
+      await new Promise((r) => setTimeout(r));
+      fixture.detectChanges();
+      const el = fixture.nativeElement as HTMLElement;
+      const button = (label: string) => [...el.querySelectorAll('button')].find((b) => b.textContent!.includes(label)) as HTMLButtonElement | undefined;
+      const posts = () => fetch.mock.calls.filter(([url]) => (url as string).includes('/kalshi-hedge')) as unknown as [string, RequestInit][];
+      return { fixture, el, button, posts };
+    }
+
+    it('sends the missing contracts at market once confirmed, and nothing if not', async () => {
+      const { button, posts } = await show(shortTrade());
+      const confirm = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
+      vi.stubGlobal('confirm', confirm);
+      button('Hedge on Kalshi at market')!.click();
+      await new Promise((r) => setTimeout(r));
+      expect(posts()).toHaveLength(0);
+      button('Hedge on Kalshi at market')!.click();
+      await new Promise((r) => setTimeout(r));
+      expect(confirm.mock.calls[1][0]).toContain('buy 3 YES of Miami (FL) win at market');
+      expect(posts()[0][0]).toBe('/api/predictions/trading/fills/m1/kalshi-hedge');
+      expect(posts()[0][1].method).toBe('POST');
+      expect(JSON.parse(posts()[0][1].body as string)).toEqual({ kind: 'market', quantity: 3 });
+    });
+
+    it('places a limit order from its form', async () => {
+      const { fixture, el, button, posts } = await show(shortTrade());
+      vi.stubGlobal('confirm', vi.fn(() => true));
+      button('Limit order on Kalshi')!.click();
+      fixture.detectChanges();
+      const form = el.querySelector('.kalshi-form')!;
+      expect(form.textContent).toContain('buy YES, up to 3');
+      const price = [...form.querySelectorAll('label')].find((l) => l.textContent!.includes('YES limit'))!.querySelector('input')!;
+      price.value = '0.48';
+      price.dispatchEvent(new Event('input'));
+      fixture.detectChanges();
+      (form.querySelector('button[type=submit]') as HTMLButtonElement).click();
+      await new Promise((r) => setTimeout(r));
+      fixture.detectChanges();
+      expect(JSON.parse(posts()[0][1].body as string)).toEqual({ kind: 'limit', quantity: 3, price: 0.48 });
+      expect(el.querySelector('.kalshi-form')).toBeNull(); // closed once placed
+    });
+
+    it('shows a resting order with its fills, and cancels it', async () => {
+      const fill = shortTrade({ status: 'partial', quantity: 1, price: 0.48,
+        manual_hedges: [{ quantity: 1, price: 0.48, fee: 0.02, fill_id: null, at: '2026-12-13T00:50:00Z', order_id: 'k-o1', sent: true }],
+        kalshi_order: { order_id: 'k-o1', kind: 'limit', action: 'buy', price: 0.48, quantity: 3, filled: 1, status: 'resting', placed_at: '2026-12-13T00:49:00Z' } });
+      const { el, button, posts } = await show(fill);
+      const text = el.textContent!.replace(/\s+/g, ' ');
+      expect(text).toContain('↳ Hedge sent to Kalshi Kalshi · Miami (FL) win · order k-o1');
+      expect(text).toContain('↳ Kalshi limit order');
+      expect(text).toContain('1 of 3 filled (resting)');
+      expect(text).toContain('2 YES missing, 2 on a resting order');
+      expect(button('Hedge on Kalshi at market')).toBeUndefined(); // all that's missing rests on Kalshi
+      expect(button('Edit')).toBeUndefined(); // a hedge sent from here isn't edited by hand
+      vi.stubGlobal('confirm', vi.fn(() => true));
+      button('Cancel order')!.click();
+      await new Promise((r) => setTimeout(r));
+      expect(posts()[0][1].method).toBe('DELETE');
+    });
+
+    it('shows Kalshi\'s top of book in the limit order form, and starts at the price that fills now', async () => {
+      const fill = shortTrade();
+      const fetch = vi.fn(async (url: string) => ({ ok: true, json: () => Promise.resolve(url.includes('/exchanges') ? { fills: [], errors: {}, at: '' } : { fills: [fill], orders: [] }) }));
+      vi.stubGlobal('fetch', fetch);
+      const fixture = TestBed.createComponent(TradesView);
+      fixture.componentRef.setInput('live', true);
+      fixture.componentRef.setInput('snapshots', new Map([['Miami (FL) win', { symbol: 'Miami (FL) win', exchanges: [
+        { exchange: 'Kalshi', bid: '0.47', bid_quantity: '120', ask: '0.49', ask_quantity: '80', timestamp: '' }] }]]));
+      fixture.detectChanges();
+      showAll(fixture.nativeElement as HTMLElement);
+      await fixture.whenStable();
+      await new Promise((r) => setTimeout(r));
+      fixture.detectChanges();
+      const el = fixture.nativeElement as HTMLElement;
+      ([...el.querySelectorAll('button')].find((b) => b.textContent!.includes('Limit order on Kalshi')) as HTMLButtonElement).click();
+      fixture.detectChanges();
+      const top = el.querySelector('.kalshi-form .top-of-book')!;
+      expect(top.textContent!.replace(/\s+/g, ' ')).toContain('bid 47¢ × 120 · ask 49¢ × 80');
+      const price = () => [...el.querySelectorAll('.kalshi-form label')].find((l) => l.textContent!.includes('YES limit'))!.querySelector('input')!;
+      expect(price().value).toBe('0.49'); // buying: the ask
+      (top.querySelector('button') as HTMLButtonElement).click(); // the bid
+      fixture.detectChanges();
+      expect(price().value).toBe('0.47');
+    });
+
+    it('shows a one-sided trade\'s open position in its P/L', async () => {
+      const fill = shortTrade();
+      vi.stubGlobal('fetch', vi.fn(async (url: string) => ({ ok: true, json: () => Promise.resolve(url.includes('/exchanges') ? { fills: [], errors: {}, at: '' } : { fills: [fill], orders: [] }) })));
+      const fixture = TestBed.createComponent(TradesView);
+      fixture.componentRef.setInput('live', true);
+      fixture.componentRef.setInput('snapshots', new Map([['Miami (FL) win', { symbol: 'Miami (FL) win', exchanges: [
+        { exchange: 'Polymarket', bid: '0.50', bid_quantity: '10', ask: '0.52', ask_quantity: '10', timestamp: '' }] }]]));
+      fixture.detectChanges();
+      showAll(fixture.nativeElement as HTMLElement);
+      await fixture.whenStable();
+      await new Promise((r) => setTimeout(r));
+      fixture.detectChanges();
+      const cell = [...(fixture.nativeElement as HTMLElement).querySelectorAll('tbody td')].find((td) => td.textContent!.includes('open'))!;
+      expect(cell.textContent).toContain('0.12'); // sold 3 at 56¢ on Polymarket, 52¢ to buy back now
+      expect(cell.getAttribute('title')).toContain('Polymarket short 3 YES: ask now 52¢');
+    });
+
+    it('shows why Kalshi refused it', async () => {
+      const fill = shortTrade();
+      const { fixture, el, button } = await show(fill, { fill, order: { status: 'refused', message: 'Kalshi refused it: HTTP 400 insufficient_balance' } });
+      vi.stubGlobal('confirm', vi.fn(() => true));
+      button('Hedge on Kalshi at market')!.click();
+      await new Promise((r) => setTimeout(r));
+      fixture.detectChanges();
+      expect(el.querySelector('tr.missing [role=alert]')!.textContent).toContain('insufficient_balance');
+    });
+  });
   it('lists a hedge done by hand under its trade, and offers an outside fill as the hedge of the trade missing one', async () => {
     const base = {
       order_id: 9, live: true, symbol: 'Miami (FL) win', book: 'Kalshi-Polymarket', side: 'buy', price: -0.12,

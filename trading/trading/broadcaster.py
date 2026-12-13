@@ -104,6 +104,10 @@ class GameBroadcaster(Listings, RestingOrders, AutoExecution, OrderFlow, QuoteBr
         # Games that finished in the last day: (when, the game, its final score), newest first
         self.expired: list[tuple[float, compare.Matchup, dict | None]] = []
         self.finished_tickers: set[str] = set()  # Kalshi markets seen finished: not streamed again
+        # For marking open positions (OrderFlow.position_marks): the last bid and ask of markets
+        # taken off show, and finished markets' results (what a YES paid) for live open positions
+        self.last_quotes: dict[str, dict[str, dict]] = {}
+        self.results: dict[str, float] = {}
         self._listing: dict[str, asyncio.Lock] = {}  # a lock per game being listed (see list_pairs)
         self._listings = asyncio.Semaphore(LISTINGS_AT_ONCE)
         self._list_client: httpx.AsyncClient | None = None  # keep_listings's, for lists listed again in the background
@@ -371,6 +375,9 @@ class GameBroadcaster(Listings, RestingOrders, AutoExecution, OrderFlow, QuoteBr
         handle = self._scheduled.pop(symbol, None)
         if handle:
             handle.cancel()
+        if snapshot := self.latest.get(symbol):  # its last prices, to mark open positions in it
+            self.last_quotes[symbol] = {platform: {"bid": q["bid"], "ask": q["ask"]}
+                                        for platform, q in paper_trading.platform_quotes(snapshot).items()}
         for prices in (self.latest, self.sent, self._last_sent, self.books):
             prices.pop(symbol, None)
         self.crosses.forget(symbol)
