@@ -198,7 +198,7 @@ class RestingOrders:
             order_id = order_store.order_ids(1)[0]
             side = "sell" if kalshi_action == "sell" else "buy"  # the K − P spread: selling it sells Kalshi
             order = self.paper.place(symbol, auto_trader.BOOK, side, round(quote.kalshi_price - price, 4), shares, order_id,
-                                     live=quote.live, ticker=ticker, auto=True)
+                                     live=quote.live, ticker=ticker, auto=True, whole=False)  # Polymarket fills fractions
             fill = self.paper.rest_fill(order, quote.action, price, kalshi_price, shares, self.fee_rates(symbol), hedged,
                                         quote.order_id if quote.live else None, self.depth(symbol, 1))
             order_store.save([order], [fill], self.instruments())

@@ -376,8 +376,9 @@ class Order:
         return round(min(left, self.clip - done), 6)
 
 
-def check(book: str, side: str, price: float, quantity: float, clip: float | None = None) -> None:
-    """Raise ValueError if an order couldn't be placed."""
+def check(book: str, side: str, price: float, quantity: float, clip: float | None = None, whole: bool = True) -> None:
+    """Raise ValueError if an order couldn't be placed. `whole`: the quantity must be whole contracts
+    (an order sent); not for one recording what an exchange filled, which can be a fraction (2.14)."""
     if book not in BOOKS:
         raise ValueError(f"book must be one of {', '.join(BOOKS)}")
     if side not in SIDES:
@@ -386,7 +387,7 @@ def check(book: str, side: str, price: float, quantity: float, clip: float | Non
         raise ValueError("price must be between -1 and 1 dollars")
     if quantity <= 0:
         raise ValueError("quantity must be above 0")
-    if quantity != int(quantity):
+    if whole and quantity != int(quantity):
         raise ValueError("quantity must be a whole number of contracts")
     if clip is not None and not 0 < clip <= quantity:
         raise ValueError("clip must be above 0 and at most the quantity")
@@ -412,11 +413,11 @@ class PaperTrader:
 
     def place(self, symbol: str, book: str, side: str, price: float, quantity: float, order_id: int | None = None,
               live: bool = False, ticker: str | None = None, arrival: float | None = None,
-              clip: float | None = None, auto: bool = False, delay_ms: int | None = None) -> Order:
+              clip: float | None = None, auto: bool = False, delay_ms: int | None = None, whole: bool = True) -> Order:
         """A new open order, numbered `order_id` (see order_store.order_ids) or else the next
         number this trader counts itself. With `clip`, a reload order (see Order.clip)."""
         clip = None if clip is None or clip >= quantity else clip
-        check(book, side, price, quantity, clip)
+        check(book, side, price, quantity, clip, whole)
         order = Order(order_id if order_id is not None else next(self._ids), symbol, book, side, round(price, 4), quantity,
                       live=live, ticker=ticker, arrival=None if arrival is None else round(arrival, 4), clip=clip, auto=auto,
                       delay_ms=None if live else delay_ms)

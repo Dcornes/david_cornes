@@ -333,6 +333,16 @@ def test_the_auto_trader_rests_on_polymarket_and_hedges_a_fill_on_kalshi(source)
     assert source.rester.hedging == 0 and source.auto.on
 
 
+def test_a_fill_of_a_fraction_of_a_contract_is_recorded(source) -> None:
+    source.latest["Cowboys win"] = snapshot(0.50, 0.51, 0.45, 0.55)
+    quote = resting.Quote("Cowboys win", "sell", 0.55, 3, 0.51, False, state="resting", order_id="paper-1")
+    source.rest_filled(quote, 2.14, 0.55)  # Polymarket fills fractions of a contract
+    fill = source.paper.fills[-1]
+    assert fill["quantity"] == 2.14 and [l["quantity"] for l in fill["legs"]] == [2.14, 2.14]
+    assert source.paper.orders[-1].quantity == 2.14
+    with pytest.raises(ValueError, match="whole number"):  # an order sent still must be whole contracts
+        source.paper.place("Cowboys win", auto_trader.BOOK, "buy", 0.0, 2.5)
+
 def test_a_paper_hedge_past_the_worst_price_stops_the_auto_trader(source) -> None:
     source.auto_go("Cowboys win", snapshot(0.50, 0.51, 0.45, 0.55))
     filled = snapshot(0.43, 0.44, 0.45, 0.46)  # Kalshi fell to 0.43: below the 0.44 last try (0.48 worst hedge, two 2¢ steps)
