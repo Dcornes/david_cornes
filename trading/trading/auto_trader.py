@@ -191,7 +191,9 @@ MAX_GUARD_CENTS = 50.0
 
 
 class Moves:
-    """Each contract's recent mids on each platform, for fast_market."""
+    """Each contract's recent mids on each platform, for fast_market. Only changes are kept (each
+    price update used to be, and the check went through all 10 s of them on every update: hundreds a
+    second at a busy kickoff, which held the event loop up for seconds)."""
 
     def __init__(self) -> None:
         self.mids: dict[tuple[str, str], deque] = {}
@@ -203,16 +205,27 @@ class Moves:
                 bid, ask = float(quote["bid"]), float(quote["ask"])
             except (KeyError, TypeError, ValueError):
                 continue
+            mid = (bid + ask) / 2
             recent = self.mids.setdefault((snapshot["symbol"], quote["exchange"]), deque())
-            recent.append((now, (bid + ask) / 2))
-            while recent and now - recent[0][0] > MAX_FAST_SECONDS:
+            if not recent or recent[-1][1] != mid:
+                recent.append((now, mid))
+            # keep the newest older than the window too: the mid in effect as the window starts
+            while len(recent) > 1 and now - recent[1][0] > MAX_FAST_SECONDS:
                 recent.popleft()
 
     def swing(self, symbol: str, platform: str, seconds: float, now: float | None = None) -> float:
-        """How far its mid ranged over the last `seconds` (dollars)."""
+        """How far its mid ranged over the last `seconds` (dollars): the mids set in that time, and
+        the one in effect as it began."""
         now = time.monotonic() if now is None else now
-        mids = [mid for at, mid in self.mids.get((symbol, platform), ()) if now - at <= seconds]
-        return round(max(mids) - min(mids), 4) if mids else 0.0
+        recent = self.mids.get((symbol, platform))
+        if not recent:
+            return 0.0
+        low = high = recent[-1][1]
+        for at, mid in reversed(recent):
+            low, high = min(low, mid), max(high, mid)
+            if now - at > seconds:
+                break  # in effect as the window began: nothing older counts
+        return round(high - low, 4)
 
 
 def too_risky(options: "Options", moves: Moves, symbol: str, past: float, platforms=("Kalshi", "Polymarket"),

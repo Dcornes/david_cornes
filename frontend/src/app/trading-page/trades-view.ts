@@ -5,6 +5,12 @@ import { MarketSnapshot } from '../shared/markets/market-stream';
 import { dayKey, execution, Execution, inDays, presetDays } from './analytics-stats';
 import { asked, filled, hedgeOf, waiting } from './trade-legs';
 import { Expansion } from './expansion';
+
+/**
+ * The Trades tab's open rows: collapsed at first, and kept outside the component so they're as left
+ * after switching to another tab and back (Expand all / Collapse all is also kept across reloads).
+ */
+export const TRADES_EXPANSION = new Expansion<string>(false, 'trades-expanded');
 import { TradeReplay } from './trade-replay';
 import { markFill, quoteOf } from './trading-stats';
 
@@ -520,7 +526,7 @@ export class TradesView implements OnInit {
   }
   protected readonly onlyUnhedged = signal(false);
   /** Which trades show their legs (Expand all / Collapse all, or one at a time). */
-  protected readonly expand = new Expansion<string>();
+  protected readonly expand = TRADES_EXPANSION;
   /** The Record hedge form open now (one at a time), and its state. */
   protected readonly form = signal<HedgeForm | null>(null);
   protected readonly saving = signal(false);

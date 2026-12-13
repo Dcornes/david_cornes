@@ -300,10 +300,22 @@ def test_a_fast_market_isnt_traded_with_a_limit_set() -> None:
     assert auto_trader.too_risky(options, moves, "Pacers win", 0.0, now=100.0) is None
     moves.record(snap(0.59, 0.60), now=100.5)  # swept 8¢ in half a second
     assert "Kalshi moved 8¢" in auto_trader.too_risky(options, moves, "Pacers win", 0.0, now=101.0)
-    moves.record(snap(0.69, 0.70), now=103.0)  # settled: the dip has left the window
-    assert auto_trader.too_risky(options, moves, "Pacers win", 0.0, now=103.0) is None
+    moves.record(snap(0.69, 0.70), now=101.0)
+    for now in (101.5, 102.0, 102.5, 103.0, 103.5):  # settled: the dip has left the window
+        moves.record(snap(0.69, 0.70), now=now)
+    assert auto_trader.too_risky(options, moves, "Pacers win", 0.0, now=103.5) is None
     wider = auto_trader.Options(fast_move_cents=3, fast_seconds=5)  # a longer window still sees it
-    assert "Kalshi moved" in auto_trader.too_risky(wider, moves, "Pacers win", 0.0, now=103.0)
+    assert "Kalshi moved" in auto_trader.too_risky(wider, moves, "Pacers win", 0.0, now=103.5)
+    assert len(moves.mids[("Pacers win", "Kalshi")]) == 3  # only the changes are kept
+
+
+def test_a_jump_right_after_a_quiet_spell_is_a_fast_market() -> None:
+    options = auto_trader.Options(fast_move_cents=3, fast_seconds=2)
+    moves = auto_trader.Moves()
+    snap = lambda bid: {"symbol": "s", "exchanges": [{"exchange": "Kalshi", "bid": str(bid), "ask": str(bid + 0.01)}]}
+    moves.record(snap(0.40), now=100.0)  # quiet for 20 s
+    moves.record(snap(0.48), now=120.0)  # then jumps
+    assert "Kalshi moved 8¢" in auto_trader.too_risky(options, moves, "s", 0.0, now=120.5)
 
 
 def test_a_book_far_past_the_threshold_is_skipped_only_with_a_cap_set() -> None:

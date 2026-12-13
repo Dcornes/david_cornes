@@ -160,6 +160,9 @@ def stack_path(frame, depth: int = 4) -> str:
     return " > ".join(parts) or "(no app code on the stack)"
 
 
+SAMPLE_SECONDS = 0.05  # how often every thread is sampled while the loop is stalled
+
+
 class StallWatch:
     """Watches an asyncio loop's heartbeat from a thread of its own. When a beat is late by more
     than STALL_MS, it samples the loop thread's stack (what's running instead of the loop) and,
@@ -171,6 +174,10 @@ class StallWatch:
         self.loop_thread: int | None = None
         self.paths: dict[str, dict] = {}
         self.recent: deque[dict] = deque(maxlen=50)
+        # while the loop is stalled, every thread's stack every SAMPLE_SECONDS: "thread: path" -> samples.
+        # A loop stuck in select or socket reads is waiting for the GIL, so what the other threads run
+        # then is what's holding it up.
+        self.threads: dict[str, int] = {}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -192,6 +199,7 @@ class StallWatch:
     def _watch(self) -> None:
         sampled: str | None = None
         stalled_since: float | None = None
+        last_sample = 0.0
         while not self._stop.wait(0.01):
             now = time.perf_counter()
             late_ms = (now - self.beat - BEAT_SECONDS) * 1000
@@ -200,10 +208,25 @@ class StallWatch:
                     stalled_since = self.beat
                     frame = sys._current_frames().get(self.loop_thread)  # the loop thread, stuck
                     sampled = stack_path(frame) if frame is not None else "(loop thread not found)"
+                    last_sample = now
+                elif now - last_sample >= SAMPLE_SECONDS:
+                    last_sample = now
+                    self.sample_threads()
             elif stalled_since is not None:
                 ms = (self.beat - stalled_since - BEAT_SECONDS) * 1000
                 self.note(sampled or "(unknown)", max(ms, self.stall_ms))
                 stalled_since, sampled = None, None
+
+    def sample_threads(self) -> None:
+        names = {t.ident: t.name for t in threading.enumerate()}
+        me = threading.get_ident()
+        for ident, frame in sys._current_frames().items():
+            if ident == me:
+                continue
+            name = "event loop" if ident == self.loop_thread else names.get(ident, str(ident))
+            key = f"{name}: {stack_path(frame, depth=6)}"
+            with _lock:
+                self.threads[key] = self.threads.get(key, 0) + 1
 
     def note(self, path: str, ms: float) -> None:
         record("loop_stall", ms)
@@ -219,7 +242,9 @@ class StallWatch:
             paths = sorted(self.paths.values(), key=lambda e: e["total_ms"], reverse=True)[:20]
             return {"stall_ms": self.stall_ms,
                     "paths": [{**e, "total_ms": round(e["total_ms"], 1), "worst_ms": round(e["worst_ms"], 1)} for e in paths],
-                    "recent": list(self.recent)[:20]}
+                    "recent": list(self.recent)[:20],
+                    "threads": [{"where": k, "samples": n} for k, n in
+                                sorted(self.threads.items(), key=lambda kv: kv[1], reverse=True)[:25]]}
 
 
 WATCH = StallWatch()

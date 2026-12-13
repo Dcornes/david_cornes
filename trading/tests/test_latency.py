@@ -86,3 +86,16 @@ def test_each_mode_shows_its_own_order_steps_and_the_whole_servers():
     assert set(paper) == {"tick", "check"} and paper["check"]["worst"] == 0.3
     assert set(live) == {"tick", "check", "sign:Kalshi"} and live["check"]["worst"] == 0.5
     assert {"paper/check", "live/check"} <= set(latency.snapshot()["metrics"])
+
+
+def test_stall_watch_samples_every_thread_while_stalled():
+    import threading
+    from trading import latency
+    watch = latency.StallWatch()
+    stop = threading.Event()
+    worker = threading.Thread(target=stop.wait, name="busy-helper", daemon=True)
+    worker.start()
+    watch.sample_threads()
+    stop.set()
+    assert any(k.startswith("busy-helper: ") for k in watch.threads)
+    assert "threads" in watch.summary()

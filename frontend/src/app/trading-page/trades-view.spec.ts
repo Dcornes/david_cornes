@@ -1,10 +1,24 @@
 import { TestBed } from '@angular/core/testing';
 import { vi } from 'vitest';
 import { PaperFill, PaperOrder } from '../predictions-page/paper';
-import { TradesView } from './trades-view';
+import { Expansion } from './expansion';
+import { TRADES_EXPANSION, TradesView } from './trades-view';
 
 describe('the trades table', () => {
   afterEach(() => vi.unstubAllGlobals());
+  // the tests below start with every trade open; the tab itself starts collapsed (see the last test)
+  beforeEach(() => TRADES_EXPANSION.expandAll());
+  afterEach(() => localStorage.removeItem('trades-expanded'));
+
+  it('starts collapsed, and keeps the last Expand all / Collapse all', () => {
+    localStorage.removeItem('trades-expanded');
+    const first = new Expansion<string>(false, 'trades-expanded');
+    expect(first.collapsed()).toBe(true);
+    first.expandAll();
+    expect(new Expansion<string>(false, 'trades-expanded').expanded()).toBe(true);
+    expect(TRADES_EXPANSION).toBeInstanceOf(Expansion); // one for the tab, outliving it between tab switches
+  });
+
 
   it('shows unfilled orders, legs that filled nothing, and a market hedge as its own row', async () => {
     const hedged = {
