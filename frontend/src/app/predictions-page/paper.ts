@@ -133,6 +133,10 @@ export interface TradingOptions {
   /** A second band of mids to skip, the same way. */
   skip_mid2_from_cents?: number | null;
   skip_mid2_to_cents?: number | null;
+  /** Each instrument group's kinds of market switched off (keys of market_types[group]); missing: all on. */
+  off_types?: Record<string, string[]>;
+  /** Each sports group's kinds of market, [key, name], for the dropdown on its name (sent by the server). */
+  market_types?: Record<string, [string, string][]>;
 }
 
 /** A resting order on Polymarket (the shown team's terms) and the Kalshi price it was priced against. */

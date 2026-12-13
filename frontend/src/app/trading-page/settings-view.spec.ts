@@ -50,7 +50,7 @@ describe('SettingsView', () => {
       order_type: 'ioc', rest_edge_cents: 3, worst_hedge_cents: 2, unhedged_cap: 0, rest_markets: 3, min_rest_ms: 2000, settle_stop_seconds: 60, market_hedge: false, market_hedge_cents: null,
       instrument_groups: null, rest_hold_cents: null, hedge_step_cents: 2, group_options: {},
       min_bid_cents: null, max_ask_cents: null, skip_mid_from_cents: null, skip_mid_to_cents: null,
-      skip_mid2_from_cents: null, skip_mid2_to_cents: null });
+      skip_mid2_from_cents: null, skip_mid2_to_cents: null, off_types: {} });
     expect(emitted).toEqual([state]);
   });
 
@@ -206,5 +206,27 @@ describe('SettingsView', () => {
     set('Market hedge, BTC 15m', 'off');
     await submit(fixture);
     expect(JSON.parse(fetchMock.mock.calls[0][1].body).group_options).toEqual({ btc_15m: { rest_edge_cents: 12, rest_hold_cents: null, market_hedge: false } });
+  });
+
+  it("switches a group's kinds of market off from the dropdown on its name, and saves the rest as they were", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({ orders: [], fills: [] }) });
+    vi.stubGlobal('fetch', fetchMock);
+    const market_types: Record<string, [string, string][]> = {
+      football: [['winner', 'Game winners'], ['spreads', 'Spreads'], ['KXNFLTD', 'Player TDs']],
+      hockey: [['winner', 'Game winners']],
+    };
+    const fixture = render({ ...options, market_types, off_types: { football: ['spreads'] }, group_options: { football: { rest_edge_cents: 14 } } });
+    const el = fixture.nativeElement as HTMLElement;
+    const menus = el.querySelectorAll('details.kinds');
+    expect(menus.length).toBe(1); // hockey has one kind: no dropdown
+    expect(menus[0].querySelector('summary')!.textContent).toContain('2/3');
+    const boxes = [...menus[0].querySelectorAll('input[type=checkbox]')] as HTMLInputElement[];
+    expect(boxes.map((b) => b.checked)).toEqual([true, false, true]);
+    boxes[2].checked = false;
+    boxes[2].dispatchEvent(new Event('change'));
+    await submit(fixture);
+    const sent = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(sent.off_types).toEqual({ football: ['spreads', 'KXNFLTD'] });
+    expect(sent.group_options).toEqual({ football: { rest_edge_cents: 14 } });
   });
 });

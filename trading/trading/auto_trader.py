@@ -36,6 +36,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 
 from app import db
+from prediction_markets import extras
 from trading import paper_trading
 
 log = logging.getLogger(__name__)
@@ -364,7 +365,7 @@ def load() -> tuple[Settings | None, dict[str, dict[str, Tally]]]:
 REST_COLUMNS = ("order_type", "rest_edge_cents", "worst_hedge_cents", "unhedged_cap", "rest_markets", "min_rest_ms",
                 "settle_stop_seconds", "market_hedge", "market_hedge_cents", "instrument_groups", "rest_hold_cents",
                 "hedge_step_cents", "group_options", "min_bid_cents", "max_ask_cents",
-                "skip_mid_from_cents", "skip_mid_to_cents", "skip_mid2_from_cents", "skip_mid2_to_cents")
+                "skip_mid_from_cents", "skip_mid_to_cents", "skip_mid2_from_cents", "skip_mid2_to_cents", "off_types")
 LOAD_OPTIONS = f"""
     SELECT paper_delay_on, paper_delay_ms, live_cushion_cents, fast_move_cents, fast_seconds, max_past_cents,
            {", ".join(REST_COLUMNS)}
@@ -428,10 +429,44 @@ def instrument_group(market: dict) -> str | None:
     return None
 
 
+def _types() -> dict[str, list[tuple[str, str]]]:
+    """Each sports group's kinds of market, (key, name), as the settings tab's dropdown lists them:
+    game winners, spreads, totals and each player prop (by its Kalshi series), or soccer's leagues."""
+    games = [("winner", "Game winners"), ("spreads", "Spreads"), ("totals", "Totals")]
+
+    def props(league: str) -> list[tuple[str, str]]:
+        return [(series, f"Player {label}") for series, (_, label) in extras.SERIES[league].items()
+                if label not in ("spread", "total")]
+    return {"football": games + props("NFL"), "basketball": games + props("NBA"),
+            "hockey": [("winner", "Game winners")], "tennis": [("winner", "Match winners")],
+            "soccer": [(series, name) for series, (_, name) in extras.SOCCER_LEAGUES.items()]}
+
+
+MARKET_TYPES = _types()
+
+
+def market_type(market: dict) -> str | None:
+    """A market's kind within its group (a key of MARKET_TYPES[group]): "winner", "spreads", "totals",
+    or its Kalshi series (a player prop's, a soccer league's). None for Bitcoin's (one kind a group)."""
+    kind = market.get("kind") or ""
+    if kind == "Winner":
+        return "winner"
+    if kind in ("Spreads", "Totals"):
+        return kind.lower()
+    if (market.get("group") or "") == extras.BTC_GROUP:
+        return None
+    series = (market.get("kalshi_ticker") or "").split("-")[0]
+    return series or None
+
+
 def tradeable_in(options: "Options", market: dict) -> bool:
-    """Whether the auto trader may pick a market: its instrument group is on (every market of a game in
-    it: winner, spreads, totals, player props)."""
-    return instrument_group(market) in options.instrument_groups
+    """Whether the auto trader may pick a market: its instrument group is on, and its kind of market
+    in that group isn't switched off (off_types: the dropdown on the group's name)."""
+    group = instrument_group(market)
+    if group not in options.instrument_groups:
+        return False
+    off = (options.off_types or {}).get(group)
+    return not off or market_type(market) not in off
 
 
 @dataclass
@@ -456,7 +491,8 @@ class Options:
       cancelled if it may still be working, then sent again at market for what's missing
       (live_orders.hedge_at_market), no worse than market_hedge_cents past the price seen for that
       leg (None: no cap);
-    - the instrument groups it's active in (INSTRUMENT_GROUPS): it trades only markets in them;
+    - the instrument groups it's active in (INSTRUMENT_GROUPS): it trades only markets in them, and in
+      each only the kinds of market not switched off (off_types: group -> MARKET_TYPES keys left out);
     - the resting hold: a resting order stays put until Kalshi moves more than rest_hold_cents from
       the price it was priced against (trading/resting.py). None: off, kept fair on every move;
     - the hedge step: a resting order's hedge on Kalshi is tried at its worst-hedge limit, then
@@ -496,6 +532,7 @@ class Options:
     skip_mid_to_cents: float | None = None
     skip_mid2_from_cents: float | None = None
     skip_mid2_to_cents: float | None = None
+    off_types: dict[str, list[str]] = field(default_factory=dict)  # group -> kinds of market left out (MARKET_TYPES)
 
     def delay(self, live: bool) -> int:
         """Milliseconds to hold a new order back: none for a live one, or with paper latency off."""
@@ -507,7 +544,7 @@ def check_options(paper_delay_on: bool, paper_delay_ms, cushion_cents, fast_move
                   rest_markets=3, min_rest_ms=2000, settle_stop_seconds=60, market_hedge=False,
                   market_hedge_cents=None, instrument_groups=None, rest_hold_cents=None, hedge_step_cents=2.0,
                   group_options=None, min_bid_cents=None, max_ask_cents=None, skip_mid_from_cents=None,
-                  skip_mid_to_cents=None, skip_mid2_from_cents=None, skip_mid2_to_cents=None) -> Options:
+                  skip_mid_to_cents=None, skip_mid2_from_cents=None, skip_mid2_to_cents=None, off_types=None) -> Options:
     """Options, checked (raises ValueError). `group_options`: each group's own values (see for_group),
     each checked as the settings that group's markets would trade under."""
     from trading import live_orders
@@ -565,6 +602,16 @@ def check_options(paper_delay_on: bool, paper_delay_ms, cushion_cents, fast_move
                       min_bid_cents=cents(min_bid_cents), max_ask_cents=cents(max_ask_cents),
                       skip_mid_from_cents=cents(skip_mid_from_cents), skip_mid_to_cents=cents(skip_mid_to_cents),
                       skip_mid2_from_cents=cents(skip_mid2_from_cents), skip_mid2_to_cents=cents(skip_mid2_to_cents))
+    off: dict[str, list[str]] = {}
+    for group, keys in (off_types or {}).items():
+        if group not in MARKET_TYPES:
+            raise ValueError(f"{INSTRUMENT_GROUPS.get(group, group)} has no kinds of market to switch off")
+        known = [k for k, _ in MARKET_TYPES[group]]
+        if not isinstance(keys, (list, tuple)) or (unknown := [k for k in keys if k not in known]):
+            raise ValueError(f"{INSTRUMENT_GROUPS[group]}: unknown kinds of market: {', '.join(map(str, unknown if isinstance(keys, (list, tuple)) else [keys]))}")
+        if keys:
+            off[group] = [k for k in known if k in keys]  # in order, once each
+    options.off_types = {g: off[g] for g in MARKET_TYPES if g in off}
     checked: dict[str, dict] = {}
     for group, values in (group_options or {}).items():
         if group not in INSTRUMENT_GROUPS:
@@ -575,7 +622,7 @@ def check_options(paper_delay_on: bool, paper_delay_ms, cushion_cents, fast_move
             raise ValueError(f"these can't be set per group: {', '.join(map(str, unknown))}")
         if not values:
             continue
-        mine = {k: v for k, v in asdict(options).items() if k != "group_options"} | values
+        mine = {k: v for k, v in asdict(options).items() if k not in ("group_options", "off_types")} | values
         try:
             merged = check_options(**mine)
         except ValueError as error:
@@ -617,14 +664,18 @@ def load_options() -> Options:
                    # each group's own values, as saved (checked when saved); a group or key no longer known is left out
                    {g: {k: v for k, v in values.items() if k in GROUP_KEYS}
                     for g, values in (row[18] or {}).items() if g in INSTRUMENT_GROUPS and isinstance(values, dict)},
-                   number(row[19]), number(row[20]), number(row[21]), number(row[22]), number(row[23]), number(row[24]))
+                   number(row[19]), number(row[20]), number(row[21]), number(row[22]), number(row[23]), number(row[24]),
+                   # each group's kinds of market switched off, as saved; a kind no longer known is left out
+                   {g: [k for k, _ in MARKET_TYPES[g] if k in keys] for g, keys in (row[25] or {}).items()
+                    if g in MARKET_TYPES and isinstance(keys, list)})
 
 
 def save_options(options: Options) -> None:
     if stored():
         with db.pooled_connection() as connection:
             from psycopg.types.json import Jsonb
-            connection.execute(SAVE_OPTIONS, asdict(options) | {"group_options": Jsonb(options.group_options)})
+            connection.execute(SAVE_OPTIONS, asdict(options) | {"group_options": Jsonb(options.group_options),
+                                                                "off_types": Jsonb(options.off_types)})
 
 
 def save(settings: Settings) -> None:

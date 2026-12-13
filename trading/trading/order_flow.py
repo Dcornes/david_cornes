@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 import httpx
 from prediction_markets import compare, kalshi
 
-from trading import book_tape, common, kalshi_hedge, latency, live_orders, order_sender, order_store, paper_trading, polymarket_us
+from trading import auto_trader, book_tape, common, kalshi_hedge, latency, live_orders, order_sender, order_store, paper_trading, polymarket_us
 from trading.common import describe, MATCH_DEPTH
 
 log = logging.getLogger(__name__)
@@ -137,7 +137,9 @@ class OrderFlow:
                                      "resting": self.rester.state(),
                                      "halted": dict(self.halted),  # platforms down now: why
                                      "options": dataclasses.asdict(self.options)
-                                     | {"cushion_default": live_orders.default_cushion_cents()},
+                                     | {"cushion_default": live_orders.default_cushion_cents(),
+                                        # each group's kinds of market, for the dropdown on its name
+                                        "market_types": auto_trader.MARKET_TYPES},
                                      "marks": self.position_marks()}
 
     def position_marks(self) -> dict[str, dict]:

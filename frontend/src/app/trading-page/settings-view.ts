@@ -59,7 +59,7 @@ export function groupName(id: string | null | undefined): string {
                 </label>
               }
             </div>
-            <span class="muted">The auto trader trades only markets in the groups ticked (its resting orders too), every market of their games: winner, spreads, totals and player props. Unticking a group pulls its resting orders.</span>
+            <span class="muted">The auto trader trades only markets in the groups ticked (its resting orders too), every market of their games: winner, spreads, totals and player props (pick which kinds with the dropdown on a group's name in the table). Unticking a group pulls its resting orders.</span>
             @if (o.instrument_groups && o.instrument_groups.length === 0) {
               <span class="error">No group is on: the auto trader has no markets to trade.</span>
             }
@@ -67,7 +67,24 @@ export function groupName(id: string | null | undefined): string {
           <table class="settings">
             <colgroup><col class="label-col" /><col class="value-col" />@for (g of groups; track g.id) {<col class="group-col" />}<col /></colgroup>
             <thead><tr><th scope="col">Setting</th><th scope="col" title="The value for every group that has none of its own">All groups</th>
-              @for (g of groups; track g.id) { <th scope="col" class="group" [title]="g.name + ': its own value (empty: the value for all groups)'">{{ g.short }}</th> }
+              @for (g of groups; track g.id) {
+                @let kinds = typesOf(o, g.id);
+                <th scope="col" class="group" [class.changed]="typesChanged(g.id)" [title]="g.name + ': its own value (empty: the value for all groups)'">
+                  @if (kinds.length > 1) {
+                    @let off = offCount(o, g.id);
+                    <details class="kinds">
+                      <summary [attr.aria-label]="'Kinds of market ' + g.name + ' trades' + (off ? ': ' + off + ' off' : '')">{{ g.short }}@if (off) {<span class="off-count">{{ kinds.length - off }}/{{ kinds.length }}</span>}</summary>
+                      <div class="kinds-menu" role="group" [attr.aria-label]="'Kinds of market ' + g.name + ' trades'">
+                        @for (k of kinds; track k[0]) {
+                          <label><input #kindBox type="checkbox" [checked]="typeOn(o, g.id, k[0])" [disabled]="saving()"
+                                        (change)="setType(o, g.id, k[0], kindBox.checked)" /> {{ k[1] }}</label>
+                        }
+                        <span class="muted small">Unticked kinds aren't traded (their resting orders are pulled). Save to apply.</span>
+                      </div>
+                    </details>
+                  } @else { {{ g.short }} }
+                </th>
+              }
               <th scope="col">What it does</th></tr></thead>
 
             <ng-template #perGroup let-key="key" let-label="label">
@@ -332,7 +349,17 @@ export function groupName(id: string | null | undefined): string {
   styles: `
     .settings-tab { display: grid; gap: 1rem; padding: 0.5rem 0; }
     .group-col { width: 5.5rem; }
-    table.settings th.group { font-size: 0.72rem; text-align: center; }
+    table.settings th.group { font-size: 0.72rem; text-align: center; position: relative; }
+    table.settings th.group.changed summary { color: var(--accent); }
+    .kinds summary { cursor: pointer; list-style: none; display: inline-flex; align-items: center; gap: 0.2rem; }
+    .kinds summary::-webkit-details-marker { display: none; }
+    .kinds summary::after { content: '▾'; color: var(--muted); }
+    .kinds .off-count { font-size: 0.65rem; color: var(--warn); font-weight: 600; }
+    .kinds-menu { position: absolute; z-index: 5; top: 100%; left: 50%; transform: translateX(-50%); min-width: 11rem;
+                  display: grid; gap: 0.2rem; padding: 0.5rem 0.6rem; text-align: left; font-weight: 400; font-size: 0.78rem;
+                  background: var(--surface); border: 1px solid var(--outline); border-radius: 6px; white-space: nowrap; }
+    .kinds-menu label { display: flex; align-items: center; gap: 0.35rem; cursor: pointer; }
+    .kinds-menu .small { white-space: normal; font-size: 0.7rem; }
     table.settings td.group { text-align: center; padding: 0.3rem 0.25rem; }
     table.settings td.group .num { width: 4.2rem; }
     table.settings td.group select { font: inherit; font-size: 0.75rem; max-width: 5.2rem; }
@@ -388,6 +415,40 @@ export class SettingsView {
   protected readonly maxHedgeCap = 98;
 
   protected readonly groups = INSTRUMENT_GROUPS;
+
+  /** A group's kinds of market, [key, name] (none for a group with one kind, like Bitcoin's). */
+  protected typesOf(o: TradingOptions, group: string): [string, string][] {
+    return o.market_types?.[group] ?? [];
+  }
+
+  protected typeOn(o: TradingOptions, group: string, key: string): boolean {
+    return !(o.off_types?.[group] ?? []).includes(key);
+  }
+
+  protected offCount(o: TradingOptions, group: string): number {
+    const known = new Set(this.typesOf(o, group).map((k) => k[0]));
+    return (o.off_types?.[group] ?? []).filter((k) => known.has(k)).length;
+  }
+
+  /** Switch one kind of market in a group on or off (saved with the rest). */
+  protected setType(o: TradingOptions, group: string, key: string, on: boolean): void {
+    const all = { ...(o.off_types ?? {}) };
+    const off = new Set(all[group] ?? []);
+    if (on) off.delete(key);
+    else off.add(key);
+    const ordered = this.typesOf(o, group).map((k) => k[0]).filter((k) => off.has(k));
+    if (ordered.length) all[group] = ordered;
+    else delete all[group];
+    this.edit({ off_types: all });
+  }
+
+  /** Whether a group's kinds of market differ from what's saved. */
+  protected typesChanged(group: string): boolean {
+    if (!this.isChanged('off_types')) return false;
+    const saved = this.options()?.off_types?.[group] ?? [];
+    const now = this.shown()?.off_types?.[group] ?? [];
+    return saved.join() !== now.join();
+  }
 
   /** Whether a group is on (never set: every group). */
   protected groupOn(o: TradingOptions, id: string): boolean {
@@ -539,6 +600,7 @@ export class SettingsView {
           min_bid_cents: next.min_bid_cents ?? null, max_ask_cents: next.max_ask_cents ?? null,
           skip_mid_from_cents: next.skip_mid_from_cents ?? null, skip_mid_to_cents: next.skip_mid_to_cents ?? null,
           skip_mid2_from_cents: next.skip_mid2_from_cents ?? null, skip_mid2_to_cents: next.skip_mid2_to_cents ?? null,
+          off_types: next.off_types ?? {},
         }),
       });
       if (response.ok) {

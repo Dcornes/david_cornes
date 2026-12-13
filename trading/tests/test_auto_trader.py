@@ -358,3 +358,24 @@ def test_live_checks_the_kalshi_shard_the_market_is_on(source, monkeypatch) -> N
 
     asyncio.run(run())
     assert source.sent and source.sent[0]["live"]  # its shard can pay now: it trades
+
+
+def test_a_groups_kinds_of_market_can_be_switched_off() -> None:
+    td = {"symbol": "HOU@WAS Croskey-Merritt TDs", "group": "KXNFLGAME-26DEC13HOUWAS", "kind": "Player props",
+          "kalshi_ticker": "KXNFLTD-26DEC13HOUWAS-WASJCM22-1"}
+    winner = {"symbol": "WAS win", "group": "KXNFLGAME-26DEC13HOUWAS", "kind": "Winner", "kalshi_ticker": "KXNFLGAME-26DEC13HOUWAS-WAS"}
+    spread = winner | {"kind": "Spreads", "kalshi_ticker": "KXNFLSPREAD-26DEC13HOUWAS-WAS3"}
+    btc = {"symbol": "BTC up 15m", "group": "BTC", "kind": "15 min · 2PM", "kalshi_ticker": "KXBTC15M-1"}
+    assert [auto_trader.market_type(m) for m in (td, winner, spread, btc)] == ["KXNFLTD", "winner", "spreads", None]
+    options = auto_trader.check_options(False, 0, None, off_types={"football": ["KXNFLTD", "winner", "KXNFLTD"]})
+    assert options.off_types == {"football": ["winner", "KXNFLTD"]}  # in the dropdown's order, once each
+    assert not auto_trader.tradeable_in(options, td) and not auto_trader.tradeable_in(options, winner)
+    assert auto_trader.tradeable_in(options, spread) and auto_trader.tradeable_in(options, btc)
+    assert ("KXNFLTD", "Player TDs") in auto_trader.MARKET_TYPES["football"]
+    with pytest.raises(ValueError, match="unknown kinds"):
+        auto_trader.check_options(False, 0, None, off_types={"football": ["KXNBAPTS"]})
+    with pytest.raises(ValueError, match="no kinds"):
+        auto_trader.check_options(False, 0, None, off_types={"btc_15m": ["x"]})
+    grouped = auto_trader.check_options(False, 0, None, group_options={"football": {"rest_edge_cents": 14.0}},
+                                        off_types={"football": ["KXNFLTD"]})
+    assert grouped.off_types == {"football": ["KXNFLTD"]} and grouped.group_options == {"football": {"rest_edge_cents": 14.0}}

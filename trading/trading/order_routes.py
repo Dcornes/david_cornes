@@ -233,6 +233,8 @@ class OptionsRequest(BaseModel):
     skip_mid_to_cents: float | None = None
     skip_mid2_from_cents: float | None = None  # a second band to skip
     skip_mid2_to_cents: float | None = None
+    # each instrument group's kinds of market switched off (auto_trader.MARKET_TYPES keys); None or {}: all on
+    off_types: dict[str, list[str]] | None = None
 
 
 @router.put("/trading/options")
@@ -251,7 +253,7 @@ async def set_trading_options(request: OptionsRequest) -> dict:
                                             request.rest_hold_cents, request.hedge_step_cents, request.group_options,
                                             request.min_bid_cents, request.max_ask_cents,
                                             request.skip_mid_from_cents, request.skip_mid_to_cents,
-                                            request.skip_mid2_from_cents, request.skip_mid2_to_cents)
+                                            request.skip_mid2_from_cents, request.skip_mid2_to_cents, request.off_types)
     except ValueError as error:
         raise HTTPException(422, str(error)) from error
     try:
