@@ -40,7 +40,13 @@ ALIASES = {"JAC": "jax", "LAR": "la", "LA": "lar", "GSW": "gs", "NOP": "no", "NY
 # so teams are also matched by their display code or school name, and named by school ("Mercer"),
 # as their nicknames repeat ("Bears", "Tigers").
 COLLEGE = {"cfb", "cbb"}
-SOCCER = {"epl", "ucl", "mls"}  # also matched by display code or name ("Fulham" is "Fulham FC")
+# Tennis: players, whose Polymarket US codes are made from their names ("marlan" is Martin Landaluce),
+# so they're matched by name, and named in full.
+TENNIS = {"atp", "wta"}
+SOCCER = {"epl", "lal", "ucl", "mls"}  # also matched by display code or name ("Fulham" is "Fulham FC")
+# Soccer clubs whose Kalshi code and name both differ from Polymarket US's ("Brighton" is "bha",
+# "Brighton & Hove Albion FC"), for soccer leagues only (other sports have their own BRIs).
+SOCCER_ALIASES = {"BRI": "bha"}
 MAX_PAGES = 10  # pages of 100 events read per league
 # (league, Kalshi code) -> Polymarket US's code, learned when a game matched by display code or
 # name, so the game's spreads match too (see codes).
@@ -93,6 +99,8 @@ class PolymarketUSGame:
 
 def codes(kalshi_code: str, sport: str | None = None) -> set[str]:
     found = {kalshi_code.lower(), ALIASES.get(kalshi_code, kalshi_code.lower())}
+    if sport in SOCCER and kalshi_code in SOCCER_ALIASES:
+        found.add(SOCCER_ALIASES[kalshi_code])
     learned = _learned.get((sport or "", kalshi_code))
     return found | {learned} if learned else found
 
@@ -110,7 +118,7 @@ def find_team(teams: list[dict], code: str, name: str | None, sport: str | None)
     for team in teams:
         if team_code(team) in codes(code, sport):
             return team
-    if sport not in COLLEGE | SOCCER:
+    if sport not in COLLEGE | SOCCER | TENNIS:
         return None
     for team in teams:
         if (team.get("displayAbbreviation") or "").upper() == code:
@@ -125,7 +133,7 @@ def team_code(team: dict | None) -> str | None:
 
 def is_winner_market(market: dict) -> bool:
     kind = str(market.get("sportsMarketType") or "")
-    return kind.endswith("full_game_winner") or kind == "SPORTS_MARKET_TYPE_MONEYLINE"
+    return kind.endswith("full_game_winner") or kind == "tennis_match_winner" or kind == "SPORTS_MARKET_TYPE_MONEYLINE"
 
 
 def event_day(event: dict) -> date | None:
@@ -160,7 +168,7 @@ def parse_game(event: dict, day: date, away: str, home: str, names: dict[str, st
             _learned[(sport or "", code)] = poly_codes[code]
 
     def name(code: str) -> str:
-        if sport in COLLEGE and found[code].get("name"):
+        if sport in COLLEGE | TENNIS and found[code].get("name"):
             return found[code]["name"]
         side = next((s for s in market.get("marketSides") or [] if team_code(s.get("team")) == poly_codes[code]), {})
         return side.get("description") or found[code].get("name") or code

@@ -211,7 +211,7 @@ def test_the_settings_tab_sets_checks_and_saves_its_options(monkeypatch) -> None
                        "rest_edge_cents": 3.0, "worst_hedge_cents": 2.0, "unhedged_cap": 0, "rest_markets": 3,
                        "min_rest_ms": 2000, "settle_stop_seconds": 60, "market_hedge": False,
                        "market_hedge_cents": None,
-                       "instrument_groups": ["football", "basketball", "soccer", "btc_daily", "btc_hourly", "btc_15m"],
+                       "instrument_groups": ["football", "basketball", "hockey", "tennis", "soccer", "btc_daily", "btc_hourly", "btc_15m"],
                        "rest_hold_cents": None, "hedge_step_cents": 2.0, "group_options": {},
                        "min_bid_cents": None, "max_ask_cents": None,
                        "skip_mid_from_cents": None, "skip_mid_to_cents": None,
@@ -227,8 +227,8 @@ def test_the_settings_tab_sets_checks_and_saves_its_options(monkeypatch) -> None
     assert bc.broadcaster.options.delay(live=False) == 400 and bc.broadcaster.options.delay(live=True) == 0
     for bad in ({"paper_delay_ms": 70_000}, {"cushion_cents": 11}, {"cushion_cents": -1}, {"order_type": "fok"},
                 {"rest_edge_cents": -1}, {"worst_hedge_cents": 51}, {"unhedged_cap": 1.5}, {"rest_markets": 0},
-                {"min_rest_ms": -5}, {"settle_stop_seconds": 4000}, {"instrument_groups": ["hockey"]}, {"rest_hold_cents": -1}, {"hedge_step_cents": -1},
-                {"group_options": {"hockey": {"rest_edge_cents": 5}}}, {"group_options": {"soccer": {"rest_markets": 2}}},
+                {"min_rest_ms": -5}, {"settle_stop_seconds": 4000}, {"instrument_groups": ["curling"]}, {"rest_hold_cents": -1}, {"hedge_step_cents": -1},
+                {"group_options": {"curling": {"rest_edge_cents": 5}}}, {"group_options": {"soccer": {"rest_markets": 2}}},
                 {"group_options": {"soccer": {"worst_hedge_cents": 60}}}, {"min_bid_cents": -1}, {"max_ask_cents": 101},
                 {"min_bid_cents": 80, "max_ask_cents": 20}, {"group_options": {"soccer": {"min_bid_cents": 90, "max_ask_cents": 10}}},
                 {"skip_mid_from_cents": 40}, {"skip_mid_from_cents": 60, "skip_mid_to_cents": 40}, {"skip_mid2_to_cents": 40}):

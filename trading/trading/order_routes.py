@@ -442,8 +442,7 @@ async def auto_trading() -> dict:
     paper_trader()
     markets = bc.broadcaster.tradeable()
     bc.broadcaster.auto_select(markets, trade=False)  # with the markets listed now
-    groups = set(bc.broadcaster.options.instrument_groups)
-    return bc.broadcaster.auto.state() | {"markets": [m for m in markets if auto_trader.instrument_group(m) in groups]}
+    return bc.broadcaster.auto.state() | {"markets": [m for m in markets if auto_trader.tradeable_in(bc.broadcaster.options, m)]}
 
 
 def down_message() -> str:

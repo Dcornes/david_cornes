@@ -27,6 +27,7 @@ describe('the trades table', () => {
     const fixture = TestBed.createComponent(TradesView);
     fixture.componentRef.setInput('live', true);
     fixture.detectChanges();
+    showAll(fixture.nativeElement as HTMLElement); // these trades are from past days
     await fixture.whenStable();
     await new Promise((r) => setTimeout(r));
     fixture.detectChanges();
@@ -80,6 +81,7 @@ describe('the trades table', () => {
     const fixture = TestBed.createComponent(TradesView);
     fixture.componentRef.setInput('live', true);
     fixture.detectChanges();
+    showAll(fixture.nativeElement as HTMLElement); // these trades are from past days
     await fixture.whenStable();
     await new Promise((r) => setTimeout(r));
     fixture.detectChanges();
@@ -119,6 +121,7 @@ describe('the trades table', () => {
     const fixture = TestBed.createComponent(TradesView);
     fixture.componentRef.setInput('live', true);
     fixture.detectChanges();
+    showAll(fixture.nativeElement as HTMLElement); // these trades are from past days
     await fixture.whenStable();
     await new Promise((r) => setTimeout(r));
     fixture.detectChanges();
@@ -149,6 +152,7 @@ describe('the trades table', () => {
     const fixture = TestBed.createComponent(TradesView);
     fixture.componentRef.setInput('live', true);
     fixture.detectChanges();
+    showAll(fixture.nativeElement as HTMLElement); // these trades are from past days
     await fixture.whenStable();
     await new Promise((r) => setTimeout(r));
     fixture.detectChanges();
@@ -157,4 +161,42 @@ describe('the trades table', () => {
     expect(cell.textContent!.replace(/\s+/g, ' ').trim()).toBe('50.0 → 60.0 (+10.00¢)'); // quoted against 50¢, hedged at 60¢
     expect(cell.title).toContain('the hedge bought at 60.0¢ (last limit 61.0¢)');
   });
+  it('shows today\'s trades to start with, and other days on asking', async () => {
+    const today = new Date();
+    const old = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 3, 12);
+    const at = (d: Date) => d.toISOString();
+    const trade = (id: string, when: Date) => ({
+      order_id: 1, trade_id: id, live: true, symbol: id + ' win', book: 'Kalshi-Polymarket', side: 'buy', price: 0.02, quantity: 1,
+      fees: 0, fees_known: true, gross_pnl: 0.01, net_pnl: 0.01, total_pnl: 0, at: at(when),
+      legs: [{ platform: 'Kalshi', action: 'buy', price: 0.4, fee: 0, status: 'filled', quantity: 1 },
+        { platform: 'Polymarket', action: 'sell', price: 0.42, fee: 0, status: 'filled', quantity: 1 }],
+    }) as unknown as PaperFill;
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({ fills: [trade('Old', old), trade('New', today)], orders: [] }) }));
+    const fixture = TestBed.createComponent(TradesView);
+    fixture.componentRef.setInput('live', true);
+    fixture.detectChanges();
+    await fixture.whenStable();
+    await new Promise((r) => setTimeout(r));
+    fixture.detectChanges();
+    const el = fixture.nativeElement as HTMLElement;
+    const markets = () => [...el.querySelectorAll('tr.summary th[scope=row]')].map((th) => th.textContent!.trim().split(' ')[0]);
+    expect(markets()).toEqual(['New']);
+    const press = (label: string) => ([...el.querySelectorAll('.range button')].find((b) => b.textContent!.trim() === label) as HTMLButtonElement).click();
+    press('7 days');
+    fixture.detectChanges();
+    expect(markets()).toEqual(['New', 'Old']);
+    const from = el.querySelector('.dates input') as HTMLInputElement;
+    from.value = at(old).slice(0, 10);
+    from.dispatchEvent(new Event('change'));
+    const to = el.querySelectorAll('.dates input')[1] as HTMLInputElement;
+    to.value = from.value;
+    to.dispatchEvent(new Event('change'));
+    fixture.detectChanges();
+    expect(markets()).toEqual(['Old']);
+  });
 });
+
+/** Show every day's trades (the tab starts on today's). */
+function showAll(el: HTMLElement): void {
+  ([...el.querySelectorAll('.range button')].find((b) => b.textContent!.trim() === 'All') as HTMLButtonElement).click();
+}

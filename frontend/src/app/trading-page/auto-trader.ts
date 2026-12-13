@@ -56,7 +56,7 @@ interface Row {
 }
 
 /** Kalshi series codes and the sport shown for each, longest code first where one starts another. */
-const SPORTS: [string, string][] = [['NCAAF', 'College football'], ['NCAAMB', 'College basketball'], ['NFL', 'NFL'], ['NBA', 'NBA']];
+const SPORTS: [string, string][] = [['NCAAF', 'College football'], ['NCAAMB', 'College basketball'], ['NFL', 'NFL'], ['NBA', 'NBA'], ['NHL', 'NHL'], ['ATP', 'Tennis (ATP)'], ['WTA', 'Tennis (WTA)']];
 
 /** A market's sport, from its group (a game's Kalshi event ticker, KXNFLGAME-...; SOCCER; BTC):
  * soccer adds the league its kind starts with ("EPL · Arsenal vs Chelsea"). '' if not known. */
@@ -86,7 +86,10 @@ export function groupOf(market: Pick<AutoMarket, 'group' | 'kind'>): string | nu
   if (['KXNFL', 'KXNCAAF'].some((p) => group.startsWith(p))) {
     return 'football';
   }
-  return ['KXNBA', 'KXNCAAMB'].some((p) => group.startsWith(p)) ? 'basketball' : null;
+  if (['KXNBA', 'KXNCAAMB'].some((p) => group.startsWith(p))) {
+    return 'basketball';
+  }
+  return group.startsWith('KXNHL') ? 'hockey' : ['KXATP', 'KXWTA'].some((p) => group.startsWith(p)) ? 'tennis' : null;
 }
 
 type Quote = { bid: number | null; ask: number | null };
@@ -349,8 +352,19 @@ function REST_COLUMNS(columns: { key: SortKey; label: string; title?: string; wi
             </tbody>
             @if (totals(); as t) {
               <tfoot>
+                @let l = listedTotals();
                 <tr>
-                  <th scope="row" class="name" [attr.colspan]="columns.length - 6">All markets ({{ pnlMode() }})</th>
+                  <th scope="row" class="name" [attr.colspan]="columns.length - 6">The {{ shown().length }} markets listed ({{ pnlMode() }}, every trade on them)</th>
+                  <td>{{ l.fills }}</td>
+                  <td>{{ l.contracts | number: '1.0-0' }}</td>
+                  <td [class.pos]="l.gross > 0" [class.neg]="l.gross < 0">{{ l.gross | number: '1.2-2' }}</td>
+                  <td>{{ l.fees | number: '1.2-2' }}</td>
+                  <td [class.pos]="l.net > 0" [class.neg]="l.net < 0">{{ l.net | number: '1.2-2' }}</td>
+                  <td></td>
+                </tr>
+                <tr class="all-time">
+                  <th scope="row" class="name" [attr.colspan]="columns.length - 6"
+                      title="Every auto trade of this mode since the paper reset (live: ever), on any market, finished games included: not today's (that's at the top of the page)">All markets, all time ({{ pnlMode() }}), finished games included</th>
                   <td>{{ t.fills }}</td>
                   <td>{{ t.contracts | number: '1.0-0' }}</td>
                   <td [class.pos]="t.gross > 0" [class.neg]="t.gross < 0">{{ t.gross | number: '1.2-2' }}</td>
@@ -401,7 +415,9 @@ function REST_COLUMNS(columns: { key: SortKey; label: string; title?: string; wi
     table { width: 100%; min-width: var(--table-min); table-layout: fixed; border-collapse: collapse; font-size: 0.75rem; font-variant-numeric: tabular-nums; }
     th, td { padding: 0.25rem 0.5rem; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     thead th { position: sticky; top: 0; z-index: 1; background: var(--surface); color: var(--muted); font-weight: 600; }
-    tfoot th, tfoot td { position: sticky; bottom: 0; background: var(--surface); font-weight: 700; border-top: 1px solid var(--line); }
+    tfoot th, tfoot td { background: var(--surface); font-weight: 700; border-top: 1px solid var(--line); }
+    tfoot { position: sticky; bottom: 0; }
+    tfoot tr.all-time th, tfoot tr.all-time td { font-weight: 400; color: var(--muted); }
     th[scope='row'] { font-weight: 400; }
     .name { text-align: left; }
     tr.armed { background: color-mix(in srgb, var(--accent) 8%, transparent); }
@@ -676,6 +692,13 @@ export class AutoTraderView implements OnInit {
     return now?.key === key ? (now.up ? 'ascending' : 'descending') : null;
   }
   protected readonly shown = computed(() => this.rows().slice(0, ROWS));
+  /** The P/L of the markets listed (as filtered), added up: the rows above the summary. */
+  protected readonly listedTotals = computed<AutoTally>(() =>
+    this.shown().reduce(
+      (t, r) => (r.tally ? { fills: t.fills + r.tally.fills, contracts: t.contracts + r.tally.contracts, gross: t.gross + r.tally.gross,
+        fees: t.fees + r.tally.fees, net: t.net + r.tally.net } : t),
+      { fills: 0, contracts: 0, gross: 0, fees: 0, net: 0 },
+    ));
   /** Every market's P/L (of the mode shown), not just the rows listed. */
   protected readonly totals = computed<AutoTally | null>(() => {
     const all = Object.values(this.state()?.pnl?.[this.pnlMode()] ?? {});

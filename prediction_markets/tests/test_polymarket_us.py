@@ -69,3 +69,11 @@ def test_a_book_sent_again_unchanged_on_the_exchange_hasnt_moved() -> None:
     assert not book.moved
     book.replace(data | {"transactTime": "2026-12-10T23:27:03Z"})
     assert book.moved
+
+
+def test_tennis_players_are_matched_by_name() -> None:
+    teams = [{"abbreviation": "marlan", "name": "Martin Landaluce"}, {"abbreviation": "darbla", "name": "Darwin Blanch"}]
+    assert polymarket_us.find_team(teams, "LAN", "Martin Landaluce", "atp") is teams[0]
+    assert polymarket_us.find_team(teams, "BLA", "Darwin Blanch", "wta") is teams[1]
+    assert polymarket_us.find_team(teams, "LAN", "Martin Landaluce", "nhl") is None  # by code only there
+    assert polymarket_us.is_winner_market({"sportsMarketType": "tennis_match_winner"})

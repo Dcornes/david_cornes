@@ -153,7 +153,7 @@ export function dayName(date: Date | null, now = new Date()): string {
 }
 
 /** Leagues by their Kalshi series' code, in the order listed, with the names shown. */
-const LEAGUE_NAMES: Record<string, string> = { NFL: 'NFL', NBA: 'NBA', NCAAF: 'College football', NCAAMB: 'College basketball' };
+const LEAGUE_NAMES: Record<string, string> = { NFL: 'NFL', NBA: 'NBA', NCAAF: 'College football', NCAAMB: 'College basketball', NHL: 'NHL', ATP: 'Tennis (ATP)', WTA: 'Tennis (WTA)' };
 
 /** Games grouped by league, most traded first within each, leagues in a fixed order. */
 export function groupGames(games: TradedGame[]): Group[] {
@@ -233,7 +233,7 @@ export function groupGames(games: TradedGame[]): Group[] {
         <div class="group">
           <button type="button" class="group-head" [attr.aria-expanded]="soccerOpen" (click)="openExtras('group|' + soccer, soccer)">
             <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true" [class.open]="soccerOpen"><path d="M3 1.5 7 5l-4 3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>
-            Soccer <span class="muted">(Premier League, Champions League, MLS · win or draw)</span>
+            Soccer <span class="muted">(Premier League, La Liga, Champions League, MLS · win or draw)</span>
           </button>
           @if (soccerOpen) {
             <ng-container *ngTemplateOutlet="extraRows; context: { group: soccer }" />

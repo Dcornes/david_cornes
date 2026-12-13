@@ -153,4 +153,23 @@ describe('AutoTraderView', () => {
     const put = fetch.mock.calls.find(([, init]) => init?.method === 'PUT')!;
     expect(JSON.parse(put[1]!.body as string).rank_by).toBe('5m');
   });
+  it('totals the markets listed apart from every market over all time', async () => {
+    const market = { symbol: 'Bears win', title: '', group: 'KXNFLGAME', kind: 'Winner', volume: 10, fees: { Kalshi: 0.07, Polymarket: 0 }, start: null };
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ markets: [market] }))));
+    const tally = (fills: number, net: number) => ({ fills, contracts: fills * 3, gross: net + 0.1, fees: 0.1, net });
+    const fixture = TestBed.createComponent(AutoTraderView);
+    fixture.componentRef.setInput('state', { on: false, mode: 'live', reason: null, selected: [market.symbol], activity: {},
+      pnl: { paper: {}, live: { 'Bears win': tally(2, 0.5), 'Finished game win': tally(10, -3) } },
+      settings: { quantity: 1, edge: 0.01, min_volume: 0, top: 25 } } as AutoState);
+    fixture.detectChanges();
+    await fixture.whenStable();
+    await new Promise((r) => setTimeout(r));
+    fixture.componentInstance['pnlMode'].set('live');
+    fixture.detectChanges();
+    const rows = [...(fixture.nativeElement as HTMLElement).querySelectorAll('tfoot tr')].map((r) => [...r.children].map((c) => c.textContent!.trim()));
+    expect(rows[0].slice(0, 2)).toEqual(['The 1 markets listed (live, every trade on them)', '2']);
+    expect(rows[0][5]).toBe('0.50');
+    expect(rows[1].slice(0, 2)).toEqual(['All markets, all time (live), finished games included', '12']);
+    expect(rows[1][5]).toBe('-2.50');
+  });
 });

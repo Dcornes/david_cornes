@@ -16,6 +16,10 @@ NFL_GAMES = "KXNFLGAME"
 NBA_GAMES = "KXNBAGAME"
 NCAAF_GAMES = "KXNCAAFGAME"  # college football
 NCAAMB_GAMES = "KXNCAAMBGAME"  # men's college basketball
+NHL_GAMES = "KXNHLGAME"
+# Tennis: a match is an event like a game, its two players in the teams' places (KXATPMATCH-26DEC13LANBLA).
+ATP_MATCHES = "KXATPMATCH"
+WTA_MATCHES = "KXWTAMATCH"
 MAX_PAGES = 5  # pages of 100 events read per series (college basketball lists hundreds of games)
 # Market states once trading has stopped for good (a pause mid-game isn't one of these).
 FINISHED = {"closed", "determined", "settled", "finalized"}

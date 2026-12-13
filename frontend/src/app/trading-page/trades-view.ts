@@ -1,7 +1,7 @@
 import { DatePipe, DecimalPipe } from '@angular/common';
 import { Component, computed, input, OnInit, signal } from '@angular/core';
 import { PaperFill, PaperLeg, PaperOrder } from '../predictions-page/paper';
-import { execution, Execution } from './analytics-stats';
+import { dayKey, execution, Execution, inDays, presetDays } from './analytics-stats';
 import { asked, filled, hedgeOf, waiting } from './trade-legs';
 import { Expansion } from './expansion';
 
@@ -83,6 +83,15 @@ export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], secon
   template: `
     <div class="trades">
       <div class="tools">
+        <div class="range" role="radiogroup" aria-label="Days shown">
+          @for (p of presets; track p.id) {
+            <button type="button" role="radio" [attr.aria-checked]="preset() === p.id" (click)="usePreset(p.id)">{{ p.label }}</button>
+          }
+        </div>
+        <span class="dates" role="group" aria-label="Date range">
+          <label>From <input type="date" [value]="from()" [max]="to() || today()" (change)="setDays($any($event.target).value, to())" /></label>
+          <label>to <input type="date" [value]="to()" [min]="from()" [max]="today()" (change)="setDays(from(), $any($event.target).value)" /></label>
+        </span>
         <input type="search" placeholder="Search markets" aria-label="Search trades" [value]="search()" (input)="search.set($any($event.target).value)" />
         <label><input type="checkbox" [checked]="onlyUnhedged()" (change)="onlyUnhedged.set($any($event.target).checked)" /> Unhedged only</label>
         <label title="Orders that ended with nothing filled (an immediate-or-cancel order that didn't match)"><input type="checkbox" [checked]="showUnfilled()" (change)="showUnfilled.set($any($event.target).checked)" /> Unfilled orders</label>
@@ -91,7 +100,7 @@ export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], secon
           <button type="button" (click)="expand.collapseAll()" [disabled]="expand.collapsed()">Collapse all</button>
         </span>
         <button type="button" class="refresh" (click)="load()" [disabled]="loading()">{{ loading() ? 'Reading…' : 'Refresh' }}</button>
-        <span class="muted">{{ rows().length }} of {{ all().length }} trades ({{ live() ? 'live' : 'paper' }}) · {{ unhedgedCount() }} unhedged</span>
+        <span class="muted">{{ rows().length }} of {{ all().length }} trades {{ rangeText() }} ({{ live() ? 'live' : 'paper' }}) · {{ unhedgedCount() }} unhedged</span>
         @if (error()) { <span class="error" role="alert">{{ error() }}</span> }
       </div>
       <div class="scroll">
@@ -321,6 +330,11 @@ export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], secon
   styles: `
     .trades { display: grid; gap: 0.6rem; margin-top: 1rem; font-size: 0.8125rem; }
     .tools { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; }
+    .range { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+    .range button { padding: 0.2rem 0.7rem; border: 0; background: var(--surface); color: var(--muted); font: inherit; font-size: 0.75rem; font-weight: 600; cursor: pointer; }
+    .range button[aria-checked='true'] { background: var(--accent); color: var(--bg); }
+    .dates { display: inline-flex; gap: 0.5rem; align-items: center; font-size: 0.75rem; color: var(--muted); }
+    .dates input { padding: 0.1rem 0.35rem; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--text); font: inherit; }
     .tools input[type='search'] { min-width: 16rem; padding: 0.25rem 0.5rem; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--text); font: inherit; }
     .refresh { padding: 0.2rem 0.8rem; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--text); font: inherit; cursor: pointer; }
     .scroll { overflow: auto; max-height: 75vh; }
@@ -377,6 +391,42 @@ export class TradesView implements OnInit {
   protected readonly loading = signal(false);
   protected readonly error = signal('');
   protected readonly search = signal('');
+  // The days shown: today to start with, or a preset or any range of dates (days start at local midnight)
+  protected readonly presets = [
+    { id: 'today', label: 'Today' }, { id: 'yesterday', label: 'Yesterday' }, { id: 'week', label: '7 days' },
+    { id: 'month', label: '30 days' }, { id: 'all', label: 'All' },
+  ] as const;
+  protected readonly preset = signal<'today' | 'yesterday' | 'week' | 'month' | 'all' | 'custom'>('today');
+  protected readonly from = signal(presetDays('today')[0]);
+  protected readonly to = signal(presetDays('today')[1]);
+  protected readonly today = signal(dayKey(new Date()));
+  protected readonly rangeText = computed(() => {
+    const [from, to] = [this.from(), this.to()];
+    switch (this.preset()) {
+      case 'today':
+        return 'today';
+      case 'yesterday':
+        return 'yesterday';
+      case 'all':
+        return 'in all';
+      default:
+        return !from && !to ? 'in all' : from === to ? `on ${from}` : `from ${from || 'the start'} to ${to || 'today'}`;
+    }
+  });
+
+  protected usePreset(id: 'today' | 'yesterday' | 'week' | 'month' | 'all'): void {
+    const [from, to] = presetDays(id);
+    this.today.set(dayKey(new Date()));
+    this.preset.set(id);
+    this.from.set(from);
+    this.to.set(to);
+  }
+
+  protected setDays(from: string, to: string): void {
+    this.preset.set('custom');
+    this.from.set(from);
+    this.to.set(to);
+  }
   protected readonly onlyUnhedged = signal(false);
   /** Which trades show their legs (Expand all / Collapse all, or one at a time). */
   protected readonly expand = new Expansion<string>();
@@ -533,7 +583,8 @@ export class TradesView implements OnInit {
     return [...this.all()]
       .reverse()
       .filter((f) => words.every((w) => f.symbol.toLowerCase().includes(w)))
-      .filter((f) => !this.onlyUnhedged() || hedgeOf(f).state === 'unhedged');
+      .filter((f) => !this.onlyUnhedged() || hedgeOf(f).state === 'unhedged')
+      .filter((f) => inDays(f.at, this.from(), this.to()));
   });
   /** Orders that ended with nothing filled (not open any more), of the mode on show. */
   protected readonly unfilled = computed(() => {
@@ -553,7 +604,7 @@ export class TradesView implements OnInit {
     });
     if (this.showUnfilled() && !this.onlyUnhedged()) {
       for (const o of this.unfilled()) {
-        if (words.every((w) => o.symbol.toLowerCase().includes(w))) {
+        if (words.every((w) => o.symbol.toLowerCase().includes(w)) && inDays(o.placed, this.from(), this.to())) {
           entries.push({ kind: 'unfilled', order: o, key: `order-${o.id}`, at: o.placed });
         }
       }

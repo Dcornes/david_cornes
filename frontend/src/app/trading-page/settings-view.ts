@@ -28,6 +28,8 @@ const NULLABLE: string[] = ['rest_hold_cents', 'market_hedge_cents', 'fast_move_
 export const INSTRUMENT_GROUPS = [
   { id: 'football', name: 'Football (NFL, college)', short: 'Football' },
   { id: 'basketball', name: 'Basketball (NBA, college)', short: 'Basketball' },
+  { id: 'hockey', name: 'Hockey (NHL)', short: 'Hockey' },
+  { id: 'tennis', name: 'Tennis (ATP, WTA)', short: 'Tennis' },
   { id: 'soccer', name: 'Soccer', short: 'Soccer' },
   { id: 'btc_daily', name: 'BTC daily (5PM ET)', short: 'BTC daily' },
   { id: 'btc_hourly', name: 'BTC hourly', short: 'BTC hourly' },
@@ -46,6 +48,22 @@ export function groupName(id: string | null | undefined): string {
     <div class="settings-tab">
       @if (shown(); as o) {
         <form (submit)="$event.preventDefault(); submit()">
+          <section class="groups" aria-labelledby="groups-title" [class.changed]="isChanged('instrument_groups') || groupChanged('instrument_groups')">
+            <h3 id="groups-title">Active instrument groups</h3>
+            <div class="choices" role="group" aria-labelledby="groups-title">
+              @for (g of groups; track g.id) {
+                @let on = groupOn(o, g.id);
+                <label class="choice" [class.on]="on">
+                  <input #groupBox class="group-box" type="checkbox" [checked]="on" [disabled]="saving()" (change)="edit({ instrument_groups: toggled(o, g.id, groupBox.checked) })" />
+                  {{ g.name }}
+                </label>
+              }
+            </div>
+            <span class="muted">The auto trader trades only markets in the groups ticked (its resting orders too), every market of their games: winner, spreads, totals and player props. Unticking a group pulls its resting orders.</span>
+            @if (o.instrument_groups && o.instrument_groups.length === 0) {
+              <span class="error">No group is on: the auto trader has no markets to trade.</span>
+            }
+          </section>
           <table class="settings">
             <colgroup><col class="label-col" /><col class="value-col" />@for (g of groups; track g.id) {<col class="group-col" />}<col /></colgroup>
             <thead><tr><th scope="col">Setting</th><th scope="col" title="The value for every group that has none of its own">All groups</th>
@@ -71,27 +89,6 @@ export function groupName(id: string | null | undefined): string {
               }
             </ng-template>
 
-            <tbody aria-labelledby="groups-title">
-              <tr class="section"><th [attr.colspan]="cols" id="groups-title">Active instrument groups</th></tr>
-              <tr [class.changed]="isChanged('instrument_groups') || groupChanged('instrument_groups')">
-                <th scope="row">Groups</th>
-                <td [attr.colspan]="cols - 1">
-                  <div class="choices" role="group" aria-labelledby="groups-title">
-                    @for (g of groups; track g.id) {
-                      @let on = groupOn(o, g.id);
-                      <label class="choice" [class.on]="on">
-                        <input #groupBox type="checkbox" [checked]="on" [disabled]="saving()" (change)="edit({ instrument_groups: toggled(o, g.id, groupBox.checked) })" />
-                        {{ g.name }}
-                      </label>
-                    }
-                  </div>
-                  <span class="muted">The auto trader trades only markets in the groups ticked (its resting orders too). Unticking a group pulls its resting orders.</span>
-                  @if (o.instrument_groups && o.instrument_groups.length === 0) {
-                    <span class="error">No group is on: the auto trader has no markets to trade.</span>
-                  }
-                </td>
-              </tr>
-            </tbody>
 
             <tbody aria-labelledby="order-type-title">
               <tr class="section"><th [attr.colspan]="cols" id="order-type-title">Auto trader’s order type</th></tr>
@@ -350,6 +347,9 @@ export function groupName(id: string | null | undefined): string {
     .label-col { width: 14rem; }
     .value-col { width: 10rem; }
     td { white-space: normal; }
+    section.groups { display: grid; gap: 0.3rem; margin-bottom: 0.8rem; padding: 0.5rem 0.6rem; border: 1px solid var(--line); border-radius: 6px; }
+    section.groups.changed { border-color: var(--accent); }
+    section.groups h3 { margin: 0; font-size: 0.85rem; }
     .choices { display: flex; flex-wrap: wrap; gap: 0.4rem 0.6rem; margin-bottom: 0.3rem; }
     .num { width: 5rem; padding: 0.15rem 0.35rem; font: inherit; }
     .switch { display: inline-flex; align-items: center; gap: 0.4rem; padding: 0.2rem 0.7rem; border: 1px solid var(--line); border-radius: 999px; font-weight: 600; }

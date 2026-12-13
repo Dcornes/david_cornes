@@ -393,6 +393,8 @@ MAX_HEDGE_CAP_CENTS = 98.0
 INSTRUMENT_GROUPS = {
     "football": "Football (NFL, college)",
     "basketball": "Basketball (NBA, college)",
+    "hockey": "Hockey (NHL)",
+    "tennis": "Tennis (ATP, WTA)",
     "soccer": "Soccer",
     "btc_daily": "BTC daily",
     "btc_hourly": "BTC hourly",
@@ -401,6 +403,8 @@ INSTRUMENT_GROUPS = {
 DAILY_CLOSE = "5PM ET"  # Kalshi's daily Bitcoin event closes then (extras.hour_label's "5PM ET Dec 11")
 FOOTBALL = ("KXNFL", "KXNCAAF")
 BASKETBALL = ("KXNBA", "KXNCAAMB")
+HOCKEY = ("KXNHL",)
+TENNIS = ("KXATP", "KXWTA")
 
 
 def instrument_group(market: dict) -> str | None:
@@ -417,7 +421,17 @@ def instrument_group(market: dict) -> str | None:
         return "football"
     if group.startswith(BASKETBALL):
         return "basketball"
+    if group.startswith(HOCKEY):
+        return "hockey"
+    if group.startswith(TENNIS):
+        return "tennis"
     return None
+
+
+def tradeable_in(options: "Options", market: dict) -> bool:
+    """Whether the auto trader may pick a market: its instrument group is on (every market of a game in
+    it: winner, spreads, totals, player props)."""
+    return instrument_group(market) in options.instrument_groups
 
 
 @dataclass

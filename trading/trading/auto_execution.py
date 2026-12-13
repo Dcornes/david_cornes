@@ -279,9 +279,8 @@ class AutoExecution:
     def volume_markets(self) -> list[str]:
         """The Polymarket markets whose trades are counted (trading/trade_volume.py): those of the
         markets the auto trader can pick, in the instrument groups on."""
-        groups = set(self.options.instrument_groups)
         return [m["polymarket_market"] for m in self.tradeable()
-                if m["polymarket_market"] and auto_trader.instrument_group(m) in groups]
+                if m["polymarket_market"] and auto_trader.tradeable_in(self.options, m)]
 
     def auto_select(self, markets: list[dict] | None = None, trade: bool = True) -> None:
         """Pick the auto trader's markets again (from `markets`, else the tradeable ones), stream
@@ -303,10 +302,9 @@ class AutoExecution:
         has its resting orders pulled (on the event loop: that sends cancels). A market whose prices are
         outside the settings tab's price range (its group's) isn't picked. True if they changed."""
         before = self.auto.selected
-        groups = set(self.options.instrument_groups)
         self.symbol_groups.update({m["symbol"]: auto_trader.instrument_group(m) for m in markets})
         order_store.groups.update(self.symbol_groups)  # new orders are saved with their market's group
-        self.auto.select([m for m in markets if auto_trader.instrument_group(m) in groups
+        self.auto.select([m for m in markets if auto_trader.tradeable_in(self.options, m)
                           and not auto_trader.outside_range(self.options_for(m["symbol"]), self.latest.get(m["symbol"]))])
         for symbol in set(before) - set(self.auto.selected):
             self.rester.pull_symbol(symbol, "it isn't one of the auto trader's markets now")

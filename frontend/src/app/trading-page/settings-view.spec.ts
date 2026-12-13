@@ -126,13 +126,14 @@ describe('SettingsView', () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({ orders: [], fills: [] }) });
     vi.stubGlobal('fetch', fetchMock);
     const fixture = render();
-    const boxes = [...(fixture.nativeElement as HTMLElement).querySelectorAll('[aria-labelledby=groups-title] input[type=checkbox]')] as HTMLInputElement[];
-    expect(boxes.map((b) => b.checked)).toEqual([true, true, true, true, true, true]); // never set: all
-    boxes[3].checked = false; // BTC daily
-    boxes[3].dispatchEvent(new Event('change'));
+    const boxes = [...(fixture.nativeElement as HTMLElement).querySelectorAll('[aria-labelledby=groups-title] input.group-box')] as HTMLInputElement[];
+    expect(boxes.map((b) => b.checked)).toEqual([true, true, true, true, true, true, true, true]); // never set: all
+    boxes[5].checked = false; // BTC daily
+    boxes[5].dispatchEvent(new Event('change'));
     await submit(fixture);
-    expect(JSON.parse(fetchMock.mock.calls[0][1].body).instrument_groups).toEqual(['football', 'basketball', 'soccer', 'btc_hourly', 'btc_15m']);
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body).instrument_groups).toEqual(['football', 'basketball', 'hockey', 'tennis', 'soccer', 'btc_hourly', 'btc_15m']);
   });
+
 
   it('saves the resting hold and says what it costs', async () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({ orders: [], fills: [] }) });
