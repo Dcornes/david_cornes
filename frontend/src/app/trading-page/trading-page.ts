@@ -162,6 +162,12 @@ export class TradingPage implements OnInit, OnDestroy {
   });
 
   /** Whether the contract on show has finished: it can be looked at, not traded. */
+  /** The settings tab's settings: the server's, with the auto trader's quantity and edge (cents) as its "All groups" values. */
+  protected readonly settingsOptions = computed(() => {
+    const o = this.paper()?.options;
+    const s = this.paper()?.auto?.settings;
+    return o ? { ...o, quantity: s?.quantity ?? 0, edge_cents: s ? Math.round(s.edge * 10_000) / 100 : 1 } : null;
+  });
   protected readonly isExpired = computed(() => !!(this.game() as { expired?: boolean } | null)?.expired);
   protected readonly symbol = computed(() => {
     const contracts = this.contracts();

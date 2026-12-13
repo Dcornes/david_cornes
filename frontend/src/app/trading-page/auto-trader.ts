@@ -199,9 +199,6 @@ function REST_COLUMNS(columns: { key: SortKey; label: string; title?: string; wi
       </div>
 
       <form class="settings" (submit)="$event.preventDefault(); saveSettings()">
-        <label>Qty <input class="num" type="number" min="0" step="1" [value]="draft().quantity" (input)="edit('quantity', $event)" title="Contracts a trade" /></label>
-        <label [class.unused]="resting()">Edge <input class="num" type="number" min="0" max="0.5" step="0.005" [value]="draft().edge" (input)="edit('edge', $event)"
-          [disabled]="resting()" [title]="resting() ? 'Not used with resting orders: their edge is set in the settings tab' : 'Dollars wanted beyond breakeven'" /></label>
         <label>Min volume <input class="num wide" type="number" min="0" step="1000" [value]="draft().min_volume" (input)="edit('min_volume', $event)" title="A market's Kalshi volume (contracts traded), at least" /></label>
         <label>Most traded <input class="num" type="number" min="1" max="100" step="1" [value]="draft().top" (input)="edit('top', $event)" title="Trade this many of the most traded markets above the volume, at most" /></label>
         <label>by <select [value]="draft().rank_by ?? 'total'" (change)="editRank($event)" title="What most traded means: Kalshi's total volume, or both platforms' contracts traded in the last 5 minutes (picked again every minute)">
@@ -217,13 +214,13 @@ function REST_COLUMNS(columns: { key: SortKey; label: string; title?: string; wi
       @if (resting()) {
         <p class="muted note">
           Resting orders (the settings tab's order type): a buy and a sell rest on Polymarket at Kalshi's price less Kalshi's fee and the
-          settings tab's edge ({{ restEdge() }}¢), so this tab's Edge isn't used. Poly buy order and Poly sell order show each market's resting orders on
+          settings tab's edge ({{ restEdge() }}¢), for each group's quantity (the settings tab). Poly buy order and Poly sell order show each market's resting orders on
           Polymarket now (YES), with the Kalshi price each is priced against. Each fill is hedged on Kalshi at once.
         </p>
       } @else {
       <p class="muted note">
         It buys the Kalshi − Polymarket spread once its ask is at or below −(adjusted breakeven + edge), and sells it once its bid is at or above
-        +(adjusted breakeven + edge), for the quantity, taking what's there and cancelling the rest. The adjusted breakeven is breakeven rounded
+        +(adjusted breakeven + edge), for the quantity (the edge and quantity are each group's, on the settings tab), taking what's there and cancelling the rest. The adjusted breakeven is breakeven rounded
         out to a whole cent (0.0322 becomes 0.04 to sell at, −0.04 to buy at). Breakeven is both fees at the mids (the ladder's
         gold lines). Live, it waits for both platforms before trading a market again, needs 1 a contract free on both accounts (it never
         switches to paper), and stops if a leg doesn't fill or live trading goes off. Paper, a market trades at most once a second.
@@ -505,7 +502,7 @@ export class AutoTraderView implements OnInit {
   protected readonly changed = computed(() => {
     const e = this.edits();
     const c = this.current();
-    return !!e && (e.quantity !== c.quantity || e.edge !== c.edge || e.min_volume !== c.min_volume || e.top !== c.top
+    return !!e && (e.min_volume !== c.min_volume || e.top !== c.top
       || (e.rank_by ?? 'total') !== (c.rank_by ?? 'total'));
   });
   protected readonly selected = computed(() => new Set(this.state()?.selected ?? []));
@@ -559,8 +556,9 @@ export class AutoTraderView implements OnInit {
     this.picked.update((current) => (current === symbol ? null : symbol));
   }
   protected readonly offWhy = computed(() => {
-    if (this.current().quantity < 1) {
-      return 'Set a quantity first.';
+    const groups = Object.values(this.options()?.group_options ?? {});
+    if (this.current().quantity < 1 && !groups.some((g) => ((g as { quantity?: number }).quantity ?? 0) >= 1)) {
+      return 'Set a quantity on the settings tab first.';
     }
     return this.selected().size ? '' : 'No markets match the volume yet.';
   });
@@ -596,7 +594,6 @@ export class AutoTraderView implements OnInit {
     const order = new Map((this.state()?.selected ?? []).map((s, i) => [s, i]));
     const tallies = this.talliesNow();
     const activity = this.state()?.activity ?? {};
-    const edge = this.current().edge;
     const quotes = new Map((this.restingState()?.quotes ?? []).filter((q) => q.state !== 'done').map((q) => [`${q.symbol}|${q.action}`, q]));
     const outside = this.outside();
     const rows: Row[] = this.markets()
@@ -616,7 +613,7 @@ export class AutoTraderView implements OnInit {
           breakeven,
           adjusted: breakeven == null ? null : adjustedBreakeven(breakeven),
           tally: tallies[market.symbol] ?? null,
-          threshold: breakeven == null || this.resting() ? null : Math.round((adjustedBreakeven(breakeven) + edge) * 10_000) / 10_000,
+          threshold: breakeven == null || this.resting() ? null : Math.round((adjustedBreakeven(breakeven) + this.edgeOf(market)) * 10_000) / 10_000,
           kalshi: snapshot ? quoteOf(snapshot, 'Kalshi') : null,
           poly: snapshot ? quoteOf(snapshot, 'Polymarket') : null,
           restBuy: quotes.get(`${market.symbol}|buy`) ?? null,
@@ -758,6 +755,12 @@ export class AutoTraderView implements OnInit {
     this.edits.set({ ...this.draft(), rank_by: (event.target as HTMLSelectElement).value === '5m' ? '5m' : 'total' });
   }
 
+  /** The edge (dollars) an IOC trade in this market wants: its group's own (the settings tab, cents), or the auto trader's. */
+  private edgeOf(market: AutoMarket): number {
+    const own = this.optionsFor(market)?.edge_cents;
+    return own == null ? this.current().edge : own / 100;
+  }
+
   /** A market's 5-minute volume on each platform, for its cell's title. */
   protected volumeSplit(market: AutoMarket): string {
     const by = market.volume_5m_by ?? {};
@@ -772,7 +775,8 @@ export class AutoTraderView implements OnInit {
       const response = await fetch('/api/predictions/trading/auto/settings', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(settings),
+        // the quantity and edge are set on the settings tab now
+        body: JSON.stringify({ min_volume: settings.min_volume, top: settings.top, rank_by: settings.rank_by ?? 'total' }),
       });
       const body = await response.json().catch(() => ({}));
       if (!response.ok) {
@@ -790,7 +794,7 @@ export class AutoTraderView implements OnInit {
     if (on && this.mode() === 'live') {
       const s = this.current();
       const count = this.selected().size;
-      if (!confirm(`Turn the auto trader on, live? It will send real orders to Kalshi and Polymarket by itself on ${count} market${count === 1 ? '' : 's'}, ${s.quantity} contracts a trade, again and again while their prices are past the adjusted breakeven + ${s.edge}.`)) {
+      if (!confirm(`Turn the auto trader on, live? It will send real orders to Kalshi and Polymarket by itself on ${count} market${count === 1 ? '' : 's'}, ${s.quantity} contracts a trade (or each group's own, on the settings tab), again and again while their prices are past the adjusted breakeven + the edge.`)) {
         box.checked = false;
         return;
       }

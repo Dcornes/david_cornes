@@ -189,7 +189,7 @@
   } @else if (view() === 'latency') {
     <app-latency-view [live]="isLive()" />
   } @else if (view() === 'settings') {
-    <app-settings-view [options]="paper()?.options ?? null" [live]="isLive()" [resting]="paper()?.resting ?? null" (changed)="paper.set($event)" />
+    <app-settings-view [options]="settingsOptions()" [live]="isLive()" [resting]="paper()?.resting ?? null" (changed)="paper.set($event)" />
   } @else if (view() === 'positions') {
     <app-positions-view [fills]="fills()" [settlements]="paper()?.settlements ?? []" [live]="isLive()" [markets]="liveMarkets()" [snapshots]="snapshots()" (open)="viewMarket($event)" />
   }

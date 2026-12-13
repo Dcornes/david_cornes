@@ -379,3 +379,12 @@ def test_a_groups_kinds_of_market_can_be_switched_off() -> None:
     grouped = auto_trader.check_options(False, 0, None, group_options={"football": {"rest_edge_cents": 14.0}},
                                         off_types={"football": ["KXNFLTD"]})
     assert grouped.off_types == {"football": ["KXNFLTD"]} and grouped.group_options == {"football": {"rest_edge_cents": 14.0}}
+
+
+def test_a_groups_own_quantity_arms_it_even_with_none_for_all_groups() -> None:
+    auto = auto_trader.AutoTrader(auto_trader.Settings(0, 0.02, 0, 10))
+    auto.on, auto.selected = True, ["Chiefs win"]
+    assert not auto.armed("Chiefs win") and auto.armed("Chiefs win", 2)
+    assert not auto.armed("Chiefs win", 0)
+    options = auto_trader.check_options(False, 0, None, group_options={"football": {"quantity": 2}})
+    assert auto_trader.for_group(options, "football").quantity == 2 and auto_trader.for_group(options, "hockey").quantity is None

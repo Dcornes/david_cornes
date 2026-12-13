@@ -30,6 +30,16 @@ class AutoExecution:
             found = cached[1][group] = auto_trader.for_group(self.options, group)  # once per group, until the settings change
         return found
 
+    def quantity_for(self, symbol: str) -> int:
+        """Contracts a trade in this market: its group's own quantity (the settings tab), or the auto trader's."""
+        own = self.options_for(symbol).quantity
+        return self.auto.settings.quantity if own is None else own
+
+    def edge_for(self, symbol: str) -> float:
+        """The edge (dollars past the adjusted breakeven) an IOC trade in this market wants: its group's, or the auto trader's."""
+        own = self.options_for(symbol).edge_cents
+        return self.auto.settings.edge if own is None else round(own / 100, 4)
+
     def auto_go(self, symbol: str, snapshot: dict) -> None:
         """The auto trader's turn on new prices, by the settings tab's order type: take both
         platforms at once (auto_trade), or keep resting orders on Polymarket (rest_trade)."""
@@ -44,7 +54,7 @@ class AutoExecution:
         against the books at once, and cancel whatever didn't fill. A live trade's market then
         waits for the platforms' answers (auto_answered) before it can trade again."""
         auto = self.auto
-        if not auto.armed(symbol) or symbol in self._auto_waiting:
+        if not auto.armed(symbol, self.quantity_for(symbol)) or symbol in self._auto_waiting:
             return
         with latency.Timer("check", auto.mode):
             checked = self.auto_check(symbol, snapshot)
@@ -69,7 +79,10 @@ class AutoExecution:
         legs fit the balances. (side, price, quantity, live) to trade, or None."""
         auto = self.auto
         details: dict = {}
-        decision = auto_trader.decide(auto.settings, snapshot, self.depth(symbol, MATCH_DEPTH), self.fee_rates(symbol), details)
+        settings = auto.settings
+        if (edge := self.edge_for(symbol)) != settings.edge:
+            settings = dataclasses.replace(settings, edge=edge)
+        decision = auto_trader.decide(settings, snapshot, self.depth(symbol, MATCH_DEPTH), self.fee_rates(symbol), details)
         if decision is None:
             return
         side, price = decision
@@ -94,7 +107,7 @@ class AutoExecution:
             auto.stop("Live trading is off")  # never carries on as paper
             self.publish_paper()
             return
-        quantity = auto.settings.quantity
+        quantity = self.quantity_for(symbol)
         activity = auto.note(symbol)
         for platform in PLATFORMS:  # both legs must fit: up to $1 a contract on each platform
             available, where = self.available_for(platform, live, symbol)

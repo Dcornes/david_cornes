@@ -216,7 +216,8 @@ def test_the_settings_tab_sets_checks_and_saves_its_options(monkeypatch) -> None
                        "rest_hold_cents": None, "hedge_step_cents": 2.0, "group_options": {},
                        "min_bid_cents": None, "max_ask_cents": None,
                        "skip_mid_from_cents": None, "skip_mid_to_cents": None,
-                       "skip_mid2_from_cents": None, "skip_mid2_to_cents": None, "off_types": {}}
+                       "skip_mid2_from_cents": None, "skip_mid2_to_cents": None, "off_types": {},
+                       "quantity": None, "edge_cents": None}
     assert saved == [auto_trader.Options(True, 400, 1.0)] and live_orders.cushion() == 0.01
     body["market_hedge"] = True
     assert client.put("/api/predictions/trading/options", json=body).json()["options"]["market_hedge"] is True
@@ -232,7 +233,9 @@ def test_the_settings_tab_sets_checks_and_saves_its_options(monkeypatch) -> None
                 {"group_options": {"curling": {"rest_edge_cents": 5}}}, {"group_options": {"soccer": {"rest_markets": 2}}},
                 {"group_options": {"soccer": {"worst_hedge_cents": 60}}}, {"min_bid_cents": -1}, {"max_ask_cents": 101},
                 {"min_bid_cents": 80, "max_ask_cents": 20}, {"group_options": {"soccer": {"min_bid_cents": 90, "max_ask_cents": 10}}},
-                {"skip_mid_from_cents": 40}, {"skip_mid_from_cents": 60, "skip_mid_to_cents": 40}, {"skip_mid2_to_cents": 40}):
+                {"skip_mid_from_cents": 40}, {"skip_mid_from_cents": 60, "skip_mid_to_cents": 40}, {"skip_mid2_to_cents": 40},
+                {"quantity": 1.5}, {"edge_cents": 90}, {"group_options": {"football": {"quantity": -1}}},
+                {"group_options": {"football": {"edge_cents": 60}}}):
         assert client.put("/api/predictions/trading/options", json={**body, **bad}).status_code == 422
     client.put("/api/predictions/trading/options", json={**body, "cushion_cents": None})
     assert live_orders.cushion() == 0.02  # back to the default
@@ -414,3 +417,28 @@ def test_the_price_range_keeps_markets_too_far_out_or_in_the_middle_from_trading
                                     skip_mid2_from_cents=80, skip_mid2_to_cents=90)
     assert outside(two, snapshot((0.84, 0.86), (0.85, 0.87))) == "mid 85.5¢, in the skipped band 80–90¢"
     assert outside(two, snapshot((0.70, 0.72), (0.70, 0.72))) is None
+
+
+def test_the_settings_tab_sets_each_groups_quantity_and_edge(monkeypatch) -> None:
+    saved: list = []
+    monkeypatch.setattr(auto_trader, "save_options", lambda options: None)
+    monkeypatch.setattr(auto_trader, "save", saved.append)
+    monkeypatch.setattr(bc.broadcaster, "options", auto_trader.Options())
+    monkeypatch.setattr(bc.broadcaster.auto, "settings", auto_trader.Settings(3, 0.02, 0.0, 10, "5m"))
+    pulled: list = []
+    monkeypatch.setattr(bc.broadcaster.rester, "pull_all", pulled.append)
+    client = local_client(monkeypatch, PaperTrader())
+    body = {"paper_delay_on": False, "paper_delay_ms": 0, "group_options": {"football": {"quantity": 1, "edge_cents": 5}}}
+    assert client.put("/api/predictions/trading/options", json=body).status_code == 200
+    assert saved == [] and bc.broadcaster.auto.settings.quantity == 3  # all groups' left as they were
+    assert bc.broadcaster.options.group_options == {"football": {"quantity": 1, "edge_cents": 5.0}}
+    monkeypatch.setattr(bc.broadcaster, "symbol_groups", {"Chiefs win": "football", "Knicks win": "basketball"})
+    assert [bc.broadcaster.quantity_for(s) for s in ("Chiefs win", "Knicks win")] == [1, 3]
+    assert [bc.broadcaster.edge_for(s) for s in ("Chiefs win", "Knicks win")] == [0.05, 0.02]
+    pulled.clear()
+    assert client.put("/api/predictions/trading/options", json=body | {"quantity": 5, "edge_cents": 3}).status_code == 200
+    assert saved == [auto_trader.Settings(5, 0.03, 0.0, 10, "5m")] and pulled == ["the quantity changed"]
+    assert [bc.broadcaster.quantity_for(s) for s in ("Chiefs win", "Knicks win")] == [1, 5]
+    # the auto trader tab no longer sends them: they stay as the settings tab set them
+    assert client.put("/api/predictions/trading/auto/settings", json={"min_volume": 0, "top": 12, "rank_by": "5m"}).status_code == 200
+    assert bc.broadcaster.auto.settings == auto_trader.Settings(5, 0.03, 0.0, 12, "5m")

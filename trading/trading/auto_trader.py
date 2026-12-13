@@ -115,10 +115,12 @@ class AutoTrader:
         if self.on_stop:
             self.on_stop()  # its resting orders come down (trading/resting.py)
 
-    def armed(self, symbol: str) -> bool:
-        """Whether it may trade the market now: on, with a quantity, the market one it trades, and
-        nothing of it still waiting (a live trade's answers, or the gap after a paper trade)."""
-        if not self.on or self.settings.quantity < 1 or symbol not in self.selected or symbol in self.pending:
+    def armed(self, symbol: str, quantity: int | None = None) -> bool:
+        """Whether it may trade the market now: on, with a quantity (`quantity`: its group's, or by
+        default the settings'), the market one it trades, and nothing of it still waiting (a live
+        trade's answers, or the gap after a paper trade)."""
+        quantity = self.settings.quantity if quantity is None else quantity
+        if not self.on or quantity < 1 or symbol not in self.selected or symbol in self.pending:
             return False
         return self.mode == "live" or time.monotonic() - self.paper_at.get(symbol, -math.inf) >= PAPER_GAP_SECONDS
 
@@ -533,6 +535,10 @@ class Options:
     skip_mid2_from_cents: float | None = None
     skip_mid2_to_cents: float | None = None
     off_types: dict[str, list[str]] = field(default_factory=dict)  # group -> kinds of market left out (MARKET_TYPES)
+    # a group's own contracts a trade and edge (cents past the adjusted breakeven, IOC), set in group_options;
+    # None: the auto trader's (Settings.quantity, Settings.edge: the settings tab's "All groups")
+    quantity: int | None = None
+    edge_cents: float | None = None
 
     def delay(self, live: bool) -> int:
         """Milliseconds to hold a new order back: none for a live one, or with paper latency off."""
@@ -544,7 +550,7 @@ def check_options(paper_delay_on: bool, paper_delay_ms, cushion_cents, fast_move
                   rest_markets=3, min_rest_ms=2000, settle_stop_seconds=60, market_hedge=False,
                   market_hedge_cents=None, instrument_groups=None, rest_hold_cents=None, hedge_step_cents=2.0,
                   group_options=None, min_bid_cents=None, max_ask_cents=None, skip_mid_from_cents=None,
-                  skip_mid_to_cents=None, skip_mid2_from_cents=None, skip_mid2_to_cents=None, off_types=None) -> Options:
+                  skip_mid_to_cents=None, skip_mid2_from_cents=None, skip_mid2_to_cents=None, off_types=None, quantity=None, edge_cents=None) -> Options:
     """Options, checked (raises ValueError). `group_options`: each group's own values (see for_group),
     each checked as the settings that group's markets would trade under."""
     from trading import live_orders
@@ -590,6 +596,10 @@ def check_options(paper_delay_on: bool, paper_delay_ms, cushion_cents, fast_move
             raise ValueError(f"the {name} needs both ends, or neither")
         if start is not None and not 0 <= start <= end <= 100:
             raise ValueError(f"the {name} must be from 0 to 100 cents, its start at most its end")
+    if quantity is not None and (quantity != int(quantity) or not 0 <= quantity <= MAX_QUANTITY):
+        raise ValueError(f"the quantity must be a whole number of contracts, 0 to {MAX_QUANTITY}")
+    if edge_cents is not None and not 0 <= edge_cents <= MAX_EDGE * 100:
+        raise ValueError(f"the edge must be 0 to {MAX_EDGE * 100:g} cents")
     groups = list(INSTRUMENT_GROUPS) if instrument_groups is None else list(instrument_groups)
     if unknown := [g for g in groups if g not in INSTRUMENT_GROUPS]:
         raise ValueError(f"unknown instrument groups: {', '.join(map(str, unknown))}")
@@ -601,7 +611,8 @@ def check_options(paper_delay_on: bool, paper_delay_ms, cushion_cents, fast_move
                       bool(market_hedge), cents(market_hedge_cents), groups, cents(rest_hold_cents), cents(hedge_step_cents),
                       min_bid_cents=cents(min_bid_cents), max_ask_cents=cents(max_ask_cents),
                       skip_mid_from_cents=cents(skip_mid_from_cents), skip_mid_to_cents=cents(skip_mid_to_cents),
-                      skip_mid2_from_cents=cents(skip_mid2_from_cents), skip_mid2_to_cents=cents(skip_mid2_to_cents))
+                      skip_mid2_from_cents=cents(skip_mid2_from_cents), skip_mid2_to_cents=cents(skip_mid2_to_cents),
+                      quantity=None if quantity is None else int(quantity), edge_cents=cents(edge_cents))
     off: dict[str, list[str]] = {}
     for group, keys in (off_types or {}).items():
         if group not in MARKET_TYPES:
@@ -638,7 +649,8 @@ def check_options(paper_delay_on: bool, paper_delay_ms, cushion_cents, fast_move
 GROUP_KEYS = ("rest_edge_cents", "worst_hedge_cents", "hedge_step_cents", "rest_hold_cents", "min_rest_ms",
               "settle_stop_seconds", "market_hedge", "market_hedge_cents", "fast_move_cents", "fast_seconds",
               "max_past_cents", "min_bid_cents", "max_ask_cents",
-              "skip_mid_from_cents", "skip_mid_to_cents", "skip_mid2_from_cents", "skip_mid2_to_cents")
+              "skip_mid_from_cents", "skip_mid_to_cents", "skip_mid2_from_cents", "skip_mid2_to_cents",
+              "quantity", "edge_cents")
 
 
 def for_group(options: Options, group: str | None) -> Options:

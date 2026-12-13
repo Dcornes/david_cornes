@@ -33,15 +33,16 @@ class RestingOrders:
         self.rester.paper_fills(symbol, quotes)
         if not auto.on:  # a fill's hedge may have stopped it
             return
-        if symbol not in auto.selected or auto.settings.quantity < 1:
-            self.rester.pull_symbol(symbol, "not one of the auto trader's markets")
+        quantity = self.quantity_for(symbol)  # its group's, or the auto trader's
+        if symbol not in auto.selected or quantity < 1:
+            self.rester.pull_symbol(symbol, "not one of the auto trader's markets" if symbol not in auto.selected
+                                    else "no quantity for its group")
             return
         live = auto.mode == "live"
         if live and not self.live_status()["on"]:
             auto.stop("Live trading is off")  # never carries on as paper
             self.publish_paper()
             return
-        quantity = auto.settings.quantity
         with latency.Timer("rest_check", auto.mode):
             note = self.rester.update(symbol, quotes, self.fee_rates(symbol).get("Kalshi"), self.options_for(symbol), quantity, live,
                                       self.rest_blocked(symbol, live, quantity))

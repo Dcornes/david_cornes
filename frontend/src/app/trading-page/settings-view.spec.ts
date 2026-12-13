@@ -50,7 +50,7 @@ describe('SettingsView', () => {
       order_type: 'ioc', rest_edge_cents: 3, worst_hedge_cents: 2, unhedged_cap: 0, rest_markets: 3, min_rest_ms: 2000, settle_stop_seconds: 60, market_hedge: false, market_hedge_cents: null,
       instrument_groups: null, rest_hold_cents: null, hedge_step_cents: 2, group_options: {},
       min_bid_cents: null, max_ask_cents: null, skip_mid_from_cents: null, skip_mid_to_cents: null,
-      skip_mid2_from_cents: null, skip_mid2_to_cents: null, off_types: {} });
+      skip_mid2_from_cents: null, skip_mid2_to_cents: null, off_types: {}, quantity: null, edge_cents: null });
     expect(emitted).toEqual([state]);
   });
 
@@ -228,5 +228,28 @@ describe('SettingsView', () => {
     const sent = JSON.parse(fetchMock.mock.calls[0][1].body);
     expect(sent.off_types).toEqual({ football: ['spreads', 'KXNFLTD'] });
     expect(sent.group_options).toEqual({ football: { rest_edge_cents: 14 } });
+  });
+
+  it("sets the quantity and edge for all groups and each group's own, and sends them with the rest", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({ orders: [], fills: [] }) });
+    vi.stubGlobal('fetch', fetchMock);
+    const fixture = render({ ...options, quantity: 3, edge_cents: 2 });
+    const el = fixture.nativeElement as HTMLElement;
+    const qty = el.querySelector('#s-qty') as HTMLInputElement;
+    expect(qty.value).toBe('3');
+    qty.value = '5';
+    qty.dispatchEvent(new Event('input'));
+    const football = el.querySelector('input[aria-label="Quantity, Football"]') as HTMLInputElement;
+    expect(football.placeholder).toBe('3');
+    football.value = '1';
+    football.dispatchEvent(new Event('input'));
+    const edge = el.querySelector('input[aria-label="Edge, Football"]') as HTMLInputElement;
+    edge.value = '4';
+    edge.dispatchEvent(new Event('input'));
+    await submit(fixture);
+    const sent = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(sent.quantity).toBe(5);
+    expect(sent.edge_cents).toBe(2);
+    expect(sent.group_options).toEqual({ football: { quantity: 1, edge_cents: 4 } });
   });
 });

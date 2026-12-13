@@ -135,6 +135,10 @@ export interface TradingOptions {
   skip_mid2_to_cents?: number | null;
   /** Each instrument group's kinds of market switched off (keys of market_types[group]); missing: all on. */
   off_types?: Record<string, string[]>;
+  /** The auto trader's contracts a trade and IOC edge (cents) for every group without its own (group_options' quantity and
+   * edge_cents). Kept with the auto trader's settings: the trading page adds them here for the settings tab. */
+  quantity?: number | null;
+  edge_cents?: number | null;
   /** Each sports group's kinds of market, [key, name], for the dropdown on its name (sent by the server). */
   market_types?: Record<string, [string, string][]>;
 }

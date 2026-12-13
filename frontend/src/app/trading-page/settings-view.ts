@@ -19,7 +19,8 @@ export const MAX_SETTLE_STOP_SECONDS = 3600;
 /** The settings an instrument group can have its own value for (the backend's auto_trader.GROUP_KEYS). */
 export type GroupKey = 'rest_edge_cents' | 'worst_hedge_cents' | 'hedge_step_cents' | 'rest_hold_cents' | 'min_rest_ms'
   | 'settle_stop_seconds' | 'market_hedge' | 'market_hedge_cents' | 'fast_move_cents' | 'fast_seconds' | 'max_past_cents'
-  | 'min_bid_cents' | 'max_ask_cents' | 'skip_mid_from_cents' | 'skip_mid_to_cents' | 'skip_mid2_from_cents' | 'skip_mid2_to_cents';
+  | 'min_bid_cents' | 'max_ask_cents' | 'skip_mid_from_cents' | 'skip_mid_to_cents' | 'skip_mid2_from_cents' | 'skip_mid2_to_cents'
+  | 'quantity' | 'edge_cents';
 /** Those that can be off (null). */
 const NULLABLE: string[] = ['rest_hold_cents', 'market_hedge_cents', 'fast_move_cents', 'max_past_cents', 'min_bid_cents', 'max_ask_cents',
   'skip_mid_from_cents', 'skip_mid_to_cents', 'skip_mid2_from_cents', 'skip_mid2_to_cents'];
@@ -106,6 +107,24 @@ export function groupName(id: string | null | undefined): string {
               }
             </ng-template>
 
+
+            <tbody aria-labelledby="size-title">
+              <tr class="section"><th [attr.colspan]="cols" id="size-title">Size</th></tr>
+              <tr [class.changed]="isChanged('quantity') || groupChanged('quantity')">
+                <th scope="row"><label for="s-qty">Quantity</label></th>
+                <td><input id="s-qty" #qtyBox type="number" class="num" min="0" step="1" [value]="o.quantity ?? 0" [disabled]="saving()" (input)="edit({ quantity: need(qtyBox) })" /></td>
+                <ng-container *ngTemplateOutlet="perGroup; context: { key: 'quantity', label: 'Quantity' }" />
+                <td class="muted">Contracts a trade (a resting order's size). 0: that group isn't traded.</td>
+              </tr>
+              @if (o.order_type !== 'rest') {
+                <tr [class.changed]="isChanged('edge_cents') || groupChanged('edge_cents')">
+                  <th scope="row"><label for="s-ioc-edge">Edge</label></th>
+                  <td><input id="s-ioc-edge" #iocEdgeBox type="number" class="num" min="0" max="50" step="0.5" [value]="o.edge_cents ?? 1" [disabled]="saving()" (input)="edit({ edge_cents: need(iocEdgeBox) })" /> ¢</td>
+                  <ng-container *ngTemplateOutlet="perGroup; context: { key: 'edge_cents', label: 'Edge' }" />
+                  <td class="muted">Wanted past the adjusted breakeven before both legs go.</td>
+                </tr>
+              }
+            </tbody>
 
             <tbody aria-labelledby="order-type-title">
               <tr class="section"><th [attr.colspan]="cols" id="order-type-title">Auto trader’s order type</th></tr>
@@ -600,7 +619,7 @@ export class SettingsView {
           min_bid_cents: next.min_bid_cents ?? null, max_ask_cents: next.max_ask_cents ?? null,
           skip_mid_from_cents: next.skip_mid_from_cents ?? null, skip_mid_to_cents: next.skip_mid_to_cents ?? null,
           skip_mid2_from_cents: next.skip_mid2_from_cents ?? null, skip_mid2_to_cents: next.skip_mid2_to_cents ?? null,
-          off_types: next.off_types ?? {},
+          off_types: next.off_types ?? {}, quantity: next.quantity ?? null, edge_cents: next.edge_cents ?? null,
         }),
       });
       if (response.ok) {

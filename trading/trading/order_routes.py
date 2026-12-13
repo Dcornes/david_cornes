@@ -235,6 +235,10 @@ class OptionsRequest(BaseModel):
     skip_mid2_to_cents: float | None = None
     # each instrument group's kinds of market switched off (auto_trader.MARKET_TYPES keys); None or {}: all on
     off_types: dict[str, list[str]] | None = None
+    # the auto trader's contracts a trade and edge (cents) for every group without its own (group_options'
+    # "quantity" and "edge_cents"); None: as they are
+    quantity: float | None = None
+    edge_cents: float | None = None
 
 
 @router.put("/trading/options")
@@ -254,8 +258,23 @@ async def set_trading_options(request: OptionsRequest) -> dict:
                                             request.min_bid_cents, request.max_ask_cents,
                                             request.skip_mid_from_cents, request.skip_mid_to_cents,
                                             request.skip_mid2_from_cents, request.skip_mid2_to_cents, request.off_types)
+        auto = bc.broadcaster.auto
+        settings = auto.settings
+        if request.quantity is not None or request.edge_cents is not None:  # the "All groups" column's quantity and edge
+            settings = auto_trader.check_settings(settings.quantity if request.quantity is None else request.quantity,
+                                                  settings.edge if request.edge_cents is None else request.edge_cents / 100,
+                                                  settings.min_volume, settings.top, settings.rank_by)
     except ValueError as error:
         raise HTTPException(422, str(error)) from error
+    if settings != auto.settings:
+        try:
+            await asyncio.to_thread(auto_trader.save, settings)
+        except Exception as error:
+            log.exception("Couldn't save the auto trader's settings")
+            raise HTTPException(503, "Couldn't save the settings to the database") from error
+        if settings.quantity != auto.settings.quantity:
+            bc.broadcaster.rester.pull_all("the quantity changed")
+        auto.settings = settings
     try:
         await asyncio.to_thread(auto_trader.save_options, options)
     except Exception as error:
@@ -598,8 +617,10 @@ async def set_auto_trading(request: LiveRequest) -> dict:  # on the event loop: 
 
 
 class AutoSettingsRequest(BaseModel):
-    quantity: float  # contracts a trade (whole)
-    edge: float  # dollars wanted beyond breakeven
+    # contracts a trade (whole) and dollars wanted beyond breakeven, for every group without its own (set on
+    # the settings tab now); None: as they are
+    quantity: float | None = None
+    edge: float | None = None
     min_volume: float = 0  # a market's Kalshi volume, at least
     top: int = 25  # the most traded markets, at most
     rank_by: str = "total"  # most traded by Kalshi's total volume, or "5m": both platforms' last 5 minutes
@@ -610,8 +631,10 @@ async def set_auto_settings(request: AutoSettingsRequest) -> dict:
     """Set the auto trader's settings (for every market it trades), and pick its markets again."""
     paper_trader()
     try:
-        settings = auto_trader.check_settings(request.quantity, request.edge, request.min_volume, request.top,
-                                               request.rank_by)
+        current = bc.broadcaster.auto.settings
+        settings = auto_trader.check_settings(current.quantity if request.quantity is None else request.quantity,
+                                               current.edge if request.edge is None else request.edge,
+                                               request.min_volume, request.top, request.rank_by)
     except ValueError as error:
         raise HTTPException(422, str(error)) from error
     try:
