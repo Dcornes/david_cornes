@@ -117,3 +117,16 @@ def test_whole_games_books_are_kept_on_every_change_with_what_each_market_is() -
     off.record(market, depth)
     assert off.take() == ([], [])
 
+
+
+def test_history_builds_books_only_when_best_prices_move_or_every_quarter_second():
+    from trading import book_history
+    clock = [100.0]
+    history = book_history.History(enabled=lambda: True, clock=lambda: clock[0])
+    top = {"Kalshi": {"bids": [[0.40, 10]], "asks": [[0.42, 5]]}, "Polymarket": {"bids": [[0.39, 3]], "asks": [[0.43, 4]]}}
+    assert history.due("T", top)
+    assert not history.due("T", {**top, "Kalshi": {"bids": [[0.40, 99]], "asks": [[0.42, 5]]}})  # only a size: wait
+    assert history.due("T", {**top, "Kalshi": {"bids": [[0.41, 10]], "asks": [[0.42, 5]]}})  # a best price moved
+    clock[0] += book_history.SIZE_SECONDS
+    assert history.due("T", {**top, "Kalshi": {"bids": [[0.41, 10]], "asks": [[0.42, 5]]}})  # a quarter second on
+    assert not history.due(None, top)

@@ -106,13 +106,22 @@ def market_info(pair, recording_id: int) -> dict:
             "start": pair.start, "recording_id": recording_id}
 
 
-def find(source, recording: Recording, now: datetime) -> tuple[list[tuple[dict, object]], str | None, str | None]:
+def by_group(source) -> dict[str, list]:
+    """The listed pairs by group: looked through once a refresh, not once per recording."""
+    groups: dict[str, list] = {}
+    for pair in list(source.known_pairs.values()):
+        groups.setdefault(pair.group, []).append(pair)
+    return groups
+
+
+def find(source, recording: Recording, now: datetime, groups: dict[str, list] | None = None) -> tuple[list[tuple[dict, object]], str | None, str | None]:
     """A recording's markets the app lists now: ([(market info, the Pair to stream, or None when it
     streams anyway)], its start (ISO) or None, a label) ."""
     found: list[tuple[dict, object]] = []
     start = label = None
+    groups = by_group(source) if groups is None else groups
     if recording.kind == "btc":
-        for pair in list(source.known_pairs.values()):
+        for pair in groups.get(extras.BTC_GROUP, []):
             if pair.group != extras.BTC_GROUP or auto_trader.instrument_group({"group": pair.group, "kind": pair.kind}) != recording.kalshi_id:
                 continue
             settles = parse_time(pair.start) if pair.start else None
@@ -129,7 +138,7 @@ def find(source, recording: Recording, now: datetime) -> tuple[list[tuple[dict, 
                            "polymarket_is_yes": p.long == k.away, "group": k.event_ticker, "kind": "Winner",
                            "title": k.title, "start": getattr(p, "start", None), "recording_id": recording.id}, None))
             start, label, event = getattr(p, "start", None), k.title, k.event_ticker
-    for pair in list(source.known_pairs.values()):
+    for pair in (groups.get(event, []) if event else []) + groups.get(extras.SOCCER_GROUP, []):
         mine = (pair.kind == "Winner" and event and pair.group == event) or (
             pair.group == extras.SOCCER_GROUP and (
                 (event and pair.kalshi_ticker.startswith(event + "-"))
@@ -203,11 +212,12 @@ class Recorder:
         now = now or datetime.now(timezone.utc)
         markets: dict[str, dict] = {}
         to_stream: list = []
+        groups = by_group(source)
         for recording in self.recordings.values():
             if recording.finished():
                 self.status[recording.id] = "stopped" if recording.stopped_at else "done"
                 continue
-            found, start, label = find(source, recording, now)
+            found, start, label = find(source, recording, now, groups)
             if label and not recording.label:
                 recording.label = label
             begins = recording.start_at or (parse_time(start) if start else None) or recording.created_at

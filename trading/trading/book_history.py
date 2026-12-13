@@ -51,11 +51,28 @@ class History:
     def __init__(self, enabled=lambda: db.engine() is not None and os.environ.get("BOOK_HISTORY", "").lower() != "off",
                  clock=time.time) -> None:
         self.enabled, self.clock = enabled, clock
+        self.checked: dict[str, tuple] = {}  # ticker -> (best prices, when the books were last looked at)
         self.last: dict[str, tuple] = {}  # Kalshi ticker -> (its books as last kept, best prices, best levels, when)
         self.described: set[str] = set()  # tickers whose book_history_markets row was queued this run
         self.waiting: queue.SimpleQueue = queue.SimpleQueue()  # ("market" | "book", row)
         self._thread: threading.Thread | None = None
         self.broken = False  # the tables aren't there (the migration hasn't run): stop trying
+
+    def due(self, ticker: str | None, top: dict) -> bool:
+        """Worth building a market's books to look at? Yes when a best price moved (from `top`, each
+        platform's best bid and ask, cheap to get), else at most every SIZE_SECONDS: building them on
+        every change was too slow for Bitcoin's 15-minute books (hundreds a second), which held up the
+        event loop for seconds."""
+        if not ticker:
+            return False
+        prices = tuple(sorted((platform, tuple(book.get("bids", [])[:1] and [book["bids"][0][0]]),
+                               tuple(book.get("asks", [])[:1] and [book["asks"][0][0]])) for platform, book in top.items() if book))
+        now = self.clock()
+        last = self.checked.get(ticker)
+        if last is not None and last[0] == prices and now - last[1] < SIZE_SECONDS:
+            return False
+        self.checked[ticker] = (prices, now)
+        return True
 
     def record(self, market: dict, depth: dict) -> None:
         """A market's books changed: queue them if they differ from the last kept. `market`: its

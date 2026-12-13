@@ -162,10 +162,14 @@ class GameBroadcaster(Listings, RestingOrders, AutoExecution, OrderFlow, QuoteBr
         tape = book_tape.TAPE
         taped = not tape.broken and (symbol in self.auto.selected or self.paper.has_open(symbol) or symbol in tape.capturing)
         market = self.history_market(symbol)
+        if market is not None and not taped:  # only for the history: skip the books unless they may have moved enough
+            snapshot = self.latest.get(symbol)
+            if not snapshot or not book_history.HISTORY.due(market.get("kalshi_ticker"), paper_trading.top_depth(snapshot)):
+                return
         if not (taped or market):
             return
         try:
-            depth = self.depth(symbol, book_tape.BOOK_LEVELS)
+            depth = self.depth(symbol, book_tape.BOOK_LEVELS if taped else book_history.LEVELS)
             if taped:
                 tape.record(symbol, depth)
             if market:
