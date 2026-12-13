@@ -24,6 +24,8 @@ export interface LegendItem {
 
 const W = 640;
 const H = 240;
+const COMPACT_W = 540;
+const COMPACT_H = 220;
 const PAD = { left: 56, right: 14, top: 12, bottom: 34 };
 
 /** About `count` round tick values covering low to high. */
@@ -193,8 +195,14 @@ export class XYChart {
    * and listed, instead of snapping to a point (hovering a point still shows its own tooltip). */
   readonly trends = input<Trend[]>([]);
 
-  protected readonly w = W;
-  protected readonly h = H;
+  /** A smaller chart, for two side by side: a narrower drawing, so its text stays the same size. */
+  readonly compact = input(false);
+  protected get w(): number {
+    return this.compact() ? COMPACT_W : W;
+  }
+  protected get h(): number {
+    return this.compact() ? COMPACT_H : H;
+  }
   protected readonly pad = PAD;
   protected readonly hover = signal<{ cx: number; cy: number; tip: string } | null>(null);
 
@@ -208,6 +216,7 @@ export class XYChart {
       return;
     }
     const { dots, x0, x1 } = this.geometry();
+    const W = this.w;
     const x = Math.min(W - PAD.right, Math.max(PAD.left, ((event.clientX - box.left) / box.width) * W));
     this.cross.set({ x, value: x0 + ((x - PAD.left) / (W - PAD.left - PAD.right)) * (x1 - x0) });
     if (this.trends().length) {
@@ -263,6 +272,7 @@ export class XYChart {
       xTickValues = niceTicks(x0, x1, 5).filter((t) => t >= x0 && t <= x1);
     }
     const fx = (x: number) => (log ? (Math.log10(x) - Math.log10(x0)) / (Math.log10(x1) - Math.log10(x0)) : (x - x0) / (x1 - x0));
+    const W = this.w, H = this.h;
     const sx = (x: number) => PAD.left + fx(x) * (W - PAD.left - PAD.right);
     const sy = (y: number) => PAD.top + (1 - (y - y0) / (y1 - y0)) * (H - PAD.top - PAD.bottom);
     const dots = points.map((p) => ({ cx: sx(p.x), cy: sy(p.y), color: p.color, tip: p.tip }));

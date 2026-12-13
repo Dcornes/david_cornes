@@ -190,16 +190,23 @@ const SLOW_MS = 1000;
 
         <section class="card" aria-label="Net P/L by market price">
           <app-group-picker class="group-pick" [(selected)]="midGroup" [counts]="groupCounts()" />
-          <h3>Net P/L by market price <span class="muted">each dot a fill: the market's YES price when it filled (the middle of its two legs) against its net; lines: averages of the fills within 5¢, followed by the pointer</span></h3>
-          <app-xy-chart [points]="midPoints()" [legend]="winLoss" [trends]="midTrends()" [crosshair]="true" [crossFormat]="midCross"
+          <h3>Net P/L by fill price <span class="muted">each dot a fill against its net; lines: averages of the fills within 5¢, followed by the pointer</span></h3>
+          <div class="row even inner">
+            <div>
+          <h4>By market price <span class="muted">the YES mid when it filled (the middle of its two legs)</span></h4>
+          <app-xy-chart [compact]="true" [points]="midPoints()" [legend]="winLoss" [trends]="midTrends()" [crosshair]="true" [crossFormat]="midCross"
                         label="Each fill's net P/L against the market's mid price when it filled, with the average, the average win and the average loss"
                         xLabel="Market mid when filled (¢)" yLabel="Net P/L ($)" [xFormat]="plainCentTick" [yFormat]="dollarTick"
                         empty="No fills with a filled leg yet." />
-          <h3 class="gap">Net P/L by Polymarket fill price <span class="muted">each dot a fill: the YES price its Polymarket leg filled at (the limit, for a resting order) against its net; same group as above, lines as above</span></h3>
-          <app-xy-chart [points]="polyPoints()" [legend]="winLoss" [trends]="polyTrends()" [crosshair]="true" [crossFormat]="polyCross"
+            </div>
+            <div>
+          <h4>By Polymarket fill price <span class="muted">the YES price its Polymarket leg filled at (the limit, for a resting order)</span></h4>
+          <app-xy-chart [compact]="true" [points]="polyPoints()" [legend]="winLoss" [trends]="polyTrends()" [crosshair]="true" [crossFormat]="polyCross"
                         label="Each fill's net P/L against the price its Polymarket leg filled at, with the average, the average win and the average loss"
                         xLabel="Polymarket fill price (¢)" yLabel="Net P/L ($)" [xFormat]="plainCentTick" [yFormat]="dollarTick"
                         empty="No fills with a filled Polymarket leg yet." />
+            </div>
+          </div>
           <h3 class="gap">By market price <span class="muted">10¢ bands of the mid when filled; fill cost: planned net minus actual (live), above zero the legs filled worse</span></h3>
           <div class="scroll">
             <table>
@@ -473,6 +480,7 @@ const SLOW_MS = 1000;
     .card h3 { margin: 0 0 0.5rem; font-size: 0.875rem; }
     .card h3 .muted { font-weight: 400; font-size: 0.75rem; }
     .card h3.gap { margin-top: 1rem; }
+    .card h4 { margin: 0 0 0.3rem; font-size: 0.8rem; font-weight: 600; }
     .group-pick { float: right; font-size: 0.75rem; color: var(--muted); }
     .group-pick select { margin-left: 0.35rem; }
     tr.losing th, tr.losing td { background: color-mix(in srgb, #e34948 12%, transparent); }
