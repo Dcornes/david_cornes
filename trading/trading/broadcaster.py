@@ -126,6 +126,8 @@ class GameBroadcaster(Listings, RestingOrders, AutoExecution, OrderFlow, QuoteBr
         self.auto.on_stop = lambda: self.rester.pull_all("the auto trader stopped")
         self.order_stream_up = False  # Polymarket US's private websocket (its order updates) is connected
         self._resting: set[asyncio.Task] = set()  # resting orders' placings, cancels and hedges under way
+        self.kalshi_shards: dict[str, int] = {}  # Kalshi ticker -> its exchange shard (see available_for)
+        self._shard_lookups: set[str] = set()  # tickers whose shard is being looked up
         self.stopping = False  # the server is stopping: no new resting orders (cancel_resting_on_exit)
         self._publish_soon: asyncio.TimerHandle | None = None  # a coalesced publish waiting (publish_paper_soon)
         self._by_symbol: tuple[tuple, dict] = ((), {})  # the games on show by symbol, for fee_rates

@@ -72,15 +72,15 @@ class RestingOrders:
         if live and not self.order_stream_up:
             return "Polymarket's order stream isn't connected"
         for platform in PLATFORMS:
-            available = self.available(platform, live)
+            available, where = self.available_for(platform, live, symbol)
             if available is None:
-                return f"{platform}'s balance isn't known"
+                return f"{where}'s balance isn't known"
             if live and platform == "Polymarket":  # its buying power leaves out what resting orders hold
                 available += sum(q.left() for q in self.rester.quotes.values() if q.live)
             if not live:
                 available -= self.rester.held()
             if available < quantity:
-                return f"not enough on {platform}{'' if live else ' (paper)'}: {available:.2f} for {quantity} contracts"
+                return f"not enough on {where}{'' if live else ' (paper)'}: {available:.2f} for {quantity} contracts"
         return None
 
     def _rest_task(self, coroutine) -> None:

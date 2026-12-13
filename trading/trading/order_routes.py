@@ -56,14 +56,18 @@ async def place_orders(requests: list[PaperOrderRequest]) -> list[int]:
     instruments = bc.broadcaster.instruments()
     live = bc.broadcaster.live_status()["on"]
     if live:  # both legs of every order must fit: each fill costs up to $1 a contract on each platform
-        total = sum(min(r.quantity, r.clip or r.quantity) for r in requests)  # a reload order holds one clip
-        for platform in PLATFORMS:
-            balance = bc.broadcaster.exchange_balances.get(platform) or {}
-            if balance.get("available") is None:
-                raise HTTPException(409, f"{platform}'s available balance isn't known yet, so a live order can't be checked against it")
-            if balance["available"] < total:
-                raise HTTPException(409, f"{platform} has ${balance['available']:.2f} available: not enough for "
-                                         f"{total:g} contracts ($1 each), so one leg could fill alone")
+        for platform in PLATFORMS:  # Kalshi: each market's own exchange shard (see available_for)
+            totals: dict[str, list] = {}
+            for r in requests:  # a reload order holds one clip
+                available, where = bc.broadcaster.available_for(platform, True, r.symbol)
+                totals.setdefault(where, [available, 0.0])[1] += min(r.quantity, r.clip or r.quantity)
+            for where, (available, total) in totals.items():
+                if available is None:
+                    raise HTTPException(409, f"{where}'s available balance isn't known yet, so a live order can't be checked "
+                                             "against it" + ("; try again in a moment" if "shard" in where else ""))
+                if available < total:
+                    raise HTTPException(409, f"{where} has ${available:.2f} available: not enough for "
+                                             f"{total:g} contracts ($1 each), so one leg could fill alone")
     try:
         ids = await asyncio.to_thread(order_store.order_ids, len(requests))
     except Exception as error:  # the database is there but didn't answer: don't reuse an id

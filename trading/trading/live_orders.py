@@ -252,7 +252,9 @@ async def send_kalshi(client: httpx.AsyncClient, key: kalshi_ws.KalshiKey, ticke
 async def kalshi_balance(key: kalshi_ws.KalshiKey, client: httpx.AsyncClient | None = None) -> dict:
     """The Kalshi account's available balance (GET /portfolio/balance; Kalshi's websocket has no
     balance channel): {"available", "portfolio_value" (dollars), "at" (when Kalshi last changed it,
-    ms), "error"}."""
+    ms), "shards" (exchange index -> available dollars, from balance_breakdown; None if Kalshi
+    didn't send it), "error"}. Kalshi keeps cash per exchange shard and an API order spends only
+    its market's shard, so "available" (every shard added up) can pass while the shard can't pay."""
     own = client is None
     client = client or rate_limits.client(timeout=TIMEOUT)
     try:
@@ -263,7 +265,7 @@ async def kalshi_balance(key: kalshi_ws.KalshiKey, client: httpx.AsyncClient | N
     except (httpx.HTTPError, ValueError) as error:
         detail = f"HTTP {error.response.status_code}" if isinstance(error, httpx.HTTPStatusError) else error.__class__.__name__
         log.warning("Couldn't get Kalshi's balance (%s)", detail)
-        return {"available": None, "portfolio_value": None, "at": None, "error": f"Couldn't get it ({detail})"}
+        return {"available": None, "portfolio_value": None, "at": None, "shards": None, "error": f"Couldn't get it ({detail})"}
     finally:
         if own:
             await client.aclose()
@@ -272,8 +274,35 @@ async def kalshi_balance(key: kalshi_ws.KalshiKey, client: httpx.AsyncClient | N
         available = number(reply["balance"]) / 100  # cents
     value = number(reply.get("portfolio_value_dollars"))
     updated = number(reply.get("updated_ts"))
+    shards = None
+    if isinstance(reply.get("balance_breakdown"), list):
+        shards = {}
+        for part in reply["balance_breakdown"]:
+            index, dollars = (part or {}).get("exchange_index"), number((part or {}).get("balance"))
+            if isinstance(index, int) and dollars is not None:
+                shards[index] = shards.get(index, 0.0) + dollars
     return {"available": available, "portfolio_value": value,
-            "at": int(updated * 1000) if updated and updated < 1e11 else updated, "error": None}
+            "at": int(updated * 1000) if updated and updated < 1e11 else updated, "shards": shards, "error": None}
+
+
+KALSHI_MARKETS = "/markets"
+
+
+async def kalshi_shard(client: httpx.AsyncClient, ticker: str) -> int | None:
+    """The exchange shard (exchange_index) a Kalshi market lives on, from GET /markets (public; a
+    market never moves shard), or None if it couldn't be had."""
+    try:
+        response = await rate_limits.limited(client, rate_limits.KALSHI_READ, "GET", KALSHI_API + KALSHI_MARKETS,
+                                             dict, cost=KALSHI_COST, retries=READ_RETRIES, params={"tickers": ticker})
+        response.raise_for_status()
+        markets = response.json().get("markets") or []
+    except (httpx.HTTPError, ValueError) as error:
+        log.warning("Couldn't get Kalshi's shard for %s (%s)", ticker, error.__class__.__name__)
+        return None
+    for market in markets:
+        if market.get("ticker") == ticker and isinstance(market.get("exchange_index"), int):
+            return market["exchange_index"]
+    return None
 
 
 PM_ORDERS = "/v1/orders"

@@ -109,7 +109,7 @@ def test_kalshis_available_balance_is_read_over_rest() -> None:
     reply = {"balance": 12345, "balance_dollars": "123.4500", "portfolio_value_dollars": "150.00", "updated_ts": 1765100000}
     balance = asyncio.run(live_orders.kalshi_balance(key(), mocked(reply, 200, seen)))
     assert seen[0].method == "GET" and seen[0].url.path == "/trade-api/v2/portfolio/balance"
-    assert balance == {"available": 123.45, "portfolio_value": 150.0, "at": 1765100000000, "error": None}
+    assert balance == {"available": 123.45, "portfolio_value": 150.0, "at": 1765100000000, "shards": None, "error": None}
     cents_only = asyncio.run(live_orders.kalshi_balance(key(), mocked({"balance": 500}, 200)))
     assert cents_only["available"] == 5.0
     failed = asyncio.run(live_orders.kalshi_balance(key(), mocked({}, 401)))
@@ -389,3 +389,21 @@ def test_market_limits() -> None:
     assert live_orders.market_limit("sell", 0.40, None) == 0.01
     assert live_orders.market_limit("sell", 0.40, 5) == 0.35
     assert live_orders.market_limit("buy", 0.97, 5) == 0.99
+
+
+def test_kalshis_balance_is_read_per_exchange_shard() -> None:
+    reply = {"balance_dollars": "30.00", "balance_breakdown": [
+        {"exchange_index": 0, "balance": "25.5000"}, {"exchange_index": 2, "balance": "0.4000"},
+        {"exchange_index": 3, "balance": "4.1000"}]}
+    balance = asyncio.run(live_orders.kalshi_balance(key(), mocked(reply, 200)))
+    assert balance["available"] == 30.0 and balance["shards"] == {0: 25.5, 2: 0.4, 3: 4.1}
+    assert asyncio.run(live_orders.kalshi_balance(key(), mocked({"balance_dollars": "5"}, 200)))["shards"] is None
+
+
+def test_a_kalshi_markets_shard_is_read_from_its_market() -> None:
+    seen: list = []
+    reply = {"markets": [{"ticker": "KXBTC-1", "exchange_index": 2}]}
+    assert asyncio.run(live_orders.kalshi_shard(mocked(reply, 200, seen), "KXBTC-1")) == 2
+    assert seen[0].url.path == "/trade-api/v2/markets" and seen[0].url.params["tickers"] == "KXBTC-1"
+    assert asyncio.run(live_orders.kalshi_shard(mocked({"markets": []}, 200), "KXBTC-1")) is None
+    assert asyncio.run(live_orders.kalshi_shard(mocked({}, 500), "KXBTC-1")) is None

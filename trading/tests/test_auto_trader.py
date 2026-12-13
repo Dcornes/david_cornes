@@ -337,3 +337,24 @@ def test_its_pnl_by_market_is_rebuilt_from_what_the_legs_really_filled_at() -> N
     tallies = auto_trader.tallies_of([live, paper, by_hand])
     assert (tallies["live"]["BTC"].contracts, tallies["live"]["BTC"].net) == (0.0, -0.0158)  # one-sided: no profit, a fee
     assert (tallies["paper"]["BTC"].fills, tallies["paper"]["BTC"].net) == (1, 0.06)
+
+
+def test_live_checks_the_kalshi_shard_the_market_is_on(source, monkeypatch) -> None:
+    monkeypatch.setattr(source, "instruments", lambda: {"Cowboys win": {"Kalshi": "KX-DAL", "Polymarket": "pm"}})
+    source.exchange_balances["Kalshi"]["shards"] = {0: 99.5, 3: 0.5}  # $100 in all, but its shard is nearly empty
+    looked: list = []
+    monkeypatch.setattr(source, "look_up_shard", looked.append)
+    asyncio.run(asyncio.sleep(0, source.publish(far())))  # shard not known yet: no trade, and it's looked up
+    assert source.sent == [] and looked == ["KX-DAL"]
+    assert "Kalshi shard" in source.auto.activity["Cowboys win"].note
+    source.kalshi_shards["KX-DAL"] = 3
+    asyncio.run(asyncio.sleep(0, source.publish(far())))
+    assert source.sent == [] and "Not enough on Kalshi shard 3: 0.50" in source.auto.activity["Cowboys win"].note
+    source.exchange_balances["Kalshi"]["shards"][3] = 20.0
+
+    async def run():
+        source.publish(far())
+        await settle(source)
+
+    asyncio.run(run())
+    assert source.sent and source.sent[0]["live"]  # its shard can pay now: it trades

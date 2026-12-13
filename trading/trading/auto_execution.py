@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 
 from prediction_markets import extras
 
-from trading import auto_trader, latency, live_orders, order_store, paper_trading
+from trading import auto_trader, latency, live_orders, order_sender, order_store, paper_trading
 from trading.common import MATCH_DEPTH, PLATFORMS
 
 log = logging.getLogger(__name__)
@@ -97,10 +97,10 @@ class AutoExecution:
         quantity = auto.settings.quantity
         activity = auto.note(symbol)
         for platform in PLATFORMS:  # both legs must fit: up to $1 a contract on each platform
-            available = self.available(platform, live)
+            available, where = self.available_for(platform, live, symbol)
             if available is None or available < quantity:
-                note = (f"{platform}'s balance isn't known" if available is None
-                        else f"Not enough on {platform}{'' if live else ' (paper)'}: {available:.2f} for {quantity} contracts")
+                note = (f"{where}'s balance isn't known" if available is None
+                        else f"Not enough on {where}{'' if live else ' (paper)'}: {available:.2f} for {quantity} contracts")
                 if activity.note != note:
                     activity.note = note
                     self.publish_paper()
@@ -164,6 +164,48 @@ class AutoExecution:
             auto.pending.pop(symbol, None)
             activity.note = "Prices moved before it traded"
         self.publish_paper()
+
+    def available_for(self, platform: str, live: bool, symbol: str | None) -> tuple[float | None, str]:
+        """Like available, for an order in `symbol`, and what the money is called in a note. Live on
+        Kalshi it's the market's own exchange shard's cash ("Kalshi shard 2"): an API order spends
+        only that shard, so the account total could pass while the shard can't pay and Kalshi refuses
+        the leg (insufficient_balance) after the other leg has filled. None, "Kalshi's shard", until
+        the market's shard is known (it's looked up now). If Kalshi sent no per-shard balances, the
+        account total, as before."""
+        available = self.available(platform, live)
+        if not live or platform != "Kalshi" or symbol is None or available is None:
+            return available, platform
+        shards = (self.exchange_balances.get("Kalshi") or {}).get("shards")
+        if not shards:
+            return available, platform
+        ticker = (self.instruments().get(symbol) or {}).get("Kalshi")
+        index = self.kalshi_shards.get(ticker) if ticker else None
+        if index is None:
+            if ticker:
+                self.look_up_shard(ticker)
+            return None, "this market's Kalshi shard"
+        return shards.get(index, 0.0), f"Kalshi shard {index}"
+
+    def look_up_shard(self, ticker: str) -> None:
+        """Find (once, in the background) which Kalshi exchange shard a market is on."""
+        if ticker in self.kalshi_shards or ticker in self._shard_lookups:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._shard_lookups.add(ticker)
+
+        async def look() -> None:
+            try:
+                index = await order_sender.SENDER.run(lambda client: live_orders.kalshi_shard(client, ticker))
+                if index is not None:
+                    self.kalshi_shards[ticker] = index
+            finally:
+                self._shard_lookups.discard(ticker)
+        task = loop.create_task(look())
+        self._resting.add(task)
+        task.add_done_callback(self._resting.discard)
 
     def available(self, platform: str, live: bool) -> float | None:
         """A platform's money free for new orders: the real account's (live), or the paper
