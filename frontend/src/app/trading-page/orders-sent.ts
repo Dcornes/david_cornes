@@ -1,7 +1,9 @@
 import { DatePipe, DecimalPipe } from '@angular/common';
 import { Component, computed, input, signal } from '@angular/core';
-import { PaperFill, PaperOrder, TradingStrategy } from '../predictions-page/paper';
-import { Hedge, hedgeOfAll, TradeLegs } from './trade-legs';
+import { PaperFill, PaperLeg, PaperOrder, TradingStrategy } from '../predictions-page/paper';
+import { groupName, INSTRUMENT_GROUPS } from './settings-view';
+import { asked, filled, Hedge, hedgeOf, hedgeOfAll } from './trade-legs';
+import { Expansion } from './expansion';
 
 interface Row {
   order: PaperOrder;
@@ -43,7 +45,8 @@ const ROWS = 300;
  */
 @Component({
   selector: 'app-orders-sent',
-  imports: [DatePipe, DecimalPipe, TradeLegs],
+  imports: [DatePipe, DecimalPipe],
+  styleUrl: './sheet.css',
   template: `
     <section class="card" aria-labelledby="orders-sent-title">
       <h2 id="orders-sent-title">Orders <span class="muted">every order from this screen and the auto trader ({{ live() ? 'live' : 'paper' }}), with its fills</span></h2>
@@ -62,6 +65,13 @@ const ROWS = 300;
           <select aria-label="Market" [value]="market()" (change)="market.set($any($event.target).value)">
             <option value="">All</option>
             @for (m of markets(); track m) { <option [value]="m">{{ m }}</option> }
+          </select>
+        </label>
+        <label>Group
+          <select aria-label="Group" [value]="group()" (change)="group.set($any($event.target).value)">
+            <option value="">All</option>
+            @for (g of groups; track g.id) { <option [value]="g.id">{{ g.short }}</option> }
+            <option value="none">Not known</option>
           </select>
         </label>
         <label>Side
@@ -88,6 +98,10 @@ const ROWS = 300;
           <input type="date" aria-label="To date" [value]="to()" [min]="from() || null" (change)="to.set($any($event.target).value)" />
         </label>
         @if (filtered()) { <button type="button" class="clear" (click)="clear()">Clear filters</button> }
+        <span class="expand-all">
+          <button type="button" (click)="expand.expandAll()" [disabled]="expand.expanded()">Expand all</button>
+          <button type="button" (click)="expand.collapseAll()" [disabled]="expand.collapsed()">Collapse all</button>
+        </span>
         <span class="muted">{{ matching().length }} of {{ all().length }} orders · {{ unhedgedCount() }} unhedged</span>
       </div>
       @if (strategyId() != null) {
@@ -110,11 +124,11 @@ const ROWS = 300;
         </div>
       }
       <div class="scroll">
-        <table>
+        <table class="sheet">
           <thead>
             <tr>
-              <th scope="col"><span class="visually-hidden">Open</span></th>
-              <th scope="col">Placed</th><th scope="col" class="name">Market</th><th scope="col">Side</th><th scope="col">Limit</th>
+              <th scope="col" class="toggle-cell"><span class="visually-hidden">Open</span></th>
+              <th scope="col">Placed</th><th scope="col" class="name">Market</th><th scope="col" class="name" title="Its market's instrument group">Group</th><th scope="col">Side</th><th scope="col">Limit</th>
               <th scope="col">Qty</th><th scope="col">Filled</th><th scope="col">Status</th><th scope="col" title="The settings it was placed under (both tabs'): click to see them">Strategy</th><th scope="col">Fills</th><th scope="col">Last fill</th>
               <th scope="col" title="Whether every fill's two legs filled the same number of contracts">Hedged</th>
               <th scope="col">Net P/L ($)</th>
@@ -122,9 +136,9 @@ const ROWS = 300;
           </thead>
           <tbody>
             @for (r of rows(); track r.order.id) {
-              @let open = opened().has(r.order.id);
-              <tr [class.unhedged]="r.hedge.state === 'unhedged'">
-                <td>
+              @let open = expand.isOpen(r.order.id);
+              <tr class="summary" [class.unhedged]="r.hedge.state === 'unhedged'">
+                <td class="toggle-cell">
                   @if (r.fills.length) {
                     <button type="button" class="toggle" [attr.aria-expanded]="open" [attr.aria-label]="(open ? 'Close ' : 'Open ') + 'order ' + r.order.id + ' fills'" (click)="toggle(r.order.id)">
                       <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true" [class.open]="open"><path d="M3 1.5 7 5l-4 3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>
@@ -133,6 +147,7 @@ const ROWS = 300;
                 </td>
                 <td>{{ r.order.placed | date: 'MMM d, h:mm:ss.SSS a' }}</td>
                 <th scope="row" class="name">{{ r.order.symbol }} <span class="muted">{{ r.order.book }}</span></th>
+                <td class="name">{{ groupName(r.order.group) || '–' }}</td>
                 <td [class]="r.order.side">{{ r.order.side === 'buy' ? 'Buy' : 'Sell' }}</td>
                 <td>{{ r.order.price | number: '1.2-4' }}</td>
                 <td>{{ r.order.quantity | number: '1.0-2' }}</td>
@@ -149,18 +164,31 @@ const ROWS = 300;
                 <td [class.pos]="net(r) > 0" [class.neg]="net(r) < 0">{{ r.fills.length ? (net(r) | number: '1.2-2') : '–' }}</td>
               </tr>
               @if (open) {
-                @for (f of r.fills; track $index) {
-                  <tr class="detail">
-                    <td></td>
-                    <td colspan="12">
-                      <p class="small"><strong>Fill {{ $index + 1 }}</strong> · {{ f.at | date: 'h:mm:ss.SSS a' }} · {{ f.quantity | number: '1.0-2' }} at {{ f.price | number: '1.2-4' }}{{ f.resting ? ' · resting' : '' }}</p>
-                      <app-trade-legs [fill]="f" />
-                    </td>
-                  </tr>
+                @for (f of r.fills; track $index; let n = $index) {
+                  @let fh = hedgeOf(f);
+                  @for (leg of f.legs; track leg.platform; let first = $first) {
+                    @let got = legFilled(f, leg);
+                    <tr class="leg">
+                      <td class="toggle-cell"></td>
+                      <td>{{ first ? (f.at | date: 'h:mm:ss.SSS a') : '' }}</td>
+                      <th scope="row" class="name">{{ leg.platform }}@if (leg.platform === 'Kalshi' && f.ticker) { <span class="muted">{{ f.ticker }}</span> }</th>
+                      <td class="name muted" [title]="f.quantity + ' at ' + f.price + (f.resting ? ' (resting)' : '')">{{ first ? 'Fill ' + (n + 1) + (f.resting ? ' · resting' : '') : '' }}</td>
+                      <td [class]="leg.action">{{ leg.action === 'buy' ? 'Buy' : 'Sell' }} YES</td>
+                      <td>{{ leg.limit_price == null ? '–' : (leg.limit_price | number: '1.2-4') }}</td>
+                      <td>{{ legAsked(f) | number: '1.0-2' }}</td>
+                      <td [class.short]="got < legAsked(f) - 1e-9">{{ got | number: '1.0-2' }} at {{ leg.price | number: '1.2-4' }}</td>
+                      <td [class.short]="!!leg.status && leg.status !== 'paper' && leg.status !== 'filled'">{{ leg.status ?? 'paper' }}</td>
+                      <td></td>
+                      <td>{{ leg.fee == null ? '–' : 'fee ' + (leg.fee | number: '1.2-4') }}</td>
+                      <td class="text" [title]="legText(leg)">{{ legText(leg) || '–' }}</td>
+                      <td [class]="'hedge ' + fh.state">{{ first ? hedgeText(fh) : '' }}</td>
+                      <td [class.pos]="first && f.net_pnl > 0" [class.neg]="first && f.net_pnl < 0">{{ first ? (f.net_pnl | number: '1.2-2') : '' }}</td>
+                    </tr>
+                  }
                 }
               }
             } @empty {
-              <tr><td colspan="13" class="muted">{{ all().length ? 'No orders match the filters.' : 'No orders yet.' }}</td></tr>
+              <tr><td colspan="14" class="muted">{{ all().length ? 'No orders match the filters.' : 'No orders yet.' }}</td></tr>
             }
           </tbody>
         </table>
@@ -182,11 +210,7 @@ const ROWS = 300;
     .tools select { padding: 0.15rem 0.3rem; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); font: inherit; margin-left: 0.25rem; }
     .clear { padding: 0.15rem 0.6rem; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); font: inherit; cursor: pointer; }
     .tools input[type='search'] { min-width: 14rem; padding: 0.2rem 0.5rem; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); font: inherit; }
-    .scroll { overflow: auto; max-height: 60vh; border: 1px solid var(--line); border-radius: 8px; }
-    table { width: 100%; border-collapse: collapse; font-size: 0.75rem; font-variant-numeric: tabular-nums; }
-    th, td { padding: 0.25rem 0.5rem; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; }
-    thead th { position: sticky; top: 0; z-index: 1; background: var(--surface); color: var(--muted); font-weight: 600; }
-    th[scope='row'] { font-weight: 400; }
+    .scroll { overflow: auto; max-height: 60vh; }
     .name { text-align: left; }
     .muted { color: var(--muted); }
     .toggle { padding: 0.1rem; border: 0; background: none; color: var(--muted); cursor: pointer; }
@@ -260,12 +284,15 @@ export class OrdersSent {
   protected readonly statusLabel = computed(() => (this.status().size ? STATUSES.filter((s) => this.status().has(s)).join(', ') : 'All'));
   protected readonly market = signal('');
   protected readonly side = signal('');
+  protected readonly group = signal('');
+  protected readonly groups = INSTRUMENT_GROUPS;
+  protected readonly groupName = groupName;
   protected readonly hedged = signal('');
   protected readonly since = signal('');
   /** Days placed, from and to (yyyy-mm-dd on this computer's clock, both included; '' for open-ended). */
   protected readonly from = signal('');
   protected readonly to = signal('');
-  protected readonly filtered = computed(() => !!(this.search() || this.status().size || this.market() || this.side() || this.hedged() || this.since() || this.from() || this.to()));
+  protected readonly filtered = computed(() => !!(this.search() || this.status().size || this.market() || this.group() || this.side() || this.hedged() || this.since() || this.from() || this.to()));
   protected readonly markets = computed(() => [...new Set(this.orders().map((o) => o.symbol))].sort());
   protected readonly counts = computed(() => {
     const counts: Record<string, number> = {};
@@ -274,7 +301,8 @@ export class OrdersSent {
     }
     return counts;
   });
-  protected readonly opened = signal(new Set<number>());
+  /** Which orders show their fills' legs (Expand all / Collapse all, or one at a time). */
+  protected readonly expand = new Expansion<number>();
 
   protected readonly all = computed<Row[]>(() => {
     const byOrder = new Map<number, PaperFill[]>();
@@ -300,6 +328,7 @@ export class OrdersSent {
       words.every((w) => `${r.order.symbol} ${r.order.id}`.toLowerCase().includes(w))
       && (!this.status().size || this.status().has(r.order.status))
       && (!this.market() || r.order.symbol === this.market())
+      && (!this.group() || (r.order.group ?? 'none') === this.group())
       && (!this.side() || r.order.side === this.side())
       && (!this.hedged() || r.hedge.state === this.hedged())
       && (!from || r.order.placed >= from)
@@ -310,7 +339,7 @@ export class OrdersSent {
   protected readonly unhedgedCount = computed(() => this.all().filter((r) => r.hedge.state === 'unhedged').length);
 
   protected clear(): void {
-    for (const filter of [this.search, this.market, this.side, this.hedged, this.since, this.from, this.to]) {
+    for (const filter of [this.search, this.market, this.group, this.side, this.hedged, this.since, this.from, this.to]) {
       filter.set('');
     }
     this.status.set(this.empty());
@@ -331,11 +360,24 @@ export class OrdersSent {
   }
 
   protected toggle(id: number): void {
-    const next = new Set(this.opened());
-    if (!next.delete(id)) {
-      next.add(id);
-    }
-    this.opened.set(next);
+    this.expand.toggle(id);
+  }
+
+  protected readonly hedgeOf = hedgeOf;
+
+  protected legFilled(fill: PaperFill, leg: PaperLeg): number {
+    return filled(fill, leg);
+  }
+
+  protected legAsked(fill: PaperFill): number {
+    return asked(fill);
+  }
+
+  /** A leg's exchange order id, the platform's answer and any market hedge. */
+  protected legText(leg: PaperLeg): string {
+    const mh = leg.market_hedge;
+    const hedge = mh ? `market hedge ${mh.filled} of ${mh.quantity} filled${mh.price == null ? '' : ' at ' + mh.price} (${mh.status})` : '';
+    return [leg.exchange_order_id, hedge, leg.message].filter(Boolean).join(' · ');
   }
 
   protected net(r: Row): number {

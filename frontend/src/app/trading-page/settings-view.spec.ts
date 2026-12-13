@@ -14,6 +14,13 @@ describe('SettingsView', () => {
     return fixture;
   }
 
+  /** Press the table's Submit button and wait for the save. */
+  async function submit(fixture: ReturnType<typeof render>) {
+    fixture.detectChanges();
+    ((fixture.nativeElement as HTMLElement).querySelector('button[type=submit]') as HTMLButtonElement).click();
+    await fixture.whenStable();
+  }
+
   afterEach(() => vi.unstubAllGlobals());
 
   it('shows paper latency in paper mode, and the live cushion in live mode with its default when none is set', () => {
@@ -37,11 +44,13 @@ describe('SettingsView', () => {
     const box = (fixture.nativeElement as HTMLElement).querySelector('[aria-labelledby=latency-title] input[role=switch]') as HTMLInputElement;
     box.checked = true;
     box.dispatchEvent(new Event('change'));
-    await fixture.whenStable();
+    await submit(fixture);
     expect(fetchMock).toHaveBeenCalledWith('/api/predictions/trading/options', expect.objectContaining({ method: 'PUT' }));
     expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ paper_delay_on: true, paper_delay_ms: 250, cushion_cents: 3, fast_move_cents: null, fast_seconds: 2, max_past_cents: null,
       order_type: 'ioc', rest_edge_cents: 3, worst_hedge_cents: 2, unhedged_cap: 0, rest_markets: 3, min_rest_ms: 2000, settle_stop_seconds: 60, market_hedge: false, market_hedge_cents: null,
-      instrument_groups: null, rest_hold_cents: null, hedge_step_cents: 2 });
+      instrument_groups: null, rest_hold_cents: null, hedge_step_cents: 2, group_options: {},
+      min_bid_cents: null, max_ask_cents: null, skip_mid_from_cents: null, skip_mid_to_cents: null,
+      skip_mid2_from_cents: null, skip_mid2_to_cents: null });
     expect(emitted).toEqual([state]);
   });
 
@@ -50,10 +59,10 @@ describe('SettingsView', () => {
     const fixture = render(options, true);
     const field = (fixture.nativeElement as HTMLElement).querySelector('input[type=number]') as HTMLInputElement;
     field.value = '12';
-    field.dispatchEvent(new Event('change'));
-    await fixture.whenStable();
+    field.dispatchEvent(new Event('input'));
+    await submit(fixture);
     fixture.detectChanges();
-    expect(field.value).toBe('');
+    expect(field.value).toBe('12'); // kept, to fix or discard
     expect((fixture.nativeElement as HTMLElement).textContent).toContain('the cushion must be 0 to 10 cents');
   });
 
@@ -67,13 +76,13 @@ describe('SettingsView', () => {
       expect(text).toContain('Off: any edge past the threshold is traded.');
     }
     const fixture = render({ ...options, fast_seconds: 2 });
-    const fast = (fixture.nativeElement as HTMLElement).querySelector('input[placeholder=off]') as HTMLInputElement;
+    const fast = (fixture.nativeElement as HTMLElement).querySelector('#s-fast') as HTMLInputElement;
     fast.value = '3';
-    fast.dispatchEvent(new Event('change'));
-    await fixture.whenStable();
+    fast.dispatchEvent(new Event('input'));
+    await submit(fixture);
     expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual(expect.objectContaining({ fast_move_cents: 3, fast_seconds: 2, max_past_cents: null }));
     expect((render({ ...options, fast_move_cents: 3, fast_seconds: 2 }).nativeElement as HTMLElement).textContent)
-      .toContain('Skips while either price has moved 3¢ or more in the last 2 s.');
+      .toContain('while either price has moved 3¢ or more in the last 2 s.');
   });
 
   it('switches the auto trader to resting orders and shows their settings and orders', async () => {
@@ -85,7 +94,7 @@ describe('SettingsView', () => {
     const rest = el.querySelector('input[value=rest]') as HTMLInputElement;
     rest.checked = true;
     rest.dispatchEvent(new Event('change'));
-    await fixture.whenStable();
+    await submit(fixture);
     expect(JSON.parse(fetchMock.mock.calls[0][1].body).order_type).toBe('rest');
 
     fixture.componentRef.setInput('options', { ...options, order_type: 'rest', rest_edge_cents: 3, worst_hedge_cents: 2, unhedged_cap: 0 });
@@ -109,7 +118,7 @@ describe('SettingsView', () => {
     expect(box.checked).toBe(false);
     box.checked = true;
     box.dispatchEvent(new Event('change'));
-    await fixture.whenStable();
+    await submit(fixture);
     expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual(expect.objectContaining({ market_hedge: true, paper_delay_on: options.paper_delay_on }));
   });
 
@@ -121,7 +130,7 @@ describe('SettingsView', () => {
     expect(boxes.map((b) => b.checked)).toEqual([true, true, true, true, true, true]); // never set: all
     boxes[3].checked = false; // BTC daily
     boxes[3].dispatchEvent(new Event('change'));
-    await fixture.whenStable();
+    await submit(fixture);
     expect(JSON.parse(fetchMock.mock.calls[0][1].body).instrument_groups).toEqual(['football', 'basketball', 'soccer', 'btc_hourly', 'btc_15m']);
   });
 
@@ -134,8 +143,67 @@ describe('SettingsView', () => {
     expect(text).toContain('at least 1¢ a contract');
     const box = (fixture.nativeElement as HTMLElement).querySelector('input[aria-label^="Hold a resting order"]') as HTMLInputElement;
     box.value = '5';
-    box.dispatchEvent(new Event('change'));
-    await fixture.whenStable();
+    box.dispatchEvent(new Event('input'));
+    await submit(fixture);
     expect(JSON.parse(fetchMock.mock.calls[0][1].body).rest_hold_cents).toBe(5);
+  });
+
+  it('saves nothing until Submit, then every change at once; Discard puts them back', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({ orders: [], fills: [] }) });
+    vi.stubGlobal('fetch', fetchMock);
+    const fixture = render({ ...options, order_type: 'rest', rest_edge_cents: 3, worst_hedge_cents: 2 });
+    const el = fixture.nativeElement as HTMLElement;
+    const button = el.querySelector('button[type=submit]') as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    const edge = el.querySelector('#s-edge') as HTMLInputElement;
+    const worst = el.querySelector('#s-worst') as HTMLInputElement;
+    edge.value = '5';
+    edge.dispatchEvent(new Event('input'));
+    worst.value = '4';
+    worst.dispatchEvent(new Event('input'));
+    fixture.detectChanges();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(el.textContent).toContain('2 unsaved changes');
+    expect(el.querySelectorAll('tr.changed').length).toBe(2);
+    (el.querySelector('.actions button[type=button]') as HTMLButtonElement).click(); // Discard
+    fixture.detectChanges();
+    expect(edge.value).toBe('3');
+    expect(el.textContent).toContain('No unsaved changes.');
+    edge.value = '6';
+    edge.dispatchEvent(new Event('input'));
+    worst.value = '';
+    worst.dispatchEvent(new Event('input'));
+    await submit(fixture);
+    expect(fetchMock).not.toHaveBeenCalled(); // an empty box isn't sent
+    fixture.detectChanges();
+    expect(el.textContent).toContain('A box is empty');
+    worst.value = '4';
+    worst.dispatchEvent(new Event('input'));
+    await submit(fixture);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual(expect.objectContaining({ rest_edge_cents: 6, worst_hedge_cents: 4, order_type: 'rest' }));
+  });
+
+  it("sets a group's own values, shown over the value for all groups, and saves them", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({ orders: [], fills: [] }) });
+    vi.stubGlobal('fetch', fetchMock);
+    const fixture = render({ ...options, order_type: 'rest', rest_edge_cents: 8, rest_hold_cents: 3, market_hedge: true,
+      group_options: { soccer: { rest_edge_cents: 5 } } });
+    const el = fixture.nativeElement as HTMLElement;
+    const cell = (label: string) => el.querySelector(`[aria-label="${label}"]`) as HTMLInputElement;
+    expect(cell('Edge, Soccer').value).toBe('5');
+    expect(cell('Edge, BTC 15m').value).toBe('');
+    expect(cell('Edge, BTC 15m').placeholder).toBe('8'); // empty: the value for all groups
+    const set = (label: string, value: string) => {
+      const box = cell(label);
+      box.value = value;
+      box.dispatchEvent(new Event(box.tagName === 'SELECT' ? 'change' : 'input'));
+    };
+    set('Edge, BTC 15m', '12');
+    set('Hold until Kalshi moves, BTC 15m', 'off');
+    set('Edge, Soccer', ''); // back to the value for all groups
+    set('Market hedge, BTC 15m', 'off');
+    await submit(fixture);
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body).group_options).toEqual({ btc_15m: { rest_edge_cents: 12, rest_hold_cents: null, market_hedge: false } });
   });
 });

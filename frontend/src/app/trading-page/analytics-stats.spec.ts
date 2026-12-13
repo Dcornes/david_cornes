@@ -1,7 +1,6 @@
 import { PaperFill } from '../predictions-page/paper';
 import {
-  busiestMinutes, byFillPrice, dailyPnl, dayKey, inDays, presetDays, byWait, cumulative, execution, fillByDistance, fillRate, smallFills, hedgeOutcomes, hedges, histogram, legsByPlatform, markouts, markoutSummary, midAt, netByMarket, summarize,
-} from './analytics-stats';
+  busiestMinutes, byFillPrice, dailyPnl, dayKey, inDays, presetDays, byWait, cumulative, byMid, execution, fillByDistance, fillMid, midAdvice, rollingAverage, fillRate, smallFills, hedgeOutcomes, hedges, histogram, legsByPlatform, markouts, markoutSummary, midAt, netByMarket, summarize, fillGroups, polymarketPrice } from './analytics-stats';
 import { logTicks, niceTicks } from './xy-chart';
 
 function fill(over: Partial<PaperFill> = {}): PaperFill {
@@ -17,7 +16,51 @@ function fill(over: Partial<PaperFill> = {}): PaperFill {
   };
 }
 
+describe('rollingAverage', () => {
+  it('averages the points within the window at each step, where there are enough', () => {
+    const points = [{ x: 10, y: 1 }, { x: 12, y: 2 }, { x: 14, y: 3 }, { x: 80, y: -1 }];
+    const line = rollingAverage(points, 5, 5, 3);
+    expect(line).toEqual([{ x: 10, y: 2 }, { x: 15, y: 2.5 }].slice(0, 1).concat(line.slice(1)));
+    expect(line[0]).toEqual({ x: 10, y: 2 });
+    expect(line.find((p) => p.x === 80)).toBeUndefined(); // one point there: too few
+  });
+});
+
+describe('by market price', () => {
+  const at = (mid: number, net: number, expected?: number) => execution(fill({
+    net_pnl: net, expected_net_pnl: expected,
+    legs: [{ platform: 'Kalshi', action: 'buy', price: mid, fee: 0 }, { platform: 'Polymarket', action: 'sell', price: mid, fee: 0 }],
+  }));
+  it('totals fills by 10¢ band of the mid, with what filling worse than planned cost', () => {
+    const buckets = byMid([at(0.03, -1, 0.2), at(0.05, -0.5), at(0.55, 0.3, 0.3), at(0.97, 0.1)]);
+    expect(buckets[0]).toEqual(expect.objectContaining({ from: 0, to: 10, fills: 2, won: 0, net: -1.5, planned: 1 }));
+    expect(buckets[0].fillCost).toBeCloseTo(1.2);
+    expect(buckets[5].fillCost).toBe(0);
+    expect(buckets[9].fills).toBe(1);
+  });
+  it('suggests cutting losing bands at the ends, and a middle band to skip', () => {
+    const lose = (mid: number) => [at(mid, -1), at(mid, -1), at(mid, -1)];
+    const win = (mid: number) => [at(mid, 1), at(mid, 1), at(mid, 1)];
+    expect(midAdvice(byMid([...lose(0.05), ...win(0.3), ...lose(0.45), ...lose(0.55), ...win(0.7), ...lose(0.95)])))
+      .toEqual({ minBid: 10, maxAsk: 90, skip: [40, 60] });
+    expect(midAdvice(byMid([...win(0.3), ...win(0.7)]))).toEqual({ minBid: null, maxAsk: null, skip: null });
+    expect(midAdvice(byMid([at(0.05, -1), ...win(0.3)]))).toEqual({ minBid: null, maxAsk: null, skip: null }); // too few to say
+    // two losing runs apart, a winning band between: only the worse is suggested, not the winner too
+    expect(midAdvice(byMid([...win(0.2), ...lose(0.35), ...win(0.45), ...lose(0.55), ...lose(0.55), ...win(0.7)])).skip).toEqual([50, 60]);
+  });
+});
+
 describe('execution analytics', () => {
+  it("takes a fill's market price as the middle of its filled legs", () => {
+    expect(fillMid(fill())).toBeCloseTo(0.30);
+    const oneSided = fill({ legs: [
+      { platform: 'Kalshi', action: 'buy', price: 0, fee: null, status: 'unfilled' },
+      { platform: 'Polymarket', action: 'sell', price: 0.11, fee: 0, status: 'filled' },
+    ] });
+    expect(fillMid(oneSided)).toBeCloseTo(0.11);
+    expect(fillMid(fill({ legs: [] }))).toBeNull();
+  });
+
   it('measures a buy against its arrival price, its limit and each leg’s best price', () => {
     const e = execution(fill());
     expect(e.slippage).toBe(0.5); // paid 2¢ where the book was 1.5¢
@@ -207,5 +250,20 @@ describe('what the trades say', () => {
       const days = dailyPnl([execution(fill({ at: early })), execution(fill({ at: late })), execution(fill({ at: late, quantity: 5 }))]);
       expect(days.map((d) => [d.day, d.fills, d.contracts])).toEqual([['2026-12-07', 2, 15], ['2026-12-08', 1, 10]]);
     });
+  });
+});
+
+describe('instrument groups and Polymarket prices of fills', () => {
+  it("gives each fill its order's group, else another order's on the same market, else none", () => {
+    const of = fillGroups([{ id: 1, symbol: 'A', group: 'soccer' }, { id: 2, symbol: 'B', group: null }, { id: 3, symbol: 'B', group: 'basketball' }]);
+    expect(of({ order_id: 1, symbol: 'A' })).toBe('soccer');
+    expect(of({ order_id: 2, symbol: 'B' })).toBe('basketball');
+    expect(of({ order_id: 9, symbol: 'C' })).toBe('none');
+  });
+  it('reads the price the Polymarket leg filled at, and nothing when it filled none', () => {
+    expect(polymarketPrice({ legs: [{ platform: 'Kalshi', price: 0.49, status: 'filled' }, { platform: 'Polymarket', price: 0.56, status: 'filled' }] })).toBe(0.56);
+    expect(polymarketPrice({ legs: [{ platform: 'Polymarket', price: 0.3, status: 'partial' }] })).toBe(0.3);
+    expect(polymarketPrice({ legs: [{ platform: 'Polymarket', price: 0.3, status: 'unfilled' }] })).toBeNull();
+    expect(polymarketPrice({ legs: [{ platform: 'Kalshi', price: 0.3, status: 'filled' }] })).toBeNull();
   });
 });

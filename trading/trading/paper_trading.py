@@ -85,6 +85,70 @@ def when(iso: str) -> datetime:
 ANSWER_PENDING = (None, "paper", "sending")
 
 
+# A live leg's outcomes that left contracts unhedged: a hedge done by hand can be recorded on them.
+SHORT = ("unfilled", "partial", "failed", "not_sent", "unknown")
+
+
+def record_hedge(fill: dict, platform: str, quantity: float, price: float, fee: float, fill_id: str | None = None,
+                 at: str | None = None) -> dict:
+    """Record on a live fill a hedge done by hand on the platform whose leg came up short: its
+    contracts, YES price and fee taken into the leg's (its quantity, average price and fee, and
+    "filled" once it has them all), the same way a market hedge is, and kept in the leg's
+    "manual_hedges". Returns the leg. Raises ValueError if it can't be recorded."""
+    if not fill.get("live"):
+        raise ValueError("only a live trade can have a hedge recorded")
+    leg = next((leg for leg in fill["legs"] if leg["platform"] == platform), None)
+    if leg is None:
+        raise ValueError(f"this trade has no {platform} leg")
+    if leg.get("status") not in SHORT:
+        raise ValueError(f"its {platform} leg isn't short (it's {leg.get('status')})")
+    if fill_id and any(h.get("fill_id") == fill_id for f_leg in fill["legs"] for h in f_leg.get("manual_hedges", [])):
+        raise ValueError("that exchange fill is already recorded on this trade")
+    got = float(leg.get("quantity") or 0.0) if leg.get("status") == "partial" else 0.0
+    missing = round(float(fill["quantity"]) - got, 6)
+    if not 0 < quantity <= missing + 1e-9:
+        raise ValueError(f"the contracts must be above 0 and at most the {missing:g} missing")
+    if not 0 < price < 1:
+        raise ValueError("the price must be between 0 and 1 dollars (YES)")
+    if fee < 0:
+        raise ValueError("the fee can't be below 0")
+    if "hand_base" not in leg:  # the leg as the platform left it: what removing every hedge by hand goes back to
+        leg["hand_base"] = {k: leg.get(k) for k in ("status", "quantity", "price", "fee", "message")}
+    total = round(got + quantity, 6)
+    leg["price"] = round((leg["price"] * got + price * quantity) / total, 6) if got else round(price, 6)
+    leg["fee"] = round((float(leg.get("fee") or 0.0) if got else 0.0) + fee, 6)
+    leg["quantity"] = total
+    leg["status"] = "filled" if total >= float(fill["quantity"]) - 1e-9 else "partial"
+    leg.setdefault("manual_hedges", []).append(
+        {"quantity": quantity, "price": round(price, 6), "fee": round(fee, 6), "fill_id": fill_id, "at": at,
+         "recorded_at": datetime.now(timezone.utc).isoformat()})
+    note = f"hedged by hand: {quantity:g} at {price:.2f}"
+    leg["message"] = f"{leg['message']} · {note}" if leg.get("message") else note
+    return leg
+
+
+def remove_hedge(fill: dict, platform: str, index: int) -> dict:
+    """Take a hedge recorded by hand (record_hedge) off a live fill's leg: the leg goes back to what
+    the platform left it, and the other hedges by hand are taken in again. Returns the one removed.
+    Raises ValueError if there's none at `index`."""
+    leg = next((leg for leg in fill["legs"] if leg["platform"] == platform), None)
+    hedges = (leg or {}).get("manual_hedges") or []
+    if not 0 <= index < len(hedges):
+        raise ValueError(f"no hedge by hand {index + 1} on this trade's {platform} leg")
+    removed = hedges[index]
+    keep = hedges[:index] + hedges[index + 1:]
+    base = leg.get("hand_base") or {  # recorded before the base was kept: the platform filled none
+        "status": "unfilled", "quantity": 0.0, "price": leg["price"], "fee": 0.0,
+        "message": (leg.get("message") or "").split(" · hedged by hand")[0] or None}
+    leg.update(base)
+    leg.pop("manual_hedges", None)
+    leg.pop("hand_base", None)
+    for h in keep:
+        record_hedge(fill, platform, h["quantity"], h["price"], h["fee"], h.get("fill_id"), h.get("at"))
+        leg["manual_hedges"][-1]["recorded_at"] = h.get("recorded_at")
+    return removed
+
+
 def answered(fill: dict) -> bool:
     """A live fill whose legs the platforms have answered."""
     return bool(fill.get("live")) and all(leg.get("status") not in ANSWER_PENDING for leg in fill["legs"])
@@ -297,6 +361,7 @@ class Order:
     auto: bool = False  # placed by the auto trader (trading/auto_trader.py)
     delay_ms: int | None = None  # a paper order the page held back this long first, simulating latency
     strategy: int | None = None  # the settings it was placed under (trading_strategies; see order_store.strategy_id)
+    group: str | None = None  # its market's instrument group (auto_trader.INSTRUMENT_GROUPS; see order_store.groups)
 
     def working(self) -> float:
         """How much of it is working now (what can fill, and what holds money)."""
@@ -334,6 +399,7 @@ class PaperTrader:
 
     def __init__(self) -> None:
         self.orders: list[Order] = []
+        self._open: list[Order] = []  # the orders that were open when last seen: has_open checks only these
         self.fills: list[dict] = []
         self.accounts = {name: Account() for name in BOOKS["Kalshi-Polymarket"]}
         self.total_pnl = 0.0  # net P/L of every fill so far
@@ -355,6 +421,7 @@ class PaperTrader:
                       live=live, ticker=ticker, arrival=None if arrival is None else round(arrival, 4), clip=clip, auto=auto,
                       delay_ms=None if live else delay_ms)
         self.orders.append(order)
+        self._open.append(order)
         self._trim()
         return order
 
@@ -392,7 +459,10 @@ class PaperTrader:
         return [o for o in self.orders if o.status == "open"]
 
     def has_open(self, symbol: str) -> bool:
-        return any(o.symbol == symbol and o.status == "open" for o in self.orders)
+        """Whether a contract has an open order: checked on every price, so over the open orders alone."""
+        if any(o.status != "open" for o in self._open):
+            self._open = [o for o in self._open if o.status == "open"]
+        return any(o.symbol == symbol for o in self._open)
 
     def holds(self, symbol: str) -> bool:
         """Whether any account still holds contracts of it (filled and not closed out)."""
@@ -422,6 +492,7 @@ class PaperTrader:
         placed since are kept too."""
         known = {o.id for o in orders}
         self.orders = orders + [o for o in self.orders if o.id not in known]
+        self._open = [o for o in self.orders if o.status == "open"]
         seen = {f["trade_id"] for f in fills}
         newer = [f for f in self.fills if f["trade_id"] not in seen]
         if adjustments is not None:

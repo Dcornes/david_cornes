@@ -1,4 +1,5 @@
-import { Component, input, output, signal } from '@angular/core';
+import { NgTemplateOutlet } from '@angular/common';
+import { Component, computed, input, output, signal } from '@angular/core';
 import { PaperState, RestingState, TradingOptions } from '../predictions-page/paper';
 
 /** The server's limits (trading/trading/auto_trader.py MAX_DELAY_MS, live_orders.py MAX_CUSHION_CENTS). */
@@ -14,267 +15,353 @@ export const MAX_REST_MS = 60_000;
 export const MAX_SETTLE_STOP_SECONDS = 3600;
 
 /** The trading screen's settings tab: paper latency, the live cushion and the auto trader's risky-price skips, kept on the server (so they apply to the auto
- * trader too, and last across restarts). Each change is saved at once. */
+ * trader too, and last across restarts). Changes are made in a table and saved together with its Submit button. */
+/** The settings an instrument group can have its own value for (the backend's auto_trader.GROUP_KEYS). */
+export type GroupKey = 'rest_edge_cents' | 'worst_hedge_cents' | 'hedge_step_cents' | 'rest_hold_cents' | 'min_rest_ms'
+  | 'settle_stop_seconds' | 'market_hedge' | 'market_hedge_cents' | 'fast_move_cents' | 'fast_seconds' | 'max_past_cents'
+  | 'min_bid_cents' | 'max_ask_cents' | 'skip_mid_from_cents' | 'skip_mid_to_cents' | 'skip_mid2_from_cents' | 'skip_mid2_to_cents';
+/** Those that can be off (null). */
+const NULLABLE: string[] = ['rest_hold_cents', 'market_hedge_cents', 'fast_move_cents', 'max_past_cents', 'min_bid_cents', 'max_ask_cents',
+  'skip_mid_from_cents', 'skip_mid_to_cents', 'skip_mid2_from_cents', 'skip_mid2_to_cents'];
+
 /** The groups the auto trader can be active in (the backend's auto_trader.INSTRUMENT_GROUPS). */
 export const INSTRUMENT_GROUPS = [
-  { id: 'football', name: 'Football (NFL, college)' },
-  { id: 'basketball', name: 'Basketball (NBA, college)' },
-  { id: 'soccer', name: 'Soccer' },
-  { id: 'btc_daily', name: 'BTC daily (5PM ET)' },
-  { id: 'btc_hourly', name: 'BTC hourly' },
-  { id: 'btc_15m', name: 'BTC 15 minute' },
+  { id: 'football', name: 'Football (NFL, college)', short: 'Football' },
+  { id: 'basketball', name: 'Basketball (NBA, college)', short: 'Basketball' },
+  { id: 'soccer', name: 'Soccer', short: 'Soccer' },
+  { id: 'btc_daily', name: 'BTC daily (5PM ET)', short: 'BTC daily' },
+  { id: 'btc_hourly', name: 'BTC hourly', short: 'BTC hourly' },
+  { id: 'btc_15m', name: 'BTC 15 minute', short: 'BTC 15m' },
 ];
+
+/** An instrument group's short name (its id if not known; '' for none). */
+export function groupName(id: string | null | undefined): string {
+  return id ? (INSTRUMENT_GROUPS.find((g) => g.id === id)?.short ?? id) : '';
+}
 
 @Component({
   selector: 'app-settings-view',
+  imports: [NgTemplateOutlet],
   template: `
     <div class="settings-tab">
-      @if (options(); as o) {
-        <section class="setting" aria-labelledby="groups-title">
-          <h2 id="groups-title">Active instrument groups</h2>
-          <p class="muted">The auto trader trades only markets in the groups ticked (its resting orders too). Unticking a group pulls its resting orders.</p>
-          <div class="controls" role="group" aria-labelledby="groups-title">
-            @for (g of groups; track g.id) {
-              @let on = groupOn(o, g.id);
-              <label class="choice" [class.on]="on">
-                <input #groupBox type="checkbox" [checked]="on" [disabled]="saving()"
-                  (change)="save({ instrument_groups: toggled(o, g.id, groupBox.checked) }, groupBox, 'instrument_groups')" />
-                {{ g.name }}
-              </label>
-            }
-          </div>
-          @if (o.instrument_groups && o.instrument_groups.length === 0) {
-            <p class="error">No group is on: the auto trader has no markets to trade.</p>
-          }
-        </section>
+      @if (shown(); as o) {
+        <form (submit)="$event.preventDefault(); submit()">
+          <table class="settings">
+            <colgroup><col class="label-col" /><col class="value-col" />@for (g of groups; track g.id) {<col class="group-col" />}<col /></colgroup>
+            <thead><tr><th scope="col">Setting</th><th scope="col" title="The value for every group that has none of its own">All groups</th>
+              @for (g of groups; track g.id) { <th scope="col" class="group" [title]="g.name + ': its own value (empty: the value for all groups)'">{{ g.short }}</th> }
+              <th scope="col">What it does</th></tr></thead>
 
-        <section class="setting" aria-labelledby="order-type-title">
-          <h2 id="order-type-title">Auto trader’s order type</h2>
-          <div class="controls" role="radiogroup" aria-label="Order type">
-            <label class="choice" [class.on]="(o.order_type ?? 'ioc') === 'ioc'">
-              <input #iocRadio type="radio" name="order-type" value="ioc" [checked]="(o.order_type ?? 'ioc') === 'ioc'" [disabled]="saving()"
-                (change)="save({ order_type: 'ioc' }, iocRadio, 'order_type')" />
-              Take both at once (IOC)
-            </label>
-            <label class="choice" [class.on]="o.order_type === 'rest'">
-              <input #restRadio type="radio" name="order-type" value="rest" [checked]="o.order_type === 'rest'" [disabled]="saving()"
-                (change)="save({ order_type: 'rest' }, restRadio, 'order_type')" />
-              Rest on Polymarket, take on Kalshi
-            </label>
-          </div>
-          @if (o.order_type === 'rest') {
-            <p class="muted">
-              A post-only order rests on Polymarket at Kalshi’s price less Kalshi’s taker fee and the edge (more for a sell),
-              moved as Kalshi moves and pulled at once when it no longer clears the edge. When it fills, the same amount is
-              traded on Kalshi immediately, at the price it was priced against or up to the worst hedge past it. A hedge that
-              can’t fill leaves that market stopped; more unhedged contracts than allowed stop the auto trader. Switching the
-              auto trader off, or a platform going down, pulls every resting order.
-            </p>
-            <div class="controls">
-              <label>Edge
-                <input #edgeBox type="number" class="num" min="0" [max]="maxGuard" step="0.5" [value]="o.rest_edge_cents ?? 3"
-                  [disabled]="saving()" (change)="save({ rest_edge_cents: +edgeBox.value }, edgeBox, 'rest_edge_cents')" /> ¢
-              </label>
-              <label>Worst hedge
-                <input #worstBox type="number" class="num" min="0" [max]="maxGuard" step="0.5" [value]="o.worst_hedge_cents ?? 2"
-                  [disabled]="saving()" (change)="save({ worst_hedge_cents: +worstBox.value }, worstBox, 'worst_hedge_cents')" /> ¢ past Kalshi’s price
-              </label>
-              <label>Hedge step
-                <input #stepBox type="number" class="num" min="0" [max]="maxGuard" step="0.5" [value]="o.hedge_step_cents ?? 2"
-                  [disabled]="saving()" aria-label="Each hedge try after the first, this many cents worse"
-                  (change)="save({ hedge_step_cents: +stepBox.value }, stepBox, 'hedge_step_cents')" /> ¢ worse each try
-              </label>
-              <label>Most unhedged
-                <input #capBox type="number" class="num" min="0" [max]="maxUnhedged" step="1" [value]="o.unhedged_cap ?? 0"
-                  [disabled]="saving()" (change)="save({ unhedged_cap: +capBox.value }, capBox, 'unhedged_cap')" /> contracts
-              </label>
-            </div>
-            <div class="controls">
-              <label>Markets at once
-                <input #marketsBox type="number" class="num" min="1" [max]="maxRestMarkets" step="1" [value]="o.rest_markets ?? 3"
-                  [disabled]="saving()" (change)="save({ rest_markets: +marketsBox.value }, marketsBox, 'rest_markets')" />
-              </label>
-              <label>Rest at least
-                <input #restBox type="number" class="num" min="0" [max]="maxRestMs" step="250" [value]="o.min_rest_ms ?? 2000"
-                  [disabled]="saving()" (change)="save({ min_rest_ms: +restBox.value }, restBox, 'min_rest_ms')" /> ms before moving
-              </label>
-              <label>Hold until Kalshi moves
-                <input #holdBox type="number" class="num" min="0" [max]="maxGuard" step="0.5" placeholder="off" [value]="o.rest_hold_cents ?? ''"
-                  [disabled]="saving()" aria-label="Hold a resting order until Kalshi moves more than this many cents"
-                  (change)="save({ rest_hold_cents: holdBox.value === '' ? null : +holdBox.value }, holdBox, 'rest_hold_cents')" /> ¢
-              </label>
-              <label>Stop
-                <input #settleBox type="number" class="num" min="0" [max]="maxSettleStop" step="10" [value]="o.settle_stop_seconds ?? 60"
-                  [disabled]="saving()" (change)="save({ settle_stop_seconds: +settleBox.value }, settleBox, 'settle_stop_seconds')" /> s before settlement (Bitcoin)
-              </label>
-            </div>
-            <p class="muted">
-              Edge {{ o.rest_edge_cents ?? 3 }}¢ beyond Kalshi’s fee; a hedge is tried 3 times on Kalshi: {{ hedgeTries(o) }}{{ o.market_hedge ? ', then at market (the market hedge, below)' : '' }};
-              {{ (o.unhedged_cap ?? 0) === 0 ? 'the first unhedged contract stops it' : 'stops past ' + o.unhedged_cap + ' unhedged contracts' }}.
-              @if (o.rest_hold_cents) {
-                An order stays put (not moved or pulled for Kalshi’s price) until Kalshi moves more than {{ o.rest_hold_cents }}¢ from the price
-                it was priced against: fewer orders and cancels, but it may then clear up to {{ o.rest_hold_cents }}¢ less than the edge
-                ({{ holdNote(o) }}), and its hedge may fill up to {{ (o.worst_hedge_cents ?? 2) + o.rest_hold_cents }}¢ past the price it was priced against.
-              } @else {
-                No hold: each order is moved or pulled as soon as Kalshi’s price changes it.
+            <ng-template #perGroup let-key="key" let-label="label">
+              @for (g of groups; track g.id) {
+                @let own = groupValue(o, g.id, key);
+                <td class="group" [class.set]="own !== undefined">
+                  @if (key === 'market_hedge') {
+                    <select [value]="own === undefined ? '' : own ? 'on' : 'off'" [disabled]="saving()" [attr.aria-label]="label + ', ' + g.short"
+                      (change)="editGroup(g.id, key, $any($event.target).value)">
+                      <option value="">{{ o.market_hedge ? 'On' : 'Off' }} (all)</option><option value="on">On</option><option value="off">Off</option>
+                    </select>
+                  } @else {
+                    <input type="text" inputmode="decimal" class="num" [value]="own === undefined ? '' : own === null ? 'off' : own"
+                      [placeholder]="allValue(o, key)" [disabled]="saving()" [attr.aria-label]="label + ', ' + g.short"
+                      [title]="nullable(key) ? 'Empty: the value for all groups. A number, or off.' : 'Empty: the value for all groups.'"
+                      (input)="editGroup(g.id, key, $any($event.target).value)" />
+                  }
+                </td>
               }
-              A gap in Kalshi’s depth to hedge on shorter than 1.5 s doesn’t pull an order (a fill during one may not hedge).
-              Paper fills are optimistic: one counts as soon as Polymarket’s book reaches its price, ignoring orders ahead of it.
-            </p>
-            @if (resting(); as r) {
-              @if (r.quotes.length) {
-                <table class="resting">
-                  <thead><tr><th>Market</th><th>Polymarket</th><th>Kalshi</th><th>State</th></tr></thead>
-                  <tbody>
-                    @for (q of r.quotes; track q.symbol + q.action) {
-                      <tr>
-                        <td>{{ q.symbol }}</td>
-                        <td>{{ q.action }} {{ q.quantity - q.filled }} at {{ q.price.toFixed(2) }}</td>
-                        <td>{{ q.kalshi_price.toFixed(2) }}</td>
-                        <td>{{ q.state }}{{ q.live ? '' : ' (paper)' }}</td>
-                      </tr>
+            </ng-template>
+
+            <tbody aria-labelledby="groups-title">
+              <tr class="section"><th [attr.colspan]="cols" id="groups-title">Active instrument groups</th></tr>
+              <tr [class.changed]="isChanged('instrument_groups') || groupChanged('instrument_groups')">
+                <th scope="row">Groups</th>
+                <td [attr.colspan]="cols - 1">
+                  <div class="choices" role="group" aria-labelledby="groups-title">
+                    @for (g of groups; track g.id) {
+                      @let on = groupOn(o, g.id);
+                      <label class="choice" [class.on]="on">
+                        <input #groupBox type="checkbox" [checked]="on" [disabled]="saving()" (change)="edit({ instrument_groups: toggled(o, g.id, groupBox.checked) })" />
+                        {{ g.name }}
+                      </label>
                     }
-                  </tbody>
-                </table>
-              } @else {
-                <p class="muted">No resting orders now.</p>
+                  </div>
+                  <span class="muted">The auto trader trades only markets in the groups ticked (its resting orders too). Unticking a group pulls its resting orders.</span>
+                  @if (o.instrument_groups && o.instrument_groups.length === 0) {
+                    <span class="error">No group is on: the auto trader has no markets to trade.</span>
+                  }
+                </td>
+              </tr>
+            </tbody>
+
+            <tbody aria-labelledby="order-type-title">
+              <tr class="section"><th [attr.colspan]="cols" id="order-type-title">Auto trader’s order type</th></tr>
+              <tr [class.changed]="isChanged('order_type') || groupChanged('order_type')">
+                <th scope="row">Order type</th>
+                <td [attr.colspan]="cols - 1">
+                  <div class="choices" role="radiogroup" aria-label="Order type">
+                    <label class="choice" [class.on]="(o.order_type ?? 'ioc') === 'ioc'">
+                      <input type="radio" name="order-type" value="ioc" [checked]="(o.order_type ?? 'ioc') === 'ioc'" [disabled]="saving()" (change)="edit({ order_type: 'ioc' })" />
+                      Take both at once (IOC)
+                    </label>
+                    <label class="choice" [class.on]="o.order_type === 'rest'">
+                      <input type="radio" name="order-type" value="rest" [checked]="o.order_type === 'rest'" [disabled]="saving()" (change)="edit({ order_type: 'rest' })" />
+                      Rest on Polymarket, take on Kalshi
+                    </label>
+                  </div>
+                  @if (o.order_type !== 'rest') {
+                    <span class="muted">When a market’s spread is far enough past breakeven, both legs go at once as immediate-or-cancel orders.</span>
+                  } @else {
+                    <span class="muted">
+                      A post-only order rests on Polymarket at Kalshi’s price less Kalshi’s taker fee and the edge (more for a sell),
+                      moved as Kalshi moves and pulled at once when it no longer clears the edge. When it fills, the same amount is
+                      traded on Kalshi immediately. Switching the auto trader off, or a platform going down, pulls every resting order.
+                    </span>
+                  }
+                </td>
+              </tr>
+              @if (o.order_type === 'rest') {
+                <tr [class.changed]="isChanged('rest_edge_cents') || groupChanged('rest_edge_cents')">
+                  <th scope="row"><label for="s-edge">Edge</label></th>
+                  <td><input id="s-edge" #edgeBox type="number" class="num" min="0" [max]="maxGuard" step="0.5" [value]="o.rest_edge_cents ?? 3" [disabled]="saving()" (input)="edit({ rest_edge_cents: need(edgeBox) })" /> ¢</td>
+                  <ng-container *ngTemplateOutlet="perGroup; context: { key: 'rest_edge_cents', label: 'Edge' }" />
+                <td class="muted">Beyond Kalshi’s taker fee.</td>
+                </tr>
+                <tr [class.changed]="isChanged('worst_hedge_cents') || groupChanged('worst_hedge_cents')">
+                  <th scope="row"><label for="s-worst">Worst hedge</label></th>
+                  <td><input id="s-worst" #worstBox type="number" class="num" min="0" [max]="maxGuard" step="0.5" [value]="o.worst_hedge_cents ?? 2" [disabled]="saving()" (input)="edit({ worst_hedge_cents: need(worstBox) })" /> ¢</td>
+                  <ng-container *ngTemplateOutlet="perGroup; context: { key: 'worst_hedge_cents', label: 'Worst hedge' }" />
+                <td class="muted">How far past Kalshi’s price the first hedge try may fill.</td>
+                </tr>
+                <tr [class.changed]="isChanged('hedge_step_cents') || groupChanged('hedge_step_cents')">
+                  <th scope="row"><label for="s-step">Hedge step</label></th>
+                  <td><input id="s-step" #stepBox type="number" class="num" min="0" [max]="maxGuard" step="0.5" [value]="o.hedge_step_cents ?? 2" [disabled]="saving()" aria-label="Each hedge try after the first, this many cents worse" (input)="edit({ hedge_step_cents: need(stepBox) })" /> ¢</td>
+                  <ng-container *ngTemplateOutlet="perGroup; context: { key: 'hedge_step_cents', label: 'Hedge step' }" />
+                <td class="muted">Each try after the first, this much worse. Tries: {{ hedgeTries(o) }}{{ o.market_hedge ? ', then at market' : '' }}.</td>
+                </tr>
+                <tr [class.changed]="isChanged('unhedged_cap') || groupChanged('unhedged_cap')">
+                  <th scope="row"><label for="s-cap">Most unhedged</label></th>
+                  <td><input id="s-cap" #capBox type="number" class="num" min="0" [max]="maxUnhedged" step="1" [value]="o.unhedged_cap ?? 0" [disabled]="saving()" (input)="edit({ unhedged_cap: need(capBox) })" /> contracts</td>
+                  <td [attr.colspan]="groups.length + 1" class="muted">Edge {{ o.rest_edge_cents ?? 3 }}¢ beyond Kalshi’s fee; {{ (o.unhedged_cap ?? 0) === 0 ? 'the first unhedged contract stops it' : 'stops past ' + o.unhedged_cap + ' unhedged contracts' }}.</td>
+                </tr>
+                <tr [class.changed]="isChanged('rest_markets') || groupChanged('rest_markets')">
+                  <th scope="row"><label for="s-markets">Markets at once</label></th>
+                  <td><input id="s-markets" #marketsBox type="number" class="num" min="1" [max]="maxRestMarkets" step="1" [value]="o.rest_markets ?? 3" [disabled]="saving()" (input)="edit({ rest_markets: need(marketsBox) })" /></td>
+                  <td [attr.colspan]="groups.length + 1" class="muted">Markets with resting orders at the same time.</td>
+                </tr>
+                <tr [class.changed]="isChanged('min_rest_ms') || groupChanged('min_rest_ms')">
+                  <th scope="row"><label for="s-rest">Rest at least</label></th>
+                  <td><input id="s-rest" #restBox type="number" class="num" min="0" [max]="maxRestMs" step="250" [value]="o.min_rest_ms ?? 2000" [disabled]="saving()" (input)="edit({ min_rest_ms: need(restBox) })" /> ms</td>
+                  <ng-container *ngTemplateOutlet="perGroup; context: { key: 'min_rest_ms', label: 'Rest at least' }" />
+                <td class="muted">Before an order is moved to a better price (it is still pulled at once when it stops clearing the edge).</td>
+                </tr>
+                <tr [class.changed]="isChanged('rest_hold_cents') || groupChanged('rest_hold_cents')">
+                  <th scope="row"><label for="s-hold">Hold until Kalshi moves</label></th>
+                  <td><input id="s-hold" #holdBox type="number" class="num" min="0" [max]="maxGuard" step="0.5" placeholder="off" [value]="o.rest_hold_cents ?? ''" [disabled]="saving()" aria-label="Hold a resting order until Kalshi moves more than this many cents" (input)="edit({ rest_hold_cents: optional(holdBox) })" /> ¢</td>
+                  <ng-container *ngTemplateOutlet="perGroup; context: { key: 'rest_hold_cents', label: 'Hold until Kalshi moves' }" />
+                <td class="muted">
+                    @if (o.rest_hold_cents) {
+                      An order stays put until Kalshi moves more than {{ o.rest_hold_cents }}¢ from the price it was priced against: it may clear
+                      up to {{ o.rest_hold_cents }}¢ less than the edge ({{ holdNote(o) }}), and its hedge may fill up to {{ (o.worst_hedge_cents ?? 2) + o.rest_hold_cents }}¢ past that price.
+                    } @else {
+                      No hold: each order is moved or pulled as soon as Kalshi’s price changes it.
+                    }
+                  </td>
+                </tr>
+                <tr [class.changed]="isChanged('settle_stop_seconds') || groupChanged('settle_stop_seconds')">
+                  <th scope="row"><label for="s-settle">Stop before settlement</label></th>
+                  <td><input id="s-settle" #settleBox type="number" class="num" min="0" [max]="maxSettleStop" step="10" [value]="o.settle_stop_seconds ?? 60" [disabled]="saving()" (input)="edit({ settle_stop_seconds: need(settleBox) })" /> s</td>
+                  <ng-container *ngTemplateOutlet="perGroup; context: { key: 'settle_stop_seconds', label: 'Stop before settlement' }" />
+                <td class="muted">Bitcoin markets: no resting orders this close to settlement.</td>
+                </tr>
               }
-              @if (r.hedging || r.unhedged) {
-                <p class="muted">Hedging {{ r.hedging }}; unhedged {{ r.unhedged }}.</p>
-              }
-              @for (s of stoppedMarkets(r); track s[0]) {
-                <p class="error">{{ s[0] }}: {{ s[1] }}</p>
-              }
+            </tbody>
+
+            <tbody aria-labelledby="hedge-title">
+              <tr class="section"><th [attr.colspan]="cols" id="hedge-title">Market hedge</th></tr>
+              <tr [class.changed]="isChanged('market_hedge') || groupChanged('market_hedge')">
+                <th scope="row">Market hedge</th>
+                <td>
+                  <label class="switch" [class.on]="o.market_hedge">
+                    <input #hedgeBox type="checkbox" role="switch" [checked]="!!o.market_hedge" [disabled]="saving()" (change)="edit({ market_hedge: hedgeBox.checked })" />
+                    {{ o.market_hedge ? 'On' : 'Off' }}
+                  </label>
+                </td>
+                <ng-container *ngTemplateOutlet="perGroup; context: { key: 'market_hedge', label: 'Market hedge' }" />
+                <td class="muted">Live: a leg that doesn’t fill right away is sent again as a market order for what’s missing (resting orders’ hedges after their last try). Paper trades are not affected.</td>
+              </tr>
+              <tr [class.changed]="isChanged('market_hedge_cents') || groupChanged('market_hedge_cents')">
+                <th scope="row"><label for="s-hedge-cap">Worst price</label></th>
+                <td><input id="s-hedge-cap" #hedgeCapBox type="number" class="num" min="0" [max]="maxHedgeCap" step="0.5" placeholder="no cap" [value]="o.market_hedge_cents ?? ''" [disabled]="saving()" aria-label="Market hedge worst price, cents past the price seen" (input)="edit({ market_hedge_cents: optional(hedgeCapBox) })" /> ¢</td>
+                <ng-container *ngTemplateOutlet="perGroup; context: { key: 'market_hedge_cents', label: 'Worst price' }" />
+                <td class="muted">{{ o.market_hedge_cents == null ? 'Empty: no cap (99¢ to buy, 1¢ to sell).' : 'Buys at most ' + o.market_hedge_cents + '¢ above, sells at least ' + o.market_hedge_cents + '¢ below the price seen.' }}</td>
+              </tr>
+            </tbody>
+
+            @if (!live()) {
+              <tbody aria-labelledby="latency-title">
+                <tr class="section"><th [attr.colspan]="cols" id="latency-title">Paper latency</th></tr>
+                <tr [class.changed]="isChanged('paper_delay_on') || groupChanged('paper_delay_on')">
+                  <th scope="row">Paper latency</th>
+                  <td>
+                    <label class="switch" [class.on]="o.paper_delay_on">
+                      <input #latencyBox type="checkbox" role="switch" [checked]="o.paper_delay_on" [disabled]="saving()" (change)="edit({ paper_delay_on: latencyBox.checked })" />
+                      {{ o.paper_delay_on ? 'On' : 'Off' }}
+                    </label>
+                  </td>
+                  <td [attr.colspan]="groups.length + 1" class="muted">New paper orders reach the paper book this much later, and fill against the prices then. Live orders are never held back.</td>
+                </tr>
+                <tr [class.changed]="isChanged('paper_delay_ms') || groupChanged('paper_delay_ms')">
+                  <th scope="row"><label for="s-delay">Delay</label></th>
+                  <td><input id="s-delay" #msBox type="number" class="num" min="0" [max]="maxLatency" step="50" [value]="o.paper_delay_ms" [disabled]="saving()" (input)="edit({ paper_delay_ms: need(msBox) })" /> ms</td>
+                  <td [attr.colspan]="groups.length + 1" class="muted">0 to {{ maxLatency }} ms. Around 100–300 ms is typical from a home connection.</td>
+                </tr>
+              </tbody>
+            } @else {
+              <tbody aria-labelledby="cushion-title">
+                <tr class="section"><th [attr.colspan]="cols" id="cushion-title">Live cushion</th></tr>
+                <tr [class.changed]="isChanged('cushion_cents') || groupChanged('cushion_cents')">
+                  <th scope="row"><label for="s-cushion">Cushion</label></th>
+                  <td><input id="s-cushion" #cushionBox type="number" class="num" min="0" [max]="maxCushion" step="0.5" [value]="o.cushion_cents ?? ''" [placeholder]="o.cushion_default" [disabled]="saving()" (input)="edit({ cushion_cents: optional(cushionBox) })" /> ¢</td>
+                  <td [attr.colspan]="groups.length + 1" class="muted">
+                    An IOC leg may fill this much past the price seen. Now {{ o.cushion_cents ?? o.cushion_default }}¢ a leg{{ o.cushion_cents == null ? ' (the default)' : '' }}.
+                    0 to {{ maxCushion }}¢; empty for the default ({{ o.cushion_default }}¢).
+                  </td>
+                </tr>
+              </tbody>
             }
-          } @else {
-            <p class="muted">
-              When a market’s spread is far enough past breakeven, both legs go at once as immediate-or-cancel orders.
-            </p>
-          }
-        </section>
 
-        <section class="setting" aria-labelledby="hedge-title">
-          <h2 id="hedge-title">Market hedge</h2>
-          <p class="muted">
-            Live: when one leg fills and the other doesn’t right away, the other leg is sent again as a market order for
-            what’s missing (an immediate-or-cancel order at 99¢ to buy or 1¢ to sell, so it takes whatever the book has). If
-            the other leg may still be working (no final answer from its platform), it is cancelled first and what it filled
-            meanwhile is counted; if that can’t be confirmed, nothing more is sent. Without a worst price, a market order
-            can fill well past the price seen; with one, it fills no worse than that many cents past the price seen for the
-            leg, and whatever doesn’t fill there is left unhedged. Resting orders’ hedges are sent at market after their last
-            try on Kalshi misses. Paper trades are not affected.
-          </p>
-          <div class="controls">
-            <label class="switch" [class.on]="o.market_hedge">
-              <input #hedgeBox type="checkbox" role="switch" [checked]="!!o.market_hedge" [disabled]="saving()"
-                (change)="save({ market_hedge: hedgeBox.checked }, hedgeBox, 'market_hedge')" />
-              {{ o.market_hedge ? 'On' : 'Off' }}
-            </label>
-            <label>Worst price
-              <input #hedgeCapBox type="number" class="num" min="0" [max]="maxHedgeCap" step="0.5" placeholder="no cap"
-                [value]="o.market_hedge_cents ?? ''" [disabled]="saving()" aria-label="Market hedge worst price, cents past the price seen"
-                (change)="save({ market_hedge_cents: hedgeCapBox.value === '' ? null : +hedgeCapBox.value }, hedgeCapBox, 'market_hedge_cents')" /> ¢ past the price seen
-            </label>
-            <span class="muted">{{ o.market_hedge_cents == null ? 'Empty: no cap (99¢ to buy, 1¢ to sell).' : 'Buys at most ' + o.market_hedge_cents + '¢ above, sells at least ' + o.market_hedge_cents + '¢ below.' }}</span>
-          </div>
-        </section>
+            <tbody aria-labelledby="skip-title">
+              <tr class="section"><th [attr.colspan]="cols" id="skip-title">Skip risky prices</th></tr>
+              <tr [class.changed]="isChanged('fast_move_cents') || groupChanged('fast_move_cents')">
+                <th scope="row"><label for="s-fast">Fast market: either platform moved</label></th>
+                <td><input id="s-fast" #fastBox type="number" class="num" min="0" [max]="maxGuard" step="0.5" [value]="o.fast_move_cents ?? ''" placeholder="off" [disabled]="saving()" (input)="edit({ fast_move_cents: optional(fastBox) })" /> ¢</td>
+                <ng-container *ngTemplateOutlet="perGroup; context: { key: 'fast_move_cents', label: 'Fast market' }" />
+                <td class="muted">{{ o.fast_move_cents == null ? 'Off.' : 'Skips (and pulls resting orders) while either price has moved ' + o.fast_move_cents + '¢ or more in the last ' + o.fast_seconds + ' s.' }}</td>
+              </tr>
+              <tr [class.changed]="isChanged('fast_seconds') || groupChanged('fast_seconds')">
+                <th scope="row"><label for="s-seconds">within</label></th>
+                <td><input id="s-seconds" #secondsBox type="number" class="num" min="0.5" [max]="maxFastSeconds" step="0.5" [value]="o.fast_seconds" [disabled]="saving()" (input)="edit({ fast_seconds: need(secondsBox) })" /> s</td>
+                <ng-container *ngTemplateOutlet="perGroup; context: { key: 'fast_seconds', label: 'Fast market window' }" />
+                <td class="muted">The fast-market window.</td>
+              </tr>
+              <tr [class.changed]="isChanged('max_past_cents') || groupChanged('max_past_cents')">
+                <th scope="row"><label for="s-past">Most past the threshold</label></th>
+                <td><input id="s-past" #pastBox type="number" class="num" min="0" [max]="maxGuard" step="0.5" [value]="o.max_past_cents ?? ''" placeholder="off" [disabled]="saving()" (input)="edit({ max_past_cents: optional(pastBox) })" /> ¢</td>
+                <ng-container *ngTemplateOutlet="perGroup; context: { key: 'max_past_cents', label: 'Most past the threshold' }" />
+                <td class="muted">{{ o.max_past_cents == null ? 'Off: any edge past the threshold is traded.' : 'Skips a book more than ' + o.max_past_cents + '¢ past the threshold.' }}</td>
+              </tr>
+            </tbody>
 
-        @if (!live()) {
-        <section class="setting" aria-labelledby="latency-title">
-          <h2 id="latency-title">Paper latency</h2>
-          <p class="muted">
-            New paper orders (yours and the auto trader’s) reach the paper book this much later, and fill against the prices
-            then, as a real order reaches an exchange. Slippage is measured from the price when it was sent. Live orders are
-            never held back: they have real latency, and turning live trading on switches this off.
-          </p>
-          <div class="controls">
-            <label class="switch" [class.on]="o.paper_delay_on">
-              <input #latencyBox type="checkbox" role="switch" [checked]="o.paper_delay_on" [disabled]="saving()"
-                (change)="save({ paper_delay_on: latencyBox.checked }, latencyBox, 'paper_delay_on')" />
-              {{ o.paper_delay_on ? 'On' : 'Off' }}
-            </label>
-            <label>Delay
-              <input #msBox type="number" class="num" min="0" [max]="maxLatency" step="50" [value]="o.paper_delay_ms" [disabled]="saving()"
-                (change)="save({ paper_delay_ms: +msBox.value }, msBox, 'paper_delay_ms')" /> ms
-            </label>
-            <span class="muted">0 to {{ maxLatency }} ms. Around 100–300 ms is typical from a home connection.</span>
+            <tbody aria-labelledby="range-title">
+              <tr class="section"><th [attr.colspan]="cols" id="range-title">Which prices it quotes</th></tr>
+              <tr [class.changed]="isChanged('min_bid_cents') || groupChanged('min_bid_cents')">
+                <th scope="row"><label for="s-min-bid">Lowest bid</label></th>
+                <td><input id="s-min-bid" #minBidBox type="number" class="num" min="0" max="100" step="0.5" [value]="o.min_bid_cents ?? ''" placeholder="off" [disabled]="saving()" (input)="edit({ min_bid_cents: optional(minBidBox) })" /> ¢</td>
+                <ng-container *ngTemplateOutlet="perGroup; context: { key: 'min_bid_cents', label: 'Lowest bid' }" />
+                <td class="muted">{{ o.min_bid_cents == null ? 'Off.' : 'Only markets where both exchanges bid ' + o.min_bid_cents + '¢ or more (no bid: skipped).' }}</td>
+              </tr>
+              <tr [class.changed]="isChanged('max_ask_cents') || groupChanged('max_ask_cents')">
+                <th scope="row"><label for="s-max-ask">Highest ask</label></th>
+                <td><input id="s-max-ask" #maxAskBox type="number" class="num" min="0" max="100" step="0.5" [value]="o.max_ask_cents ?? ''" placeholder="off" [disabled]="saving()" (input)="edit({ max_ask_cents: optional(maxAskBox) })" /> ¢</td>
+                <ng-container *ngTemplateOutlet="perGroup; context: { key: 'max_ask_cents', label: 'Highest ask' }" />
+                <td class="muted">{{ o.max_ask_cents == null ? 'Off.' : 'Only markets where both exchanges ask ' + o.max_ask_cents + '¢ or less (no ask: skipped).' }}</td>
+              </tr>
+              <tr [class.changed]="isChanged('skip_mid_from_cents') || groupChanged('skip_mid_from_cents')">
+                <th scope="row"><label for="s-skip-from">Skip mids from</label></th>
+                <td><input id="s-skip-from" #skipFromBox type="number" class="num" min="0" max="100" step="0.5" [value]="o.skip_mid_from_cents ?? ''" placeholder="off" [disabled]="saving()" (input)="edit({ skip_mid_from_cents: optional(skipFromBox) })" /> ¢</td>
+                <ng-container *ngTemplateOutlet="perGroup; context: { key: 'skip_mid_from_cents', label: 'Skip mids from' }" />
+                <td class="muted" rowspan="2">{{ o.skip_mid_from_cents == null || o.skip_mid_to_cents == null ? 'Off: set both ends to skip a middle band.' : 'Skips markets whose mid (both exchanges averaged) is ' + o.skip_mid_from_cents + '–' + o.skip_mid_to_cents + '¢.' }}</td>
+              </tr>
+              <tr [class.changed]="isChanged('skip_mid_to_cents') || groupChanged('skip_mid_to_cents')">
+                <th scope="row"><label for="s-skip-to">to</label></th>
+                <td><input id="s-skip-to" #skipToBox type="number" class="num" min="0" max="100" step="0.5" [value]="o.skip_mid_to_cents ?? ''" placeholder="off" [disabled]="saving()" (input)="edit({ skip_mid_to_cents: optional(skipToBox) })" /> ¢</td>
+                <ng-container *ngTemplateOutlet="perGroup; context: { key: 'skip_mid_to_cents', label: 'Skip mids to' }" />
+              </tr>
+              <tr [class.changed]="isChanged('skip_mid2_from_cents') || groupChanged('skip_mid2_from_cents')">
+                <th scope="row"><label for="s-skip2-from">Also skip mids from</label></th>
+                <td><input id="s-skip2-from" #skip2FromBox type="number" class="num" min="0" max="100" step="0.5" [value]="o.skip_mid2_from_cents ?? ''" placeholder="off" [disabled]="saving()" (input)="edit({ skip_mid2_from_cents: optional(skip2FromBox) })" /> ¢</td>
+                <ng-container *ngTemplateOutlet="perGroup; context: { key: 'skip_mid2_from_cents', label: 'Also skip mids from' }" />
+                <td class="muted" rowspan="2">{{ o.skip_mid2_from_cents == null || o.skip_mid2_to_cents == null ? 'Off: a second band to skip.' : 'Also skips mids ' + o.skip_mid2_from_cents + '–' + o.skip_mid2_to_cents + '¢.' }}</td>
+              </tr>
+              <tr [class.changed]="isChanged('skip_mid2_to_cents') || groupChanged('skip_mid2_to_cents')">
+                <th scope="row"><label for="s-skip2-to">to</label></th>
+                <td><input id="s-skip2-to" #skip2ToBox type="number" class="num" min="0" max="100" step="0.5" [value]="o.skip_mid2_to_cents ?? ''" placeholder="off" [disabled]="saving()" (input)="edit({ skip_mid2_to_cents: optional(skip2ToBox) })" /> ¢</td>
+                <ng-container *ngTemplateOutlet="perGroup; context: { key: 'skip_mid2_to_cents', label: 'Also skip mids to' }" />
+              </tr>
+            </tbody>
+          </table>
+
+          <div class="actions">
+            <button type="submit" class="primary" [disabled]="!dirty() || saving()">{{ saving() ? 'Saving…' : 'Submit' }}</button>
+            <button type="button" [disabled]="!dirty() || saving()" (click)="discard()">Discard changes</button>
+            <span class="muted">{{ dirty() ? changedCount() + ' unsaved change' + (changedCount() === 1 ? '' : 's') : 'No unsaved changes.' }}</span>
+            @if (error()) { <span class="error" role="alert">{{ error() }}</span> }
           </div>
-        </section>
-        } @else {
-        <section class="setting" aria-labelledby="cushion-title">
-          <h2 id="cushion-title">Live cushion</h2>
-          <p class="muted">
-            When a live order fills, each leg goes to its platform as an immediate-or-cancel limit order at the price seen, plus
-            this cushion: a buy may fill up to this much dearer, a sell this much cheaper. Whatever can’t fill within it at
-            once is cancelled. Both legs together can cost up to twice this on the spread.
-          </p>
-          <div class="controls">
-            <label>Cushion
-              <input #cushionBox type="number" class="num" min="0" [max]="maxCushion" step="0.5"
-                [value]="o.cushion_cents ?? ''" [placeholder]="o.cushion_default" [disabled]="saving()"
-                (change)="save({ cushion_cents: cushionBox.value === '' ? null : +cushionBox.value }, cushionBox, 'cushion_cents')" /> ¢
-            </label>
-            <span class="muted">
-              Now {{ o.cushion_cents ?? o.cushion_default }}¢ a leg{{ o.cushion_cents == null ? ' (the default)' : '' }}.
-              0 to {{ maxCushion }}¢; leave it empty for the default ({{ o.cushion_default }}¢).
-            </span>
-          </div>
-        </section>
+        </form>
+
+        @if (o.order_type === 'rest' && resting(); as r) {
+          <section class="setting" aria-label="Resting orders">
+            @if (r.quotes.length) {
+              <table class="resting">
+                <thead><tr><th>Market</th><th>Polymarket</th><th>Kalshi</th><th>State</th></tr></thead>
+                <tbody>
+                  @for (q of r.quotes; track q.symbol + q.action) {
+                    <tr>
+                      <td>{{ q.symbol }}</td>
+                      <td>{{ q.action }} {{ q.quantity - q.filled }} at {{ q.price.toFixed(2) }}</td>
+                      <td>{{ q.kalshi_price.toFixed(2) }}</td>
+                      <td>{{ q.state }}{{ q.live ? '' : ' (paper)' }}</td>
+                    </tr>
+                  }
+                </tbody>
+              </table>
+            } @else {
+              <p class="muted">No resting orders now.</p>
+            }
+            @if (r.hedging || r.unhedged) {
+              <p class="muted">Hedging {{ r.hedging }}; unhedged {{ r.unhedged }}.</p>
+            }
+            @for (s of stoppedMarkets(r); track s[0]) {
+              <p class="error">{{ s[0] }}: {{ s[1] }}</p>
+            }
+          </section>
         }
-
-        <section class="setting" aria-labelledby="skip-title">
-          <h2 id="skip-title">Skip risky prices</h2>
-          <p class="muted">
-            The auto trader (paper and live) passes up an edge that is probably gone before an order could reach it. Each
-            check is off while its box is empty; a skip shows in the auto trader’s notes.
-          </p>
-          <div class="controls">
-            <label>Fast market: either platform moved
-              <input #fastBox type="number" class="num" min="0" [max]="maxGuard" step="0.5"
-                [value]="o.fast_move_cents ?? ''" placeholder="off" [disabled]="saving()"
-                (change)="save({ fast_move_cents: fastBox.value === '' ? null : +fastBox.value }, fastBox, 'fast_move_cents')" /> ¢
-            </label>
-            <label>within
-              <input #secondsBox type="number" class="num" min="0.5" [max]="maxFastSeconds" step="0.5"
-                [value]="o.fast_seconds" [disabled]="saving()"
-                (change)="save({ fast_seconds: +secondsBox.value }, secondsBox, 'fast_seconds')" /> s
-            </label>
-            <span class="muted">
-              {{ o.fast_move_cents == null ? 'Off.' : 'Skips while either price has moved ' + o.fast_move_cents + '¢ or more in the last ' + o.fast_seconds + ' s.' }}
-            </span>
-          </div>
-          <div class="controls">
-            <label>Most past the threshold
-              <input #pastBox type="number" class="num" min="0" [max]="maxGuard" step="0.5"
-                [value]="o.max_past_cents ?? ''" placeholder="off" [disabled]="saving()"
-                (change)="save({ max_past_cents: pastBox.value === '' ? null : +pastBox.value }, pastBox, 'max_past_cents')" /> ¢
-            </label>
-            <span class="muted">
-              {{ o.max_past_cents == null ? 'Off: any edge past the threshold is traded.' : 'Skips a book more than ' + o.max_past_cents + '¢ past the threshold.' }}
-            </span>
-          </div>
-        </section>
         <p class="muted">{{ live() ? 'Live mode: paper latency is set in paper mode.' : 'Paper mode: the live cushion is set in live mode.' }}</p>
-        @if (error()) {
-          <p class="error" role="alert">{{ error() }}</p>
-        }
       } @else {
         <p class="muted">Loading the settings…</p>
       }
     </div>
   `,
   styles: `
-    .settings-tab { display: grid; gap: 1rem; max-width: 52rem; padding: 0.5rem 0; }
-    .setting { border: 1px solid var(--line); border-radius: 8px; padding: 0.9rem 1rem; }
-    h2 { margin: 0 0 0.3rem; font-size: 1rem; }
-    p { margin: 0 0 0.7rem; font-size: 0.85rem; line-height: 1.45; }
-    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem 1rem; font-size: 0.85rem; }
-    .controls .muted { font-size: 0.78rem; }
+    .settings-tab { display: grid; gap: 1rem; padding: 0.5rem 0; }
+    .group-col { width: 5.5rem; }
+    table.settings th.group { font-size: 0.72rem; text-align: center; }
+    table.settings td.group { text-align: center; padding: 0.3rem 0.25rem; }
+    table.settings td.group .num { width: 4.2rem; }
+    table.settings td.group select { font: inherit; font-size: 0.75rem; max-width: 5.2rem; }
+    table.settings td.group.set .num, table.settings td.group.set select { border-color: var(--accent); font-weight: 600; }
+    table.settings { width: 100%; border-collapse: collapse; font-size: 0.85rem; border: 1px solid var(--line); }
+    table.settings th, table.settings td { padding: 0.4rem 0.6rem; border-bottom: 1px solid var(--line); text-align: left; vertical-align: middle; line-height: 1.4; }
+    table.settings thead th { color: var(--muted); font-weight: 600; font-size: 0.78rem; background: var(--surface); }
+    table.settings th[scope='row'] { font-weight: 500; white-space: nowrap; }
+    table.settings tr.section th { padding-top: 0.8rem; font-size: 0.95rem; font-weight: 700; background: var(--bg); }
+    table.settings tr.changed > th, table.settings tr.changed > td { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+    table.settings td.muted, table.settings td .muted { font-size: 0.78rem; }
+    .label-col { width: 14rem; }
+    .value-col { width: 10rem; }
+    td { white-space: normal; }
+    .choices { display: flex; flex-wrap: wrap; gap: 0.4rem 0.6rem; margin-bottom: 0.3rem; }
     .num { width: 5rem; padding: 0.15rem 0.35rem; font: inherit; }
     .switch { display: inline-flex; align-items: center; gap: 0.4rem; padding: 0.2rem 0.7rem; border: 1px solid var(--line); border-radius: 999px; font-weight: 600; }
     .switch.on { border-color: var(--accent); color: var(--accent); }
     .choice { display: inline-flex; align-items: center; gap: 0.4rem; padding: 0.2rem 0.7rem; border: 1px solid var(--line); border-radius: 999px; }
     .choice.on { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+    .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; margin-top: 0.75rem; position: sticky; bottom: 0; padding: 0.5rem 0; background: var(--bg); }
+    .actions button { padding: 0.3rem 1rem; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--text); font: inherit; cursor: pointer; }
+    .actions button.primary { border-color: var(--accent); background: var(--accent); color: #fff; font-weight: 600; }
+    .actions button:disabled { opacity: 0.5; cursor: default; }
+    .setting { border: 1px solid var(--line); border-radius: 8px; padding: 0.9rem 1rem; }
+    p { margin: 0 0 0.7rem; font-size: 0.85rem; line-height: 1.45; }
     .resting { border-collapse: collapse; font-size: 0.8rem; margin: 0.3rem 0 0.5rem; }
     .resting th, .resting td { text-align: left; padding: 0.15rem 0.8rem 0.15rem 0; }
     .resting th { color: var(--muted); font-weight: 500; }
@@ -330,14 +417,110 @@ export class SettingsView {
   }
   protected readonly saving = signal(false);
   protected readonly error = signal('');
+  /** Changes made in the table and not submitted yet. */
+  protected readonly edits = signal<Partial<TradingOptions>>({});
+  /** The settings as the table shows them: the server's, with the unsaved changes on top. */
+  protected readonly shown = computed(() => {
+    const o = this.options();
+    return o ? { ...o, ...this.edits() } : null;
+  });
+  /** The settings changed from the server's. */
+  private readonly changedKeys = computed(() => {
+    const o = this.options();
+    const edits = this.edits();
+    return !o ? [] : (Object.keys(edits) as (keyof TradingOptions)[]).filter((k) => JSON.stringify(edits[k] ?? null) !== JSON.stringify(o[k] ?? null));
+  });
+  protected readonly dirty = computed(() => this.changedKeys().length > 0);
+  protected readonly changedCount = computed(() => this.changedKeys().length);
 
-  /** Save a change (the rest as they are). On failure, put its control (`control`, showing `key`) back as it was. */
-  protected async save(change: Partial<TradingOptions>, control: HTMLInputElement, key: keyof TradingOptions): Promise<void> {
+  protected isChanged(key: keyof TradingOptions): boolean {
+    return this.changedKeys().includes(key);
+  }
+
+  protected edit(change: Partial<TradingOptions>): void {
+    this.error.set('');
+    this.edits.set({ ...this.edits(), ...change });
+  }
+
+  /** A number box that must have a value: its number (NaN while empty: Submit asks for one). */
+  protected need(box: HTMLInputElement): number {
+    return box.value === '' ? NaN : +box.value;
+  }
+
+  /** A number box that may be empty (off, no cap or the default): null when empty. */
+  protected optional(box: HTMLInputElement): number | null {
+    return box.value === '' ? null : +box.value;
+  }
+
+  /** Columns in the table: the setting, all groups' value, one a group, and what it does. */
+  protected readonly cols = 3 + INSTRUMENT_GROUPS.length;
+
+  /** A group's own value for a setting (undefined: none, so the value for all groups; null: off). */
+  protected groupValue(o: TradingOptions, group: string, key: GroupKey): number | boolean | null | undefined {
+    const values = o.group_options?.[group] as Record<string, number | boolean | null> | undefined;
+    return values && key in values ? values[key] : undefined;
+  }
+
+  /** The value for all groups, as a group's empty box shows it. */
+  protected allValue(o: TradingOptions, key: GroupKey): string {
+    const value = (o as unknown as Record<string, unknown>)[key];
+    return value == null ? 'off' : String(value);
+  }
+
+  protected nullable(key: GroupKey): boolean {
+    return NULLABLE.includes(key);
+  }
+
+  /** Set (or, empty, clear) a group's own value for a setting: a number, 'off' where a setting can be off, or on/off for the market hedge. */
+  protected editGroup(group: string, key: GroupKey, text: string): void {
+    const all = { ...(this.shown()?.group_options ?? {}) };
+    const values: Record<string, number | boolean | null> = { ...(all[group] ?? {}) } as Record<string, number | boolean | null>;
+    const t = text.trim().toLowerCase();
+    if (t === '') {
+      delete values[key];
+    } else if (key === 'market_hedge') {
+      values[key] = t === 'on';
+    } else if (t === 'off' && this.nullable(key)) {
+      values[key] = null;
+    } else {
+      values[key] = t === 'off' ? NaN : Number(t); // NaN: Submit asks for a number
+    }
+    if (Object.keys(values).length) {
+      all[group] = values;
+    } else {
+      delete all[group];
+    }
+    this.edit({ group_options: all });
+  }
+
+  /** Whether a setting's per-group values have unsaved changes. */
+  protected groupChanged(key: GroupKey | string): boolean {
+    if (!this.isChanged('group_options')) {
+      return false;
+    }
+    const saved = this.options()?.group_options ?? {};
+    const now = this.shown()?.group_options ?? {};
+    return INSTRUMENT_GROUPS.some((g) => JSON.stringify((saved[g.id] as Record<string, unknown> | undefined)?.[key] ?? 'none')
+      !== JSON.stringify((now[g.id] as Record<string, unknown> | undefined)?.[key] ?? 'none'));
+  }
+
+  protected discard(): void {
+    this.edits.set({});
+    this.error.set('');
+  }
+
+  /** Save every change in the table at once (the rest as they are). */
+  protected async submit(): Promise<void> {
     const current = this.options();
-    if (!current) {
+    if (!current || !this.dirty()) {
       return;
     }
-    const next = { ...current, ...change };
+    const own = Object.values(this.edits().group_options ?? {}).flatMap((values) => Object.values(values));
+    if ([...Object.values(this.edits()), ...own].some((v) => typeof v === 'number' && Number.isNaN(v))) {
+      this.error.set('A box is empty: fill it in, or discard the changes');
+      return;
+    }
+    const next: TradingOptions = { ...current, ...this.edits() };
     this.error.set('');
     this.saving.set(true);
     try {
@@ -352,28 +535,23 @@ export class SettingsView {
           settle_stop_seconds: next.settle_stop_seconds ?? 60, market_hedge: !!next.market_hedge,
           market_hedge_cents: next.market_hedge_cents ?? null,
           instrument_groups: next.instrument_groups ?? null, rest_hold_cents: next.rest_hold_cents ?? null,
-          hedge_step_cents: next.hedge_step_cents ?? 2,
+          hedge_step_cents: next.hedge_step_cents ?? 2, group_options: next.group_options ?? {},
+          min_bid_cents: next.min_bid_cents ?? null, max_ask_cents: next.max_ask_cents ?? null,
+          skip_mid_from_cents: next.skip_mid_from_cents ?? null, skip_mid_to_cents: next.skip_mid_to_cents ?? null,
+          skip_mid2_from_cents: next.skip_mid2_from_cents ?? null, skip_mid2_to_cents: next.skip_mid2_to_cents ?? null,
         }),
       });
       if (response.ok) {
         this.changed.emit(await response.json());
+        this.edits.set({});
         return;
       }
       const body = await response.json().catch(() => ({}));
-      this.error.set(typeof body.detail === 'string' ? body.detail : `Couldn't save the setting (HTTP ${response.status})`);
+      this.error.set(typeof body.detail === 'string' ? body.detail : `Couldn't save the settings (HTTP ${response.status})`);
     } catch {
       this.error.set("Couldn't reach the server");
     } finally {
       this.saving.set(false);
-    }
-    if (key === 'paper_delay_on' || key === 'market_hedge') {
-      control.checked = !!current[key];
-    } else if (key === 'instrument_groups') {
-      control.checked = !control.checked; // as it was
-    } else if (key === 'order_type') {
-      control.checked = false;  // the other choice stays checked, as it was
-    } else {
-      control.value = String(current[key] ?? '');
     }
   }
 }

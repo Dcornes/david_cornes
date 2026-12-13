@@ -43,7 +43,7 @@ class RestingOrders:
             return
         quantity = auto.settings.quantity
         with latency.Timer("rest_check", auto.mode):
-            note = self.rester.update(symbol, quotes, self.fee_rates(symbol).get("Kalshi"), self.options, quantity, live,
+            note = self.rester.update(symbol, quotes, self.fee_rates(symbol).get("Kalshi"), self.options_for(symbol), quantity, live,
                                       self.rest_blocked(symbol, live, quantity))
         activity = auto.note(symbol)
         if note and activity.note != note:
@@ -54,7 +54,9 @@ class RestingOrders:
         """Why a market can't have resting orders now, or None: a fast market (the settings tab's
         check), close to settlement, Polymarket's order stream not connected (live: its fills
         couldn't be seen), or not enough money for an order on each platform."""
-        options = self.options
+        options = self.options_for(symbol)
+        if outside := auto_trader.outside_range(options, self.latest.get(symbol)):
+            return outside
         if options.fast_move_cents is not None:
             risky = auto_trader.too_risky(options, self.moves, symbol, 0.0, PLATFORMS)
             if risky:
@@ -167,21 +169,22 @@ class RestingOrders:
         markets = self.instruments().get(symbol, {})
         ticker = markets.get("Kalshi")
         kalshi_action = "sell" if quote.action == "buy" else "buy"
-        limit = resting.hedge_limit(quote, self.options.worst_hedge_cents, self.options.rest_hold_cents)
-        step = self.options.hedge_step_cents / 100  # each try after the first, this much worse
-        market = self.options.market_hedge  # then the rest at market
+        options = self.options_for(symbol)  # its instrument group's
+        limit = resting.hedge_limit(quote, options.worst_hedge_cents, options.rest_hold_cents)
+        step = options.hedge_step_cents / 100  # each try after the first, this much worse
+        market = options.market_hedge  # then the rest at market
         sending = None
         if quote.live:
             key = common.kalshi_key()
             sending = order_sender.SENDER.submit(lambda client: live_orders.hedge_kalshi(
                 client, key, ticker, kalshi_action, limit, shares, step=step, market=market,
-                market_cap_cents=self.options.market_hedge_cents, seen=quote.kalshi_price))
+                market_cap_cents=options.market_hedge_cents, seen=quote.kalshi_price))
             kalshi_price, hedged = quote.kalshi_price, None
         else:  # paper: against Kalshi's book now, at its best price if that's within the last try's limit (or at market)
             latest = self.latest.get(symbol) or {}
             k = paper_trading.platform_quotes(latest).get("Kalshi") or {}
             best = k.get("bid") if kalshi_action == "sell" else k.get("ask")
-            limit = (live_orders.market_limit(kalshi_action, quote.kalshi_price, self.options.market_hedge_cents) if market
+            limit = (live_orders.market_limit(kalshi_action, quote.kalshi_price, options.market_hedge_cents) if market
                      else live_orders.stepped_limit(kalshi_action, limit, step, live_orders.HEDGE_TRIES - 1))
             ok = best is not None and (best >= limit - 1e-9 if kalshi_action == "sell" else best <= limit + 1e-9)
             kalshi_price, hedged = (best, shares) if ok else (quote.kalshi_price, 0.0)

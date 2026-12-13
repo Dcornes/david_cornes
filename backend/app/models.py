@@ -123,6 +123,8 @@ class Order(Base):
     delay_ms: Mapped[int | None] = mapped_column(Integer)
     # the settings it was placed under (migration 0029, trading_strategies); null: from before
     strategy_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("trading_strategies.id"), index=True)
+    # its market's instrument group (migration 0030, auto_trader.INSTRUMENT_GROUPS); null: not known
+    instrument_group: Mapped[str | None] = mapped_column(Text, index=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -270,6 +272,17 @@ class AutoTradingSettings(Base):
     rest_hold_cents: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
     # resting: each hedge try after the first, this many cents worse (0028, live_orders.hedge_kalshi)
     hedge_step_cents: Mapped[Decimal] = mapped_column(Numeric(5, 2), nullable=False, server_default="2")
+    # each instrument group's own values for some of these (0030, auto_trader.GROUP_KEYS and for_group)
+    group_options: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default=text("'{}'::jsonb"))
+    # only markets with every platform's best bid at least / ask at most this, cents (0031, auto_trader.outside_range); null: no bound
+    min_bid_cents: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
+    max_ask_cents: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
+    # skip markets whose mid is in this middle band, cents (0031); null: off
+    skip_mid_from_cents: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
+    skip_mid_to_cents: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
+    # a second band of mids to skip, cents (0032); null: off
+    skip_mid2_from_cents: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
+    skip_mid2_to_cents: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 

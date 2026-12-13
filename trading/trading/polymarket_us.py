@@ -16,6 +16,7 @@ nothing runs. Local server only.
 import asyncio
 import json
 import logging
+import os
 import time
 from collections.abc import Callable
 
@@ -41,13 +42,23 @@ PING_SECONDS = 10  # the private websocket is pinged this often, and dropped (th
 TIMEOUT = 10
 
 
+_ENV = ("POLYMARKET_PUBLIC_KEY", "POLYMARKET_US_KEY_ID", "POLYMARKET_PRIVATE_KEY", "POLYMARKET_US_SECRET_KEY")
+_cache: list = []  # [(what it was read from, the key)]: parsing it takes milliseconds
+
+
 def key() -> PolymarketUSKey | None:
-    """The API key from the environment, or None if it's missing or can't be read."""
+    """The API key from the environment, or None if it's missing or can't be read. Read once, and
+    again only if its environment variables change."""
+    source = (tuple(os.environ.get(name, "") for name in _ENV), PolymarketUSKey.__dict__.get("from_env"))
+    if _cache and _cache[0][0] == source:
+        return _cache[0][1]
     try:
-        return PolymarketUSKey.from_env()
+        found = PolymarketUSKey.from_env()
     except ValueError:
         log.exception("Polymarket US's secret key couldn't be read")
-        return None
+        found = None
+    _cache[:] = [(source, found)]
+    return found
 
 
 def number(value) -> float | None:

@@ -33,6 +33,8 @@ export interface PaperOrder {
   delay_ms?: number | null;
   /** The settings it was placed under: a row of trading_strategies (null: from before they were recorded). */
   strategy?: number | null;
+  /** Its market's instrument group (auto_trader.INSTRUMENT_GROUPS: football, btc_15m, …); null: not known. */
+  group?: string | null;
 }
 
 /** A recorded set of settings (trading_strategies): the auto trader tab's and the settings tab's. */
@@ -65,6 +67,8 @@ export interface PaperLeg {
   position?: number | null;
   /** The market hedge sent for this leg when it filled less than the other (Settings: Market hedge). */
   market_hedge?: { quantity: number; filled: number; price: number | null; limit?: number; status: string | null; exchange_order_id?: string | null; message?: string | null };
+  /** Hedges done by hand and recorded on this leg (the Trades tab's Record hedge): already taken into its quantity, price and fee. */
+  manual_hedges?: { quantity: number; price: number; fee: number; fill_id: string | null; at: string | null; recorded_at?: string }[];
 }
 
 /** The trading screen's settings tab: paper latency (new paper orders reach the paper book this many milliseconds later,
@@ -99,6 +103,17 @@ export interface TradingOptions {
   rest_hold_cents?: number | null;
   /** Resting: each hedge try after the first, this many cents worse (then at market, with the market hedge on). */
   hedge_step_cents?: number;
+  /** Each instrument group's own values for some of these (auto_trader.GROUP_KEYS); a key not set uses the value for all groups. */
+  group_options?: Record<string, Partial<Record<string, number | boolean | null>>>;
+  /** Only markets where every platform's best YES bid is at least / ask at most this, cents (null: no bound). */
+  min_bid_cents?: number | null;
+  max_ask_cents?: number | null;
+  /** Skip markets whose mid is in this middle band, cents (both, or neither: off). */
+  skip_mid_from_cents?: number | null;
+  skip_mid_to_cents?: number | null;
+  /** A second band of mids to skip, the same way. */
+  skip_mid2_from_cents?: number | null;
+  skip_mid2_to_cents?: number | null;
 }
 
 /** A resting order on Polymarket (the shown team's terms) and the Kalshi price it was priced against. */

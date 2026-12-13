@@ -43,6 +43,101 @@ export interface Execution {
 const cents = (dollars: number) => Math.round(dollars * 10000) / 100 + 0; // + 0: no −0
 
 /** A fill as an execution (see Execution). */
+/** The market's YES price when a fill traded, in dollars: the middle of its Kalshi and Polymarket legs'
+ * prices (the two sides of the spread), or the one leg that filled. Null without a filled leg. */
+export function fillMid(fill: PaperFill): number | null {
+  const prices = fill.legs
+    .filter((leg) => !['unfilled', 'not_sent', 'failed', 'sending'].includes(leg.status ?? 'paper') && leg.price > 0)
+    .map((leg) => leg.price);
+  return prices.length ? prices.reduce((sum, p) => sum + p, 0) / prices.length : null;
+}
+
+/** One 10¢ band of market mids: its fills' results, and how much worse they filled than planned. */
+export interface MidBucket {
+  from: number; // cents
+  to: number;
+  fills: number;
+  contracts: number;
+  won: number;
+  net: number; // dollars
+  /** Dollars of net per contract. */
+  perContract: number | null;
+  /** Planned net minus actual (live fills that recorded a plan): above zero, the legs filled worse. */
+  fillCost: number | null;
+  planned: number; // fills with a plan
+}
+
+/** The fills by the market's mid when they filled (fillMid), in 10¢ bands: settlements and fills
+ * without a filled leg left out. */
+export function byMid(list: Execution[]): MidBucket[] {
+  const buckets: MidBucket[] = Array.from({ length: 10 }, (_, i) => ({
+    from: i * 10, to: i * 10 + 10, fills: 0, contracts: 0, won: 0, net: 0, perContract: null, fillCost: null, planned: 0,
+  }));
+  for (const e of list) {
+    const mid = e.fill.settlement ? null : fillMid(e.fill);
+    if (mid == null) {
+      continue;
+    }
+    const b = buckets[Math.min(9, Math.max(0, Math.floor(mid * 10)))];
+    b.fills += 1;
+    b.contracts += e.quantity;
+    b.won += e.fill.net_pnl >= 0 ? 1 : 0;
+    b.net += e.fill.net_pnl;
+    if (e.fill.expected_net_pnl != null) {
+      b.fillCost = (b.fillCost ?? 0) + (e.fill.expected_net_pnl - e.fill.net_pnl);
+      b.planned += 1;
+    }
+  }
+  for (const b of buckets) {
+    b.perContract = b.contracts ? b.net / b.contracts : null;
+  }
+  return buckets;
+}
+
+/** Settings that would leave out the losing bands (at least `least` fills each): a lowest bid and
+ * highest ask cutting off losing bands at either end, and a middle band to skip: the unbroken run of
+ * losing bands between that lost the most. Null where nothing loses there. */
+export function midAdvice(buckets: MidBucket[], least = 3): { minBid: number | null; maxAsk: number | null; skip: [number, number] | null } {
+  const losing = (b: MidBucket) => b.fills >= least && b.net < 0;
+  const used = buckets.filter((b) => b.fills);
+  let low = 0;
+  while (low < used.length && losing(used[low])) {
+    low++;
+  }
+  let high = used.length;
+  while (high > low && losing(used[high - 1])) {
+    high--;
+  }
+  // the middle: the unbroken run of losing bands (next to each other) that lost the most
+  let worst: MidBucket[] = [];
+  let run: MidBucket[] = [];
+  const total = (r: MidBucket[]) => r.reduce((sum, x) => sum + x.net, 0);
+  for (const b of buckets.slice(buckets.indexOf(used[low] ?? buckets[0]), high ? buckets.indexOf(used[high - 1]) + 1 : 0)) {
+    run = losing(b) ? [...run, b] : [];
+    if (run.length && total(run) < total(worst)) {
+      worst = run;
+    }
+  }
+  return {
+    minBid: low ? used[low - 1].to : null,
+    maxAsk: high < used.length ? used[high].from : null,
+    skip: worst.length ? [worst[0].from, worst[worst.length - 1].to] : null,
+  };
+}
+
+/** A rolling average of y along x: at every `step` from 0 to 100, the average of the points within
+ * `window` either side, where there are at least `least` of them (a gap elsewhere). */
+export function rollingAverage(points: { x: number; y: number }[], window = 5, step = 2.5, least = 3): { x: number; y: number }[] {
+  const out: { x: number; y: number }[] = [];
+  for (let x = 0; x <= 100 + 1e-9; x += step) {
+    const near = points.filter((p) => Math.abs(p.x - x) <= window + 1e-9);
+    if (near.length >= least) {
+      out.push({ x, y: near.reduce((sum, p) => sum + p.y, 0) / near.length });
+    }
+  }
+  return out;
+}
+
 export function execution(fill: PaperFill): Execution {
   const kp = asKalshiFirst({ book: fill.book, side: fill.side, price: fill.price });
   const sign = kp.side === 'buy' ? 1 : -1;
@@ -502,4 +597,26 @@ export function dailyPnl(executions: Execution[]): { day: string; gross: number;
     days.set(key, d);
   }
   return [...days.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([day, d]) => ({ day, ...d }));
+}
+
+/** Each fill's instrument group: its order's, as saved (or another order's on the same market); 'none' if not known. */
+export function fillGroups(orders: readonly { id: number; symbol: string; group?: string | null }[]): (f: { order_id: number; symbol: string }) => string {
+  const byId = new Map<number, string | null | undefined>();
+  const bySymbol = new Map<string, string>();
+  for (const o of orders) {
+    byId.set(o.id, o.group);
+    if (o.group) {
+      bySymbol.set(o.symbol, o.group);
+    }
+  }
+  return (f) => byId.get(f.order_id) || bySymbol.get(f.symbol) || 'none';
+}
+
+/** The price the Polymarket leg filled at (its limit, for a resting order), or null if it filled nothing. */
+export function polymarketPrice(fill: { legs: readonly { platform: string; price: number; quantity?: number; status?: string }[] }): number | null {
+  const leg = fill.legs.find((l) => l.platform === 'Polymarket');
+  if (!leg || !(leg.status === 'filled' || leg.status === 'partial' || (leg.status == null && (leg.quantity ?? 1) > 0))) {
+    return null;
+  }
+  return leg.price;
 }

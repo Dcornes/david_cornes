@@ -1,8 +1,9 @@
 import { DatePipe, DecimalPipe } from '@angular/common';
 import { Component, computed, input, OnInit, signal } from '@angular/core';
-import { PaperFill, PaperOrder } from '../predictions-page/paper';
+import { PaperFill, PaperLeg, PaperOrder } from '../predictions-page/paper';
 import { execution, Execution } from './analytics-stats';
-import { filled, hedgeOf, TradeLegs, waiting } from './trade-legs';
+import { asked, filled, hedgeOf, waiting } from './trade-legs';
+import { Expansion } from './expansion';
 
 /** A row of the trades table: a fill, or an order that ended with nothing filled. */
 type Entry = { kind: 'trade'; e: Execution; key: string } | { kind: 'unfilled'; order: PaperOrder; key: string };
@@ -25,9 +26,26 @@ interface ExchangeFill {
   at: string | null;
 }
 
+/** The Trades tab's Record hedge form: a hedge done by hand on a live trade's short leg. */
+interface HedgeForm {
+  tradeId: string;
+  platform: string;
+  action: string;
+  missing: number;
+  quantity: number;
+  price: number | null;
+  fee: number | null;
+  fillId: string | null;
+  at: string | null;
+  /** Editing: the index of the hedge by hand on the leg it replaces. */
+  replace?: number | null;
+}
+
 /** The exchange fills not sent from here: Kalshi's by order id; Polymarket's (no order id) by market, price, quantity and time. */
 export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], seconds: number): ExchangeFill[] {
   const kalshiIds = new Set<string>();
+  const recorded = new Set(fills.flatMap((f) => f.legs.flatMap((l) => (l.manual_hedges ?? []).map((h) => h.fill_id)).filter(Boolean)));
+  exchange = exchange.filter((f) => !recorded.has(f.fill_id)); // recorded as a hedge done by hand
   const polymarketLegs: { symbol: string; price: number; left: number; at: number }[] = [];
   for (const fill of fills) {
     for (const leg of fill.legs) {
@@ -60,25 +78,31 @@ export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], secon
  */
 @Component({
   selector: 'app-trades-view',
-  imports: [DatePipe, DecimalPipe, TradeLegs],
+  imports: [DatePipe, DecimalPipe],
+  styleUrl: './sheet.css',
   template: `
     <div class="trades">
       <div class="tools">
         <input type="search" placeholder="Search markets" aria-label="Search trades" [value]="search()" (input)="search.set($any($event.target).value)" />
         <label><input type="checkbox" [checked]="onlyUnhedged()" (change)="onlyUnhedged.set($any($event.target).checked)" /> Unhedged only</label>
         <label title="Orders that ended with nothing filled (an immediate-or-cancel order that didn't match)"><input type="checkbox" [checked]="showUnfilled()" (change)="showUnfilled.set($any($event.target).checked)" /> Unfilled orders</label>
+        <span class="expand-all">
+          <button type="button" (click)="expand.expandAll()" [disabled]="expand.expanded()">Expand all</button>
+          <button type="button" (click)="expand.collapseAll()" [disabled]="expand.collapsed()">Collapse all</button>
+        </span>
         <button type="button" class="refresh" (click)="load()" [disabled]="loading()">{{ loading() ? 'Reading…' : 'Refresh' }}</button>
         <span class="muted">{{ rows().length }} of {{ all().length }} trades ({{ live() ? 'live' : 'paper' }}) · {{ unhedgedCount() }} unhedged</span>
         @if (error()) { <span class="error" role="alert">{{ error() }}</span> }
       </div>
       <div class="scroll">
-        <table>
+        <table class="sheet">
           <thead>
             <tr>
-              <th scope="col"><span class="visually-hidden">Open</span></th>
+              <th scope="col" class="toggle-cell"><span class="visually-hidden">Open</span></th>
               <th scope="col">Time</th><th scope="col" class="name">Market</th><th scope="col">Side</th><th scope="col">Qty</th>
               <th scope="col" title="Simulated latency: how long the paper order took to reach the book (the Paper latency switch)">Delay</th>
               <th scope="col" title="The book's best price when the order was sent">Expected</th><th scope="col">Limit</th><th scope="col">Filled</th>
+              <th scope="col" title="A resting order's hedge: the Kalshi price its Polymarket quote was built on → the price the hedge actually filled at on Kalshi (after any stepped tries or market hedge), and the cents that cost against the plan">Hedge fill</th>
               <th scope="col">Slippage</th><th scope="col" title="Kalshi leg: its best price as it filled → its fill price">Kalshi leg</th>
               <th scope="col" title="Polymarket leg: its best price as it filled → its fill price">Poly leg</th>
               <th scope="col" title="Whether both legs filled the same number of contracts">Hedged</th>
@@ -90,34 +114,40 @@ export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], secon
             @for (entry of rows(); track entry.key) {
               @if (entry.kind === 'unfilled') {
                 @let o = entry.order;
-                <tr class="unfilled">
-                  <td></td>
+                <tr class="summary unfilled">
+                  <td class="toggle-cell"></td>
                   <td>{{ o.placed | date: 'MMM d, h:mm:ss a' }}</td>
                   <th scope="row" class="name">{{ o.symbol }}@if (o.live) {<span class="tag live">live</span>}<span class="tag">not filled</span></th>
                   <td [class]="o.side">{{ o.side === 'buy' ? 'Buy' : 'Sell' }}</td>
                   <td>{{ o.quantity | number: '1.0-2' }}</td>
                   <td>{{ o.delay_ms == null ? '–' : ms(o.delay_ms) }}</td>
-                  <td>{{ o.arrival == null ? '–' : cents(o.arrival) }}</td><td>{{ cents(o.price) }}</td><td>–</td><td>–</td>
+                  <td>{{ o.arrival == null ? '–' : cents(o.arrival) }}</td><td>{{ cents(o.price) }}</td><td>–</td><td>–</td><td>–</td>
                   <td colspan="2" class="muted left" [title]="'Order ' + o.id">{{ o.status }}{{ o.reason ? ' (' + o.reason + ')' : '' }}: nothing filled{{ o.live ? ', so no legs were sent' : '' }}</td>
                   <td class="hedge none">–</td><td>–</td><td>–</td><td>–</td>
                 </tr>
               } @else {
               @let e = entry.e;
               @let k = entry.key;
-              @let open = opened().has(k);
+              @let open = expand.isOpen(k);
               @let h = hedge(e);
-              <tr [class.unhedged]="h.state === 'unhedged'">
-                <td>
+              <tr class="summary" [class.unhedged]="h.state === 'unhedged'">
+                <td class="toggle-cell">
                   <button type="button" class="toggle" [attr.aria-expanded]="open" [attr.aria-label]="(open ? 'Close ' : 'Open ') + e.fill.symbol + ' legs'" (click)="toggle(k)">
                     <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true" [class.open]="open"><path d="M3 1.5 7 5l-4 3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>
                   </button>
                 </td>
                 <td>{{ e.fill.at | date: 'MMM d, h:mm:ss a' }}</td>
-                <th scope="row" class="name">{{ e.fill.symbol }}@if (e.fill.live) {<span class="tag live">live</span>}@if (e.fill.resting) {<span class="tag">resting</span>}</th>
+                <th scope="row" class="name" [title]="h.label + ' · order ' + e.fill.order_id + (e.fill.auto ? ' (auto trader)' : '') + (e.fill.trade_id ? ' · trade ' + e.fill.trade_id : '')">{{ e.fill.symbol }}@if (e.fill.live) {<span class="tag live">live</span>}@if (e.fill.resting) {<span class="tag">resting</span>}</th>
                 <td [class]="e.side">{{ e.side === 'buy' ? 'Buy' : 'Sell' }}</td>
                 <td>{{ e.quantity | number: '1.0-2' }}</td>
                 <td>{{ ms(e.fill.delay_ms ?? null) }}</td>
                 <td>{{ e.arrival ?? '–' }}</td><td>{{ e.limit ?? '–' }}</td><td><strong>{{ e.price }}</strong></td>
+                @let hf = hedgeFill(e);
+                <td [title]="hf ? hf.title : ''">
+                  @if (!hf) { – } @else if (hf.filled == null) { <span class="not-filled">{{ hf.quoted * 100 | number: '1.1-1' }} → not filled</span> } @else {
+                    {{ hf.quoted * 100 | number: '1.1-1' }} → <strong>{{ hf.filled * 100 | number: '1.1-1' }}</strong><span [class]="tone(hf.against)"> ({{ signed(hf.against) }})</span>
+                  }
+                </td>
                 <td [class]="tone(e.slippage)">{{ signed(e.slippage) }}</td>
                 @for (platform of platforms; track platform) {
                   @let leg = legOf(e, platform);
@@ -130,15 +160,38 @@ export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], secon
                     } @else { – }
                   </td>
                 }
-                <td class="hedge" [class]="'hedge ' + h.state">{{ h.state === 'hedged' ? 'Yes' : h.state === 'unhedged' ? 'No (' + (h.unhedged | number: '1.0-2') + ')' : h.state === 'waiting' ? 'Waiting' : 'Neither filled' }}</td>
+                <td class="hedge" [class]="'hedge ' + h.state">{{ h.state === 'hedged' ? 'Yes' : h.state === 'unhedged' ? 'No (' + (h.unhedged | number: '1.0-2') + ')' : h.state === 'waiting' ? 'Waiting' : 'Neither filled' }}@if (byHand(e.fill)) {<span class="tag" title="Hedged by hand, recorded here">by hand</span>}</td>
                 <td>{{ wait(e.wait) }}</td>
                 <td [title]="feeSplit(e.fill)">{{ e.fill.fees | number: '1.2-4' }}</td>
                 <td [class]="pnl(e.fill.net_pnl)" [title]="e.fill.expected_net_pnl == null ? '' : 'From what the legs filled at; the paper book expected ' + money(e.fill.expected_net_pnl)">{{ money(e.fill.net_pnl) }}</td>
               </tr>
+              @if (open) {
+              @for (leg of e.fill.legs; track leg.platform) {
+                @let x = legOf(e, leg.platform);
+                @let got = legFilled(e.fill, leg);
+                <tr class="leg">
+                  <td class="toggle-cell"></td>
+                  <td></td>
+                  <th scope="row" class="name">{{ leg.platform }}@if (leg.platform === 'Kalshi' && e.fill.ticker) { <span class="muted">{{ e.fill.ticker }}</span> }</th>
+                  <td [class]="leg.action">{{ leg.action === 'buy' ? 'Buy' : 'Sell' }} YES</td>
+                  <td [class.not-filled]="got < legAsked(e.fill) - 1e-9">{{ got | number: '1.0-2' }} of {{ legAsked(e.fill) | number: '1.0-2' }}</td>
+                  <td>–</td>
+                  <td>{{ x?.expected == null ? '–' : cents(x!.expected!) }}</td>
+                  <td>{{ leg.limit_price == null ? '–' : cents(leg.limit_price) }}</td>
+                  <td><strong>{{ cents(leg.price) }}</strong></td>
+                  <td>–</td>
+                  <td [class]="tone(x?.slippage)">{{ signed(x?.slippage) }}</td>
+                  <td colspan="2" class="text" [title]="legText(leg)">{{ legText(leg) || '–' }}</td>
+                  <td [class.not-filled]="!!leg.status && leg.status !== 'paper' && leg.status !== 'filled'">{{ leg.status ?? 'paper' }}</td>
+                  <td>{{ ms(leg.latency_ms ?? null) }}</td>
+                  <td>{{ leg.fee == null ? '–' : (leg.fee | number: '1.2-4') }}</td>
+                  <td></td>
+                </tr>
+              }
               @for (leg of hedgedLegs(e); track leg.platform) {
                 @let mh = leg.market_hedge!;
-                <tr class="market-hedge">
-                  <td></td>
+                <tr class="leg market-hedge">
+                  <td class="toggle-cell"></td>
                   <td>{{ e.fill.at | date: 'MMM d, h:mm:ss a' }}</td>
                   <th scope="row" class="name">↳ Market hedge <span class="muted">{{ leg.platform }} · {{ e.fill.symbol }}</span></th>
                   <td [class]="leg.action">{{ leg.action === 'buy' ? 'Buy' : 'Sell' }} YES</td>
@@ -146,23 +199,76 @@ export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], secon
                   <td>–</td><td>–</td>
                   <td>{{ mh.limit == null ? 'market' : cents(mh.limit) }}</td>
                   <td><strong>{{ mh.price == null ? '–' : cents(mh.price) }}</strong></td>
-                  <td>–</td>
+                  <td>–</td><td>–</td>
                   <td colspan="2" class="left" [class.not-filled]="mh.filled < mh.quantity - 1e-9">{{ mh.filled | number: '1.0-2' }} of {{ mh.quantity | number: '1.0-2' }} filled ({{ mh.status }})</td>
                   <td>–</td><td>–</td><td>–</td><td>–</td>
                 </tr>
               }
-              @if (open) {
+              @for (leg of e.fill.legs; track leg.platform) {
+                @for (m of leg.manual_hedges ?? []; track $index; let i = $index) {
+                  <tr class="leg market-hedge by-hand">
+                    <td class="toggle-cell"></td>
+                    <td>{{ (m.at ?? m.recorded_at ?? e.fill.at) | date: 'MMM d, h:mm:ss a' }}</td>
+                    <th scope="row" class="name">↳ Hedge by hand <span class="muted">{{ leg.platform }} · {{ e.fill.symbol }}{{ m.fill_id ? ' · fill ' + m.fill_id : '' }}</span></th>
+                    <td [class]="leg.action">{{ leg.action === 'buy' ? 'Buy' : 'Sell' }} YES</td>
+                    <td>{{ m.quantity | number: '1.0-2' }}</td>
+                    <td>–</td><td>–</td><td>–</td>
+                    <td><strong>{{ cents(m.price) }}</strong></td>
+                    <td>–</td><td>–</td>
+                    <td colspan="2" class="left">recorded by hand
+                      <button type="button" class="record" (click)="editHedge(e.fill, k, leg.platform, i)">Edit</button>
+                      <button type="button" class="record" (click)="removeHedge(e.fill, leg.platform, i)">Remove</button>
+                    </td>
+                    <td>–</td><td>–</td><td>{{ m.fee | number: '1.2-4' }}</td><td>–</td>
+                  </tr>
+                }
+              }
+              @if (shortLeg(e.fill); as s) {
+                <tr class="leg market-hedge missing">
+                  <td class="toggle-cell"></td><td></td>
+                  <th scope="row" class="name">↳ No hedge <span class="muted">{{ s.platform }}: {{ s.action }} {{ s.missing | number: '1.0-2' }} YES missing</span></th>
+                  <td colspan="14" class="left">
+                    <button type="button" class="record" (click)="startHedge(e.fill, k)" [title]="'Record a hedge you did by hand on ' + s.platform + ' (nothing is sent to the exchange)'">+ Add hedge by hand</button>
+                  </td>
+                </tr>
+              }
+              @if (form()?.tradeId === e.fill.trade_id) {
+                @let f = form()!;
                 <tr class="detail">
-                  <td></td>
-                  <td colspan="15">
-                    <app-trade-legs [fill]="e.fill" />
-                    <p class="muted small">{{ h.label }} · order {{ e.fill.order_id }}{{ e.fill.auto ? ' (auto trader)' : '' }}{{ e.fill.trade_id ? ' · trade ' + e.fill.trade_id : '' }}</p>
+                  <td class="toggle-cell"></td>
+                  <td colspan="16">
+                        <form class="hedge-form" (submit)="$event.preventDefault(); saveHedge()" [attr.aria-label]="'Record a hedge done by hand on ' + e.fill.symbol">
+                          <h4>{{ f.replace == null ? 'Record a hedge you did by hand' : 'Edit hedge by hand ' + (f.replace + 1) }} <span class="muted">{{ f.platform }}: {{ f.action }} YES, {{ f.missing | number: '1.0-2' }} missing. Records it here only: nothing is sent to the exchange.</span></h4>
+                          @if (candidates(e.fill, f); as list) {
+                            @if (list.length) {
+                              <p class="small">Your {{ f.platform }} fills on this market since the trade (pick one):</p>
+                              <ul class="picks">
+                                @for (x of list; track x.fill_id) {
+                                  <li><button type="button" [class.picked]="f.fillId === x.fill_id" (click)="pick(x)">{{ x.at | date: 'MMM d, h:mm:ss a' }} · {{ x.action }} {{ x.quantity | number: '1.0-2' }} at {{ (x.price ?? 0) * 100 | number: '1.1-1' }}¢{{ x.fee == null ? '' : ' · fee ' + money(x.fee) }}</button></li>
+                                }
+                              </ul>
+                            } @else {
+                              <p class="muted small">{{ exchange() ? 'No ' + f.platform + ' fills on this market since the trade were read: type it in.' : 'Reading your exchange fills…' }}</p>
+                            }
+                          }
+                          @if (f.fillId) {
+                            <p class="small">From your {{ f.platform }} fill {{ f.fillId }}: edit any value if it isn't quite right (it stays linked to that fill). <button type="button" class="link" (click)="setForm({ fillId: null, at: null })">Unlink</button></p>
+                          }
+                          <label>Contracts <input class="num" type="number" min="0" [max]="f.missing" step="any" required [value]="f.quantity" (input)="setForm({ quantity: +$any($event.target).value })" /></label>
+                          <label title="What one YES contract cost. Bought NO at 92¢? That's selling YES at 8¢: the opposite side, not this hedge.">YES price <input class="num" type="number" min="0.01" max="0.99" step="0.01" required [value]="f.price ?? ''" (input)="setForm({ price: $any($event.target).value === '' ? null : +$any($event.target).value })" /> $</label>
+                          <label>Fee <input class="num" type="number" min="0" step="0.01" placeholder="estimate" [value]="f.fee ?? ''" (input)="setForm({ fee: $any($event.target).value === '' ? null : +$any($event.target).value })" /> $</label>
+                          <button type="submit" class="primary" [disabled]="saving() || f.price == null || !(f.quantity > 0)">{{ saving() ? 'Saving…' : f.replace == null ? 'Record hedge' : 'Save changes' }}</button>
+                          <button type="button" (click)="form.set(null)">Cancel</button>
+                          <p class="muted small">The YES price: what one YES contract cost on {{ f.platform }}. Buying NO at 92¢ is selling YES at 8¢, which is the other side, not this hedge.</p>
+                          @if (formError()) { <p class="error small">{{ formError() }}</p> }
+                        </form>
                   </td>
                 </tr>
               }
               }
+              }
             } @empty {
-              <tr><td colspan="16" class="muted">{{ loading() ? 'Reading the trades…' : 'No trades match.' }}</td></tr>
+              <tr><td colspan="17" class="muted">{{ loading() ? 'Reading the trades…' : 'No trades match.' }}</td></tr>
             }
           </tbody>
         </table>
@@ -178,10 +284,10 @@ export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], secon
             @for (e of exchangeErrors(); track e) { <span class="error" role="alert">{{ e }}</span> }
           </div>
           <div class="scroll short">
-            <table>
+            <table class="sheet">
               <thead>
                 <tr><th scope="col">Time</th><th scope="col" class="name">Platform</th><th scope="col" class="name">Market</th><th scope="col">Side</th>
-                  <th scope="col">Price (YES)</th><th scope="col">Qty</th><th scope="col">Taker</th><th scope="col">Fee ($)</th><th scope="col" class="name">Order id</th></tr>
+                  <th scope="col">Price (YES)</th><th scope="col">Qty</th><th scope="col">Taker</th><th scope="col">Fee ($)</th><th scope="col" class="name">Order id</th><th scope="col"><span class="sr-only">Hedge</span></th></tr>
               </thead>
               <tbody>
                 @for (f of outside(); track f.platform + f.fill_id) {
@@ -195,9 +301,14 @@ export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], secon
                     <td>{{ f.taker == null ? '–' : f.taker ? 'yes' : 'no' }}</td>
                     <td>{{ f.fee == null ? '–' : (f.fee | number: '1.2-4') }}</td>
                     <td class="name muted">{{ f.order_id ?? '–' }}</td>
+                    <td>
+                      @if (hedgeFor(f); as target) {
+                        <button type="button" class="record" (click)="useAsHedge(f, target)" [title]="'Record it as the hedge of ' + target.symbol + ' at ' + (target.at | date: 'h:mm:ss a')">Use as hedge</button>
+                      }
+                    </td>
                   </tr>
                 } @empty {
-                  <tr><td colspan="9" class="muted">{{ exchange() ? 'None.' : 'Reading…' }}</td></tr>
+                  <tr><td colspan="10" class="muted">{{ exchange() ? 'None.' : 'Reading…' }}</td></tr>
                 }
               </tbody>
             </table>
@@ -212,11 +323,7 @@ export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], secon
     .tools { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; }
     .tools input[type='search'] { min-width: 16rem; padding: 0.25rem 0.5rem; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--text); font: inherit; }
     .refresh { padding: 0.2rem 0.8rem; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--text); font: inherit; cursor: pointer; }
-    .scroll { overflow: auto; max-height: 75vh; border: 1px solid var(--line); border-radius: 8px; }
-    table { width: 100%; border-collapse: collapse; font-size: 0.75rem; font-variant-numeric: tabular-nums; }
-    th, td { padding: 0.3rem 0.5rem; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; }
-    thead th { position: sticky; top: 0; z-index: 1; background: var(--surface); color: var(--muted); font-weight: 600; }
-    th[scope='row'] { font-weight: 400; }
+    .scroll { overflow: auto; max-height: 75vh; }
     .name { text-align: left; }
     .toggle { padding: 0.1rem; border: 0; background: none; color: var(--muted); cursor: pointer; }
     .toggle svg { transition: transform 0.15s; }
@@ -234,14 +341,25 @@ export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], secon
     .hedge.waiting, .hedge.none { color: var(--muted); }
     tr.unhedged > td:first-child { box-shadow: inset 3px 0 #d4a017; }
     .error { color: #e34948; }
-    tr.unfilled > td, tr.unfilled > th { color: var(--muted); }
-    tr.market-hedge > td, tr.market-hedge > th { background: color-mix(in srgb, #d4a017 8%, transparent); }
+    tr.unfilled > td, tr.unfilled > th { color: var(--muted); font-weight: 400; }
+    table.sheet tr.market-hedge > td, table.sheet tr.market-hedge > th { background: color-mix(in srgb, #d4a017 8%, var(--bg)); }
     .left { text-align: left; }
     .not-filled { color: #d4a017; font-weight: 600; }
     .small { margin: 0.3rem 0 0; font-size: 0.7rem; }
     .outside h3 { margin: 0.5rem 0 0.3rem; font-size: 0.85rem; }
     .outside h3 .muted { font-weight: 400; font-size: 0.72rem; }
     .scroll.short { max-height: 40vh; }
+    tr.missing th, tr.missing td { color: var(--muted); }
+    .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+    button.link { border: 0; background: none; padding: 0; color: var(--accent); text-decoration: underline; cursor: pointer; font-size: inherit; }
+    button.record { margin-left: 0.35rem; font-size: 0.7rem; padding: 0.05rem 0.35rem; }
+    .hedge-form { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem 0.8rem; margin: 0 0 0.6rem; padding: 0.5rem; border: 1px solid var(--line); border-radius: 4px; }
+    .hedge-form h4 { flex-basis: 100%; margin: 0; font-size: 0.8rem; }
+    .hedge-form h4 .muted { font-weight: 400; }
+    .hedge-form p { flex-basis: 100%; margin: 0; }
+    .hedge-form .picks { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 0.3rem; margin: 0; padding: 0; list-style: none; }
+    .hedge-form .picks button.picked { outline: 2px solid var(--accent); }
+    .hedge-form .error { color: var(--neg, #c0392b); }
   `,
 })
 export class TradesView implements OnInit {
@@ -260,7 +378,143 @@ export class TradesView implements OnInit {
   protected readonly error = signal('');
   protected readonly search = signal('');
   protected readonly onlyUnhedged = signal(false);
-  protected readonly opened = signal(new Set<string>());
+  /** Which trades show their legs (Expand all / Collapse all, or one at a time). */
+  protected readonly expand = new Expansion<string>();
+  /** The Record hedge form open now (one at a time), and its state. */
+  protected readonly form = signal<HedgeForm | null>(null);
+  protected readonly saving = signal(false);
+  protected readonly formError = signal('');
+
+  /** A live trade's leg that came up short (a hedge done by hand can be recorded on it), or null. */
+  protected shortLeg(fill: PaperFill): { platform: string; action: string; missing: number } | null {
+    if (!fill.live || fill.settlement) {
+      return null;
+    }
+    const leg = fill.legs.find((l) => ['unfilled', 'partial', 'failed', 'not_sent', 'unknown'].includes(l.status ?? ''));
+    if (!leg) {
+      return null;
+    }
+    const most = Math.max(...fill.legs.map((l) => (['filled', 'partial'].includes(l.status ?? '') ? (l.quantity ?? 0) : 0)));
+    const got = leg.status === 'partial' ? (leg.quantity ?? 0) : 0;
+    const missing = Math.round((Math.max(most, fill.matched_quantity ?? fill.quantity) - got) * 1e6) / 1e6;
+    return missing > 1e-9 ? { platform: leg.platform, action: leg.action, missing } : null;
+  }
+
+  protected byHand(fill: PaperFill): boolean {
+    return fill.legs.some((l) => l.manual_hedges?.length);
+  }
+
+  protected startHedge(fill: PaperFill, key: string): void {
+    const s = this.shortLeg(fill);
+    if (!s || !fill.trade_id) {
+      return;
+    }
+    this.form.set({ tradeId: fill.trade_id, platform: s.platform, action: s.action, missing: s.missing, quantity: s.missing, price: null, fee: null, fillId: null, at: null });
+    this.formError.set('');
+    this.expand.open(key);
+    if (!this.exchange()) {
+      void this.loadExchange();
+    }
+  }
+
+  /** The latest trade (since 5 s before the fill) missing a hedge this exchange fill could be: same platform, market and side. */
+  protected hedgeFor(x: ExchangeFill): PaperFill | null {
+    if (x.price == null || !x.at || !x.symbol) {
+      return null;
+    }
+    const at = Date.parse(x.at);
+    return [...this.all()].reverse().find((fill) => {
+      const s = this.shortLeg(fill);
+      return !!s && fill.symbol === x.symbol && s.platform === x.platform && s.action === x.action && Date.parse(fill.at) - 5_000 <= at;
+    }) ?? null;
+  }
+
+  /** Open the trade's Record hedge form with this exchange fill picked. */
+  protected useAsHedge(x: ExchangeFill, fill: PaperFill): void {
+    this.startHedge(fill, fill.trade_id!); // a trade's row key is its trade id
+    this.pick(x);
+    setTimeout(() => document.querySelector('.hedge-form')?.scrollIntoView({ block: 'center', behavior: 'smooth' }));
+  }
+
+  /** Open the form on a recorded hedge by hand, to change it. */
+  protected editHedge(fill: PaperFill, key: string, platform: string, index: number): void {
+    const leg = fill.legs.find((l) => l.platform === platform);
+    const m = leg?.manual_hedges?.[index];
+    if (!leg || !m || !fill.trade_id) {
+      return;
+    }
+    const s = this.shortLeg(fill);
+    const missing = Math.round(((s?.missing ?? 0) + m.quantity) * 1e6) / 1e6;
+    this.form.set({ tradeId: fill.trade_id, platform, action: leg.action, missing, quantity: m.quantity, price: m.price, fee: m.fee,
+      fillId: m.fill_id, at: m.at, replace: index });
+    this.formError.set('');
+    this.expand.open(key);
+    if (!this.exchange()) {
+      void this.loadExchange();
+    }
+  }
+
+  protected async removeHedge(fill: PaperFill, platform: string, index: number): Promise<void> {
+    const m = fill.legs.find((l) => l.platform === platform)?.manual_hedges?.[index];
+    if (!m || !fill.trade_id || !confirm(`Remove the hedge by hand on ${fill.symbol} (${m.quantity} at ${Math.round(m.price * 1000) / 10}¢)? The trade shows unhedged again.`)) {
+      return;
+    }
+    const response = await fetch(`/api/predictions/trading/fills/${encodeURIComponent(fill.trade_id)}/hedge/${platform}/${index}`, { method: 'DELETE' });
+    const body = await response.json().catch(() => null);
+    if (!response.ok) {
+      this.error.set(`Not removed: ${body?.detail ?? `HTTP ${response.status}`}`);
+      return;
+    }
+    await this.load();
+  }
+
+  protected setForm(change: Partial<HedgeForm>): void {
+    this.form.update((f) => (f ? { ...f, ...change } : f));
+  }
+
+  /** The exchange's fills that could be this hedge: same platform, market and side, since the trade, not recorded yet. */
+  protected candidates(fill: PaperFill, f: HedgeForm): ExchangeFill[] {
+    const used = new Set(this.all().flatMap((x) => x.legs.flatMap((l) => (l.manual_hedges ?? []).map((h) => h.fill_id))));
+    const since = Date.parse(fill.at) - 5_000;
+    return (this.exchange()?.fills ?? [])
+      .filter((x) => x.platform === f.platform && x.symbol === fill.symbol && x.action === f.action && x.price != null
+        && x.at != null && Date.parse(x.at) >= since && !used.has(x.fill_id))
+      .sort((a, b) => (a.at ?? '').localeCompare(b.at ?? ''));
+  }
+
+  protected pick(x: ExchangeFill): void {
+    const f = this.form();
+    if (!f) {
+      return;
+    }
+    this.setForm({ quantity: Math.min(x.quantity ?? f.missing, f.missing), price: x.price, fee: x.fee, fillId: x.fill_id, at: x.at });
+  }
+
+  protected async saveHedge(): Promise<void> {
+    const f = this.form();
+    if (!f || f.price == null) {
+      return;
+    }
+    this.saving.set(true);
+    try {
+      const response = await fetch(`/api/predictions/trading/fills/${encodeURIComponent(f.tradeId)}/hedge${f.replace == null ? '' : '?replace=' + f.replace}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ platform: f.platform, quantity: f.quantity, price: f.price, fee: f.fee, fill_id: f.fillId, at: f.at }),
+      });
+      const body = await response.json().catch(() => null);
+      if (!response.ok) {
+        throw new Error(body?.detail ?? `HTTP ${response.status}`);
+      }
+      this.form.set(null);
+      this.formError.set('');
+      await this.load();
+    } catch (error) {
+      this.formError.set(`Not recorded: ${(error as Error).message}`);
+    } finally {
+      this.saving.set(false);
+    }
+  }
 
   /** The review's fills of the mode on show plus any newer ones on show, oldest first (settlements left out). */
   protected readonly all = computed(() => {
@@ -326,7 +580,7 @@ export class TradesView implements OnInit {
     void this.load();
   }
 
-  private async loadExchange(): Promise<void> {
+  protected async loadExchange(): Promise<void> {
     try {
       const response = await fetch(`/api/predictions/trading/fills/exchanges?days=${this.days}`);
       const body = await response.json().catch(() => null);
@@ -366,11 +620,7 @@ export class TradesView implements OnInit {
   }
 
   protected toggle(key: string): void {
-    const next = new Set(this.opened());
-    if (!next.delete(key)) {
-      next.add(key);
-    }
-    this.opened.set(next);
+    this.expand.toggle(key);
   }
 
   protected hedge(e: Execution) {
@@ -391,6 +641,29 @@ export class TradesView implements OnInit {
     return fill.legs.map((l) => `${l.platform} ${l.fee == null ? 'not known' : l.fee.toFixed(4)}`).join(' · ');
   }
 
+  /** A resting order's hedge: the Kalshi price its quote was built on (the Polymarket fill plus the
+   * spread it was placed at, Kalshi − Polymarket), the price the Kalshi hedge filled at (null: it filled
+   * nothing), and the cents worse than planned (above zero: a cost). Null for a fill that isn't a resting order's. */
+  protected hedgeFill(e: Execution): { quoted: number; filled: number | null; against: number | null; title: string } | null {
+    const fill = e.fill;
+    const kalshi = fill.legs.find((l) => l.platform === 'Kalshi');
+    const poly = fill.legs.find((l) => l.platform === 'Polymarket');
+    // Read back from the database a fill has no resting flag: a live resting order's Polymarket leg is
+    // the one with no limit (it was the order resting there; an immediate-or-cancel leg always has one).
+    const resting = fill.resting || (fill.live && poly?.limit_price == null && poly?.status !== 'paper');
+    if (!resting || !kalshi || !poly) {
+      return null;
+    }
+    const quoted = Math.round((poly.price + fill.price) * 10000) / 10000;
+    const got = waiting(fill, kalshi) ? null : filled(fill, kalshi) > 1e-9 ? kalshi.price : null;
+    const against = got == null ? null : Math.round((kalshi.action === 'buy' ? got - quoted : quoted - got) * 10000) / 100;
+    const title = `Polymarket ${poly.action === 'buy' ? 'bought' : 'sold'} at ${(poly.price * 100).toFixed(1)}¢; the quote expected Kalshi to ${kalshi.action} at ${(quoted * 100).toFixed(1)}¢`
+      + (got == null ? `; the hedge filled nothing (${kalshi.status ?? 'unfilled'})` : `; the hedge ${kalshi.action === 'buy' ? 'bought' : 'sold'} at ${(got * 100).toFixed(1)}¢`)
+      + (kalshi.limit_price != null ? ` (last limit ${(kalshi.limit_price * 100).toFixed(1)}¢)` : '')
+      + (kalshi.market_hedge ? ', at market' : '');
+    return { quoted, filled: got, against, title };
+  }
+
   /** The legs a market hedge was sent for. */
   protected hedgedLegs(e: Execution) {
     return e.fill.legs.filter((l) => !!l.market_hedge);
@@ -398,6 +671,19 @@ export class TradesView implements OnInit {
 
   protected cents(value: number): string {
     return (Math.round(value * 10000) / 100).toString();
+  }
+
+  protected legFilled(fill: PaperFill, leg: PaperLeg): number {
+    return filled(fill, leg);
+  }
+
+  protected legAsked(fill: PaperFill): number {
+    return asked(fill);
+  }
+
+  /** A leg's exchange order id and the platform's answer. */
+  protected legText(leg: PaperLeg): string {
+    return [leg.exchange_order_id, leg.message].filter(Boolean).join(' · ');
   }
 
   protected legOf(e: Execution, platform: string) {

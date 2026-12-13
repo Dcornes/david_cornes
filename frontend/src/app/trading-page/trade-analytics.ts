@@ -1,12 +1,16 @@
 import { DatePipe, DecimalPipe } from '@angular/common';
 import { Component, computed, DestroyRef, effect, inject, input, signal, untracked } from '@angular/core';
-import { PaperFill, PaperOrder } from '../predictions-page/paper';
+import { PaperFill, PaperOrder, TradingStrategy } from '../predictions-page/paper';
 import {
-  busiestMinutes, byFillPrice, byWait, cumulative, dailyPnl, dayKey, execution, inDays, presetDays, Execution, fillByDistance, fillRate, groupBy, smallFills, hedgeOutcomes, hedges, histogram, legsByPlatform, Markout, MARKOUT_MINUTES, markouts,
+  busiestMinutes, byFillPrice, fillGroups, polymarketPrice, byWait, cumulative, byMid, dailyPnl, dayKey, execution, fillMid, inDays, midAdvice, rollingAverage, presetDays, Execution, fillByDistance, fillRate, groupBy, smallFills, hedgeOutcomes, hedges, histogram, legsByPlatform, Markout, MARKOUT_MINUTES, markouts,
   markoutSummary, netByMarket, summarize,
 } from './analytics-stats';
 import { PricePoint } from './trading-stats';
-import { LegendItem, XYChart, XYPoint } from './xy-chart';
+import { LegendItem, Trend, XYChart, XYPoint } from './xy-chart';
+import { INSTRUMENT_GROUPS } from './settings-view';
+import { GroupPicker, picked } from './group-picker';
+import { SettingsPerformance } from './settings-performance';
+import { bySetting, lossCauses, worseValues } from './settings-stats';
 
 const WIN = '#2a78d6';
 const LOSS = '#e34948';
@@ -23,7 +27,7 @@ const SLOW_MS = 1000;
  */
 @Component({
   selector: 'app-trade-analytics',
-  imports: [DatePipe, DecimalPipe, XYChart],
+  imports: [DatePipe, DecimalPipe, GroupPicker, SettingsPerformance, XYChart],
   template: `
     <div class="analytics">
       <div class="tools">
@@ -183,6 +187,51 @@ const SLOW_MS = 1000;
             </div>
           </section>
         </div>
+
+        <section class="card" aria-label="Net P/L by market price">
+          <app-group-picker class="group-pick" [(selected)]="midGroup" [counts]="groupCounts()" />
+          <h3>Net P/L by market price <span class="muted">each dot a fill: the market's YES price when it filled (the middle of its two legs) against its net; lines: averages of the fills within 5¢, followed by the pointer</span></h3>
+          <app-xy-chart [points]="midPoints()" [legend]="winLoss" [trends]="midTrends()" [crosshair]="true" [crossFormat]="midCross"
+                        label="Each fill's net P/L against the market's mid price when it filled, with the average, the average win and the average loss"
+                        xLabel="Market mid when filled (¢)" yLabel="Net P/L ($)" [xFormat]="plainCentTick" [yFormat]="dollarTick"
+                        empty="No fills with a filled leg yet." />
+          <h3 class="gap">Net P/L by Polymarket fill price <span class="muted">each dot a fill: the YES price its Polymarket leg filled at (the limit, for a resting order) against its net; same group as above, lines as above</span></h3>
+          <app-xy-chart [points]="polyPoints()" [legend]="winLoss" [trends]="polyTrends()" [crosshair]="true" [crossFormat]="polyCross"
+                        label="Each fill's net P/L against the price its Polymarket leg filled at, with the average, the average win and the average loss"
+                        xLabel="Polymarket fill price (¢)" yLabel="Net P/L ($)" [xFormat]="plainCentTick" [yFormat]="dollarTick"
+                        empty="No fills with a filled Polymarket leg yet." />
+          <h3 class="gap">By market price <span class="muted">10¢ bands of the mid when filled; fill cost: planned net minus actual (live), above zero the legs filled worse</span></h3>
+          <div class="scroll">
+            <table>
+              <thead>
+                <tr><th scope="col" class="name">Mid</th><th scope="col">Fills</th><th scope="col">Contracts</th><th scope="col">Won</th>
+                  <th scope="col">Net P/L ($)</th><th scope="col">Net a contract</th><th scope="col" title="Planned net minus actual: what the legs filling worse than planned cost (live fills that recorded a plan)">Fill cost ($)</th></tr>
+              </thead>
+              <tbody>
+                @for (b of midBuckets(); track b.from) {
+                  @if (b.fills) {
+                    <tr [class.losing]="b.fills >= adviceLeast && b.net < 0">
+                      <th scope="row" class="name">{{ b.from }}–{{ b.to }}¢</th><td>{{ b.fills }}</td><td>{{ b.contracts | number: '1.0-0' }}</td>
+                      <td>{{ (b.won / b.fills) * 100 | number: '1.0-0' }}%</td>
+                      <td [class]="pnl(b.net)">{{ money(b.net) }}</td>
+                      <td [class]="pnl(b.perContract ?? 0)">{{ b.perContract == null ? '–' : (b.perContract * 100 | number: '1.1-1') + '¢' }}</td>
+                      <td [class.neg]="(b.fillCost ?? 0) > 0.005">{{ b.fillCost == null ? '–' : money(b.fillCost) + ' (' + b.planned + ')' }}</td>
+                    </tr>
+                  }
+                }
+              </tbody>
+            </table>
+          </div>
+          @if (adviceText(); as advice) {
+            <p class="small"><strong>Where not to quote:</strong> {{ advice }}</p>
+          } @else {
+            <p class="muted small">No band with {{ adviceLeast }} or more fills lost money overall: nothing to cut yet.</p>
+          }
+          <p class="muted small">Bands with few fills say little; the suggestion counts only bands with {{ adviceLeast }} or more. Set it in the settings tab's "Which prices it quotes" (each instrument group can have its own).</p>
+        </section>
+
+        <app-settings-performance [fills]="periodTraded()" [orders]="allOrders()" [strategies]="strategies()" [error]="strategiesError()"
+                                  [groupOf]="fillGroup()" [causes]="causeOf()" />
 
         <h2 class="part">Where we were too slow</h2>
         <div class="row even">
@@ -424,6 +473,9 @@ const SLOW_MS = 1000;
     .card h3 { margin: 0 0 0.5rem; font-size: 0.875rem; }
     .card h3 .muted { font-weight: 400; font-size: 0.75rem; }
     .card h3.gap { margin-top: 1rem; }
+    .group-pick { float: right; font-size: 0.75rem; color: var(--muted); }
+    .group-pick select { margin-left: 0.35rem; }
+    tr.losing th, tr.losing td { background: color-mix(in srgb, #e34948 12%, transparent); }
     table { width: 100%; border-collapse: collapse; font-size: 0.75rem; font-variant-numeric: tabular-nums; }
     th, td { padding: 0.2rem 0.5rem; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; }
     thead th { color: var(--muted); font-weight: 600; position: sticky; top: 0; background: var(--surface); }
@@ -506,7 +558,7 @@ export class TradeAnalytics {
       .sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
   });
   /** Every order the same way (the latest copy of each). */
-  private readonly allOrders = computed(() => {
+  protected readonly allOrders = computed(() => {
     const review = this.review();
     if (!review) {
       return this.orders();
@@ -614,6 +666,107 @@ export class TradeAnalytics {
         tip: [e.fill.symbol, `Waited ${this.wait(e.wait)} · slippage ${this.signed(e.slippage)}`, `Net ${this.money(e.fill.net_pnl)}`].join('\n'),
       })),
   );
+  protected readonly groups = INSTRUMENT_GROUPS;
+  /** The instrument group the market price chart and table show ('' all of them, 'none' not known). */
+  protected readonly midGroup = signal<ReadonlySet<string>>(new Set());
+  /** Each fill's instrument group: its order's, as saved (or another order's on the same market). */
+  protected readonly fillGroup = computed(() => fillGroups(this.allOrders()));
+  /** The fills of the group chosen for the market price chart and table. */
+  private readonly midExecutions = computed(() => {
+    const group = this.midGroup();
+    const of = this.fillGroup();
+    return this.executions().filter((e) => picked(group, of(e.fill)));
+  });
+  protected readonly groupCounts = computed(() => {
+    const of = this.fillGroup();
+    const counts = new Map<string, number>();
+    for (const e of this.executions()) {
+      if (!e.fill.settlement) {
+        counts.set(of(e.fill), (counts.get(of(e.fill)) ?? 0) + 1);
+      }
+    }
+    return counts;
+  });
+  protected readonly midPoints = computed<XYPoint[]>(() =>
+    this.midExecutions()
+      .filter((e) => !e.fill.settlement)
+      .map((e) => ({ e, mid: fillMid(e.fill) }))
+      .filter(({ mid }) => mid != null)
+      .map(({ e, mid }) => ({
+        x: Math.round(mid! * 1000) / 10,
+        y: e.fill.net_pnl,
+        color: e.fill.net_pnl < 0 ? LOSS : WIN,
+        tip: [e.fill.symbol, `Mid ${(mid! * 100).toFixed(1)}¢ · ${e.side === 'buy' ? 'buy' : 'sell'} ${e.quantity} at ${e.price}¢`, `Net ${this.money(e.fill.net_pnl)}`,
+          ...this.likely(e.fill)].join('\n'),
+      })),
+  );
+  protected readonly plainCentTick = (v: number): string => `${v}¢`;
+  protected readonly midCross = (v: number): string => `Mid ${v.toFixed(1)}¢`;
+  /** The average net, the average win and the average loss along the mid (rolling, 5¢ either side). */
+  protected readonly midTrends = computed<Trend[]>(() => {
+    const points = this.midPoints();
+    return [
+      { label: 'Average', color: 'var(--text)', points: rollingAverage(points) },
+      { label: 'Average win', color: WIN, dashed: true, points: rollingAverage(points.filter((p) => p.y >= 0)) },
+      { label: 'Average loss', color: LOSS, dashed: true, points: rollingAverage(points.filter((p) => p.y < 0)) },
+    ];
+  });
+  /** Each fill's net P/L against the price its Polymarket leg filled at (the group chosen above). */
+  protected readonly polyPoints = computed<XYPoint[]>(() =>
+    this.midExecutions()
+      .filter((e) => !e.fill.settlement)
+      .map((e) => ({ e, price: polymarketPrice(e.fill) }))
+      .filter(({ price }) => price != null)
+      .map(({ e, price }) => {
+        const leg = e.fill.legs.find((l) => l.platform === 'Polymarket')!;
+        return {
+          x: Math.round(price! * 1000) / 10,
+          y: e.fill.net_pnl,
+          color: e.fill.net_pnl < 0 ? LOSS : WIN,
+          tip: [e.fill.symbol, `Polymarket ${leg.action} ${leg.quantity ?? e.quantity} YES at ${(price! * 100).toFixed(1)}¢`, `Net ${this.money(e.fill.net_pnl)}`,
+            ...this.likely(e.fill)].join('\n'),
+        };
+      }),
+  );
+  protected readonly polyCross = (v: number): string => `Polymarket ${v.toFixed(1)}¢`;
+  protected readonly polyTrends = computed<Trend[]>(() => {
+    const points = this.polyPoints();
+    return [
+      { label: 'Average', color: 'var(--text)', points: rollingAverage(points) },
+      { label: 'Average win', color: WIN, dashed: true, points: rollingAverage(points.filter((p) => p.y >= 0)) },
+      { label: 'Average loss', color: LOSS, dashed: true, points: rollingAverage(points.filter((p) => p.y < 0)) },
+    ];
+  });
+  protected readonly adviceLeast = 3;
+  /** The recorded settings snapshots (trading_strategies), for "Which settings did best". */
+  protected readonly strategies = signal<TradingStrategy[]>([]);
+  protected readonly strategiesError = signal('');
+  /** The period's (and market's) fills that traded: not settlements. */
+  protected readonly periodTraded = computed(() => this.executions().map((e) => e.fill).filter((f) => !f.settlement));
+  /** The 10¢ mid bands (all groups) that lost overall with enough fills to say so. */
+  private readonly losingBands = computed(() =>
+    new Set(byMid(this.executions()).filter((b) => b.fills >= this.adviceLeast && b.net < 0).map((b) => b.from / 10)));
+  /** Each losing trade's likely settings: see settings-stats.lossCauses. */
+  protected readonly causeOf = computed(() => {
+    const groupOf = this.fillGroup();
+    const rows = bySetting(this.periodTraded(), this.allOrders(), this.strategies(), groupOf);
+    const worse = worseValues(rows, this.allOrders(), this.strategies(), groupOf, this.adviceLeast);
+    const bands = this.losingBands();
+    return (f: PaperFill): string[] => lossCauses(f, bands, worse);
+  });
+  protected readonly midBuckets = computed(() => byMid(this.midExecutions()));
+  /** The settings that would leave out the losing price bands, in words; '' if none lose. */
+  protected readonly adviceText = computed(() => {
+    const a = midAdvice(this.midBuckets(), this.adviceLeast);
+    const parts = [
+      a.minBid != null ? `lowest bid ${a.minBid}¢` : '',
+      a.maxAsk != null ? `highest ask ${a.maxAsk}¢` : '',
+      a.skip ? `skip mids from ${a.skip[0]}¢ to ${a.skip[1]}¢` : '',
+    ].filter(Boolean);
+    const chosen = INSTRUMENT_GROUPS.filter((g) => this.midGroup().has(g.id)).map((g) => g.short);
+    const columns = !chosen.length ? '' : chosen.length === 1 ? ` in ${chosen[0]}'s column` : ` in the ${chosen.join(', ')} columns`;
+    return parts.length ? `the losing bands would be left out with ${parts.join(', ')}${columns}.` : '';
+  });
   protected readonly hedgeList = computed(() => hedges(this.executions()));
   protected readonly hedgePoints = computed<XYPoint[]>(() =>
     this.hedgeList()
@@ -698,6 +851,26 @@ export class TradeAnalytics {
   });
   protected readonly minuteTick = (v: number): string => `${v}m`;
 
+  /** A losing fill's likely settings, for a chart's tooltip (the two likeliest). */
+  private likely(f: PaperFill): string[] {
+    const causes = f.net_pnl < 0 ? this.causeOf()(f).slice(0, 2) : [];
+    return causes.length ? ['Likely: ' + causes.join('; ')] : [];
+  }
+
+  protected async loadStrategies(): Promise<void> {
+    try {
+      const response = await fetch('/api/predictions/trading/strategies');
+      const body = await response.json().catch(() => null);
+      if (!response.ok || body === null) {
+        throw new Error(body?.detail ?? `HTTP ${response.status}`);
+      }
+      this.strategies.set(body.strategies ?? []);
+      this.strategiesError.set('');
+    } catch (error) {
+      this.strategiesError.set(`Couldn't read the recorded settings (${(error as Error).message}).`);
+    }
+  }
+
   protected async loadReview(): Promise<void> {
     this.reviewing.set(true);
     try {
@@ -717,6 +890,7 @@ export class TradeAnalytics {
 
   constructor() {
     void this.loadReview();
+    void this.loadStrategies();
     // A new day at midnight: "Today" moves on to it.
     const timer = setInterval(() => {
       const day = dayKey(new Date());

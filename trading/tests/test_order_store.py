@@ -73,7 +73,7 @@ def test_saved_orders_and_fills_read_back_as_they_were() -> None:
     # As the database gives them back: tuples in the SELECTs' column order.
     orders = [order_store.to_order((o["id"], o["symbol"], o["book"], o["side"], o["price"], o["quantity"], o["filled"],
                                     o["status"], o["placed"], o["live"], o["ticker"], o["reason"], o["arrival"],
-                                    o["clip"], o["auto"], o["delay_ms"])) for o in order_rows]
+                                    o["clip"], o["auto"], o["delay_ms"], o["strategy"], o["group"])) for o in order_rows]
     legs: dict = {}
     for platform, r in reversed(leg_rows):
         legs.setdefault(r["trade_id"], []).append(order_store.to_leg(platform, (
@@ -212,7 +212,10 @@ def test_the_settings_tab_sets_checks_and_saves_its_options(monkeypatch) -> None
                        "min_rest_ms": 2000, "settle_stop_seconds": 60, "market_hedge": False,
                        "market_hedge_cents": None,
                        "instrument_groups": ["football", "basketball", "soccer", "btc_daily", "btc_hourly", "btc_15m"],
-                       "rest_hold_cents": None, "hedge_step_cents": 2.0}
+                       "rest_hold_cents": None, "hedge_step_cents": 2.0, "group_options": {},
+                       "min_bid_cents": None, "max_ask_cents": None,
+                       "skip_mid_from_cents": None, "skip_mid_to_cents": None,
+                       "skip_mid2_from_cents": None, "skip_mid2_to_cents": None}
     assert saved == [auto_trader.Options(True, 400, 1.0)] and live_orders.cushion() == 0.01
     body["market_hedge"] = True
     assert client.put("/api/predictions/trading/options", json=body).json()["options"]["market_hedge"] is True
@@ -224,10 +227,47 @@ def test_the_settings_tab_sets_checks_and_saves_its_options(monkeypatch) -> None
     assert bc.broadcaster.options.delay(live=False) == 400 and bc.broadcaster.options.delay(live=True) == 0
     for bad in ({"paper_delay_ms": 70_000}, {"cushion_cents": 11}, {"cushion_cents": -1}, {"order_type": "fok"},
                 {"rest_edge_cents": -1}, {"worst_hedge_cents": 51}, {"unhedged_cap": 1.5}, {"rest_markets": 0},
-                {"min_rest_ms": -5}, {"settle_stop_seconds": 4000}, {"instrument_groups": ["hockey"]}, {"rest_hold_cents": -1}, {"hedge_step_cents": -1}):
+                {"min_rest_ms": -5}, {"settle_stop_seconds": 4000}, {"instrument_groups": ["hockey"]}, {"rest_hold_cents": -1}, {"hedge_step_cents": -1},
+                {"group_options": {"hockey": {"rest_edge_cents": 5}}}, {"group_options": {"soccer": {"rest_markets": 2}}},
+                {"group_options": {"soccer": {"worst_hedge_cents": 60}}}, {"min_bid_cents": -1}, {"max_ask_cents": 101},
+                {"min_bid_cents": 80, "max_ask_cents": 20}, {"group_options": {"soccer": {"min_bid_cents": 90, "max_ask_cents": 10}}},
+                {"skip_mid_from_cents": 40}, {"skip_mid_from_cents": 60, "skip_mid_to_cents": 40}, {"skip_mid2_to_cents": 40}):
         assert client.put("/api/predictions/trading/options", json={**body, **bad}).status_code == 422
     client.put("/api/predictions/trading/options", json={**body, "cushion_cents": None})
     assert live_orders.cushion() == 0.02  # back to the default
+
+
+def test_each_instrument_group_can_have_its_own_settings(monkeypatch) -> None:
+    saved: list = []
+    monkeypatch.setattr(auto_trader, "save_options", saved.append)
+    monkeypatch.setattr(bc.broadcaster, "options", auto_trader.Options())
+    monkeypatch.setattr(bc.broadcaster, "symbol_groups", {"BTC up 15m 1:00PM ET Dec 12": "btc_15m", "Cowboys win": "football"})
+    client = local_client(monkeypatch, PaperTrader())
+    body = {"paper_delay_on": False, "paper_delay_ms": 250, "cushion_cents": None, "order_type": "rest", "rest_edge_cents": 8,
+            "rest_hold_cents": 3, "fast_move_cents": None,
+            "group_options": {"btc_15m": {"rest_edge_cents": 12, "rest_hold_cents": None, "fast_move_cents": 3, "market_hedge_cents": 10}}}
+    options = client.put("/api/predictions/trading/options", json=body).json()["options"]
+    assert options["group_options"] == {"btc_15m": {"rest_edge_cents": 12.0, "rest_hold_cents": None, "fast_move_cents": 3.0,
+                                                    "market_hedge_cents": 10.0}}
+    assert saved[-1].group_options == options["group_options"]
+    btc = bc.broadcaster.options_for("BTC up 15m 1:00PM ET Dec 12")
+    assert (btc.rest_edge_cents, btc.rest_hold_cents, btc.fast_move_cents, btc.market_hedge_cents) == (12.0, None, 3.0, 10.0)
+    football = bc.broadcaster.options_for("Cowboys win")  # no values of its own: the ones for all groups
+    assert (football.rest_edge_cents, football.rest_hold_cents, football.fast_move_cents) == (8.0, 3.0, None)
+    assert bc.broadcaster.options_for("Not listed").rest_edge_cents == 8.0
+    error = client.put("/api/predictions/trading/options", json={**body, "group_options": {"soccer": {"fast_seconds": 0}}})
+    assert error.status_code == 422 and error.json()["detail"].startswith("Soccer: ")
+
+
+def test_orders_are_saved_with_their_markets_instrument_group(monkeypatch) -> None:
+    monkeypatch.setattr(order_store, "groups", {"Cowboys win": "football"})
+    trader = PaperTrader()
+    trader.place("Cowboys win", "Kalshi-Polymarket", "buy", 0.0, 1)
+    trader.place("Unknown", "Kalshi-Polymarket", "buy", 0.0, 1)
+    order_rows, _, _ = order_store.rows(trader.orders, [], {})
+    assert [r["group"] for r in order_rows] == ["football", None]
+    order_store.groups["Cowboys win"] = "soccer"  # a group, once saved, stays the order's
+    assert order_store.rows(trader.orders[:1], [], {})[0][0]["group"] == "football"
 
 
 def test_turning_live_trading_on_switches_the_paper_latency_off(monkeypatch) -> None:
@@ -343,3 +383,33 @@ def test_orders_are_saved_with_the_settings_in_force_when_placed(monkeypatch) ->
     assert [s["id"] for s in order_store.strategies()] == [2, 1]
     assert order_store.strategies(1)[0]["options"] == options
     assert order_store.to_order((5, "s", "b", "buy", 0.1, 1, 0, "open", "t", False, None, None, None, None, False, None, 2)).strategy == 2
+
+
+def test_the_price_range_keeps_markets_too_far_out_or_in_the_middle_from_trading() -> None:
+    def snapshot(kalshi: tuple, poly: tuple) -> dict:
+        return {"exchanges": [{"exchange": "Kalshi", "bid": kalshi[0], "ask": kalshi[1]},
+                              {"exchange": "Polymarket", "bid": poly[0], "ask": poly[1]}]}
+    assert auto_trader.market_mid(snapshot((0.50, 0.52), (0.48, 0.50))) == 0.5
+    assert auto_trader.market_mid(snapshot((None, 0.04), (None, None))) == 0.04  # one side, one platform
+    assert auto_trader.market_mid(None) is None
+    options = auto_trader.check_options(False, 0, None, min_bid_cents=5, max_ask_cents=95,
+                                        group_options={"btc_15m": {"min_bid_cents": 20}})
+    outside = auto_trader.outside_range
+    assert outside(options, snapshot((0.50, 0.52), (0.48, 0.50))) is None
+    # the worst loss: Kalshi bid 0.1¢ against Polymarket at 11¢; the mid (~5.5¢) alone would have let it through
+    assert outside(options, snapshot((0.001, 0.11), (0.10, 0.12))) == "Kalshi's bid 0.1¢, below the lowest 5¢"
+    assert outside(options, snapshot((0.90, 0.97), (0.91, 0.93))) == "Kalshi's ask 97.0¢, above the highest 95¢"
+    assert outside(options, snapshot((None, 0.30), (0.28, 0.30))) == "Kalshi has no bid (lowest bid 5¢)"
+    assert outside(options, snapshot((0.01, 0.99), (0.48, 0.52))) is not None  # an empty book: a 50¢ mid, but no price
+    assert outside(options, None) is None  # not known yet: nothing trades without prices anyway
+    btc = auto_trader.for_group(options, "btc_15m")
+    assert outside(btc, snapshot((0.10, 0.12), (0.10, 0.12))) == "Kalshi's bid 10.0¢, below the lowest 20¢"
+    assert outside(auto_trader.check_options(False, 0, None), snapshot((0.001, 0.99), (None, None))) is None  # no range: off
+    band = auto_trader.check_options(False, 0, None, skip_mid_from_cents=40, skip_mid_to_cents=60)
+    assert outside(band, snapshot((0.49, 0.51), (0.50, 0.52))) == "mid 50.5¢, in the skipped band 40–60¢"
+    assert outside(band, snapshot((0.30, 0.32), (0.31, 0.33))) is None
+    assert outside(band, snapshot((0.70, 0.72), (0.70, 0.72))) is None
+    two = auto_trader.check_options(False, 0, None, skip_mid_from_cents=40, skip_mid_to_cents=60,
+                                    skip_mid2_from_cents=80, skip_mid2_to_cents=90)
+    assert outside(two, snapshot((0.84, 0.86), (0.85, 0.87))) == "mid 85.5¢, in the skipped band 80–90¢"
+    assert outside(two, snapshot((0.70, 0.72), (0.70, 0.72))) is None

@@ -34,10 +34,10 @@ _writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="order-store")
 UPSERT_ORDER = """
     INSERT INTO orders (client_order_id, live, symbol, book, side, limit_price, quantity,
                         filled, status, reason, ticker, placed_at, arrival_price, clip_quantity, auto, delay_ms,
-                        strategy_id, updated_at)
+                        strategy_id, instrument_group, updated_at)
     VALUES (%(id)s, %(live)s, %(symbol)s, %(book)s, %(side)s, %(price)s,
             %(quantity)s, %(filled)s, %(status)s, %(reason)s, %(ticker)s, %(placed)s, %(arrival)s, %(clip)s, %(auto)s, %(delay_ms)s,
-            %(strategy)s, now())
+            %(strategy)s, %(group)s, now())
     ON CONFLICT (client_order_id) DO UPDATE
     SET filled = EXCLUDED.filled, status = EXCLUDED.status, reason = EXCLUDED.reason, updated_at = now()
 """
@@ -52,7 +52,7 @@ INSERT_TRADE = """
 
 LOAD_ORDERS = """
     SELECT client_order_id, symbol, book, side, limit_price, quantity, filled, status, placed_at,
-           live, ticker, reason, arrival_price, clip_quantity, auto, delay_ms, strategy_id
+           live, ticker, reason, arrival_price, clip_quantity, auto, delay_ms, strategy_id, instrument_group
     FROM orders
     WHERE status = 'open' OR client_order_id IN (
         SELECT client_order_id FROM orders WHERE status <> 'open' ORDER BY client_order_id DESC LIMIT %(keep)s)
@@ -68,9 +68,17 @@ LOAD_TRADES = """
     ORDER BY t.traded_at, t.trade_id
 """  # paper fills from before the latest reset of the paper accounts are left out
 
+LOAD_TRADE = """
+    SELECT t.trade_id, t.client_order_id, t.live, t.symbol, t.book, t.side, t.price, t.quantity, t.fees,
+           t.fees_known, t.gross_pnl, t.net_pnl, t.traded_at, o.limit_price, o.arrival_price, o.placed_at, o.auto,
+           o.ticker, o.delay_ms
+    FROM trades t JOIN orders o USING (client_order_id)
+    WHERE t.trade_id = %(id)s
+"""
+
 REVIEW_ORDERS = """
     SELECT client_order_id, symbol, book, side, limit_price, quantity, filled, status, placed_at,
-           live, ticker, reason, arrival_price, clip_quantity, auto, delay_ms, strategy_id
+           live, ticker, reason, arrival_price, clip_quantity, auto, delay_ms, strategy_id, instrument_group
     FROM orders
     WHERE live OR placed_at > coalesce((SELECT max(reset_at) FROM trading_resets), '-infinity')
     ORDER BY client_order_id
@@ -86,6 +94,9 @@ LOAD_STRATEGIES = """
 # The settings in force now (a trading_strategies row): new orders are saved with it. None: not
 # known (no database, or not recorded yet).
 strategy_id: int | None = None
+# Each market's instrument group (auto_trader.INSTRUMENT_GROUPS), as the auto trader picks its markets:
+# new orders are saved with theirs (orders.instrument_group).
+groups: dict[str, str | None] = {}
 
 RECORD_RESET = "INSERT INTO trading_resets DEFAULT VALUES"
 RECORD_ADJUSTMENT = "INSERT INTO trading_adjustments (platform, amount) VALUES (%(platform)s, %(amount)s)"
@@ -252,6 +263,8 @@ def rows(orders: list[paper_trading.Order], fills: list[dict], instruments: dict
     for o in orders:
         if o.strategy is None:  # placed now: under the settings in force (kept on the order from then on)
             o.strategy = strategy_id
+        if o.group is None:
+            o.group = groups.get(o.symbol)
     order_rows = [dict(vars(o)) for o in orders]
     trade_rows, leg_rows = [], []
     for fill in fills:
@@ -268,9 +281,21 @@ def rows(orders: list[paper_trading.Order], fills: list[dict], instruments: dict
                 "quantity": leg.get("quantity", fill["quantity"]), "fee": leg["fee"],
                 "best_price": leg.get("best_price"), "best_quantity": leg.get("best_quantity"),
                 "position": leg.get("position"), "latency_ms": leg.get("latency_ms"),
-                "market_hedge": Jsonb(leg["market_hedge"]) if leg.get("market_hedge") else None, "at": fill["at"],
+                # the market hedge sent, and any hedges recorded by hand (under "manual")
+                "market_hedge": Jsonb(hedges) if (hedges := hedge_json(leg)) else None, "at": fill["at"],
             }))
     return order_rows, trade_rows, leg_rows
+
+
+def hedge_json(leg: dict) -> dict | None:
+    """What a leg's market_hedge column keeps: its market hedge, and the hedges recorded by hand
+    (paper_trading.record_hedge) under "manual"."""
+    value = dict(leg.get("market_hedge") or {})
+    if leg.get("manual_hedges"):
+        value["manual"] = leg["manual_hedges"]
+        if leg.get("hand_base"):
+            value["manual_base"] = leg["hand_base"]
+    return value or None
 
 
 def write(order_rows: list[dict], trade_rows: list[dict], leg_rows: list[tuple[str, dict]]) -> None:
@@ -311,6 +336,7 @@ def to_order(row: tuple) -> paper_trading.Order:
     order.auto = bool(rest[2]) if len(rest) > 2 else False
     order.delay_ms = int(rest[3]) if len(rest) > 3 and rest[3] is not None else None
     order.strategy = int(rest[4]) if len(rest) > 4 and rest[4] is not None else None
+    order.group = rest[5] if len(rest) > 5 else None
     return order
 
 
@@ -327,7 +353,13 @@ def to_leg(platform: str, row: tuple) -> dict:
         if latency is not None:
             leg["latency_ms"] = int(latency)
         if market_hedge:
-            leg["market_hedge"] = market_hedge
+            market_hedge = dict(market_hedge)
+            if manual := market_hedge.pop("manual", None):
+                leg["manual_hedges"] = manual
+            if base := market_hedge.pop("manual_base", None):
+                leg["hand_base"] = base
+            if market_hedge:
+                leg["market_hedge"] = market_hedge
     return leg
 
 
@@ -361,6 +393,19 @@ def load(keep: int = paper_trading.MAX_ORDERS) -> tuple[list[paper_trading.Order
         adjustments = [{"platform": platform, "amount": float(amount)}
                        for platform, amount in connection.execute(LOAD_ADJUSTMENTS).fetchall()]
     return orders, fills, adjustments
+
+
+def load_fill(trade_id: str) -> dict | None:
+    """One saved fill with its legs (as recorded, not actual()), or None if there's none."""
+    if not enabled():
+        return None
+    with db.pooled_connection() as connection:
+        legs: dict[str, list[dict]] = {}
+        for platform in TABLES:
+            for row in connection.execute(load_legs(platform) + " WHERE trade_id = %(id)s", {"id": trade_id}).fetchall():
+                legs.setdefault(row[0], []).append(to_leg(platform, row))
+        row = connection.execute(LOAD_TRADE, {"id": trade_id}).fetchone()
+    return to_fill(row, legs) if row else None
 
 
 def review() -> dict | None:

@@ -112,6 +112,7 @@ class GameBroadcaster(Listings, RestingOrders, AutoExecution, OrderFlow, QuoteBr
         # Each market's contracts traded in the last 5 minutes on each platform (trading/trade_volume.py)
         self.traded_5m = {"Kalshi": trade_volume.RecentVolume(), "Polymarket": trade_volume.RecentVolume()}
         self.options = auto_trader.Options()  # the settings tab: paper latency and the live cushion
+        self.symbol_groups: dict[str, str | None] = {}  # each tradeable market's instrument group (pick_auto_markets)
         self.moves = auto_trader.Moves()  # each contract's recent mids, for the auto trader's fast-market check
         self._auto_waiting: set[str] = set()  # markets whose auto trade is on its way (paper latency)
         self._delayed: set[asyncio.Task] = set()
@@ -123,14 +124,15 @@ class GameBroadcaster(Listings, RestingOrders, AutoExecution, OrderFlow, QuoteBr
         self._resting: set[asyncio.Task] = set()  # resting orders' placings, cancels and hedges under way
         self.stopping = False  # the server is stopping: no new resting orders (cancel_resting_on_exit)
         self._publish_soon: asyncio.TimerHandle | None = None  # a coalesced publish waiting (publish_paper_soon)
+        self._by_symbol: tuple[tuple, dict] = ((), {})  # the games on show by symbol, for fee_rates
 
     def publish(self, snapshot: dict) -> None:
-        """Publish a contract's new prices, fill any paper orders they reach, and let the auto
-        trader trade it if they're far enough past breakeven."""
+        """Fill any paper orders a contract's new prices reach, let the auto trader trade it if
+        they're far enough past breakeven, then publish them (orders first, the screens after)."""
         self._tick = time.perf_counter()  # for latency's "price_to_send" (match)
+        symbol = snapshot["symbol"]
         try:
-            super().publish(snapshot)
-            symbol = snapshot["symbol"]
+            self.latest[symbol] = snapshot  # what the order code reads (depth, the auto trader's checks)
             self.moves.record(snapshot)  # for the auto trader's fast-market check
             if paper_trading.enabled() and self.paper.has_open(symbol):
                 self.match(symbol, snapshot)
@@ -139,6 +141,8 @@ class GameBroadcaster(Listings, RestingOrders, AutoExecution, OrderFlow, QuoteBr
         finally:
             latency.record("tick", (time.perf_counter() - self._tick) * 1000)
             self._tick = None
+            super().publish(snapshot)
+            latency.freeze_if_due()
 
     def depth(self, symbol: str, count: int) -> dict[str, dict[str, list]]:
         """Each platform's best `count` bids and asks for a contract: from its live order book, or
@@ -156,11 +160,20 @@ class GameBroadcaster(Listings, RestingOrders, AutoExecution, OrderFlow, QuoteBr
         return next((m for m in self.matchups if compare.symbol(m) == symbol), None)
 
     def fee_rates(self, symbol: str) -> dict[str, float | None]:
-        """Each platform's taker fee rate for a contract on show (empty if it isn't)."""
+        """Each platform's taker fee rate for a contract on show (empty if it isn't): as the page's
+        game list has them (compare.game_info), without building that list on every price."""
         pair = self.extras.get(symbol)
         if pair:
             return {"Kalshi": pair.kalshi_rate, "Polymarket": pair.polymarket_rate}
-        return next((g["fees"] for g in self.games() if g["symbol"] == symbol), {})
+        ids = tuple(map(id, self.matchups))
+        if self._by_symbol[0] != ids:
+            self._by_symbol = (ids, {compare.symbol(m): m for m in self.matchups})
+        m = self._by_symbol[1].get(symbol)
+        if m is None:
+            return {}
+        k = m.kalshi
+        return {"Kalshi": kalshi.taker_rate(*k.own_fee) if k.own_fee else self.kalshi_rates.get(k.series),
+                "Polymarket": m.polymarket.taker_rate}
 
     def publish_paper(self) -> None:
         self._broadcast(sse(self.paper_state(), event="paper"))

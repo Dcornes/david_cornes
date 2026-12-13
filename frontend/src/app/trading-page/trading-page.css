@@ -887,6 +887,17 @@
   margin: 0.25rem 0 0 auto;
 }
 
+.pnl-group {
+  display: block;
+  text-align: right;
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+.pnl-group select {
+  margin-left: 0.35rem;
+}
+
 .views .auto-on {
   margin-left: 0.35rem;
   padding: 0 0.3rem;

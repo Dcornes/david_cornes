@@ -21,7 +21,7 @@ describe('the Orders table', () => {
     fixture.detectChanges();
     return fixture;
   }
-  const ids = (el: HTMLElement) => [...el.querySelectorAll('tbody th[scope=row]')].map((th) => th.textContent!.trim().split(' ')[0] + ' ' + th.textContent!.trim().split(' ')[1]);
+  const ids = (el: HTMLElement) => [...el.querySelectorAll('tbody tr.summary th[scope=row]')].map((th) => th.textContent!.trim().split(' ')[0] + ' ' + th.textContent!.trim().split(' ')[1]);
   const pick = (el: HTMLElement, label: string, value: string) => {
     const select = el.querySelector(`select[aria-label="${label}"]`) as HTMLSelectElement;
     select.value = value;
@@ -32,7 +32,7 @@ describe('the Orders table', () => {
     const fixture = render();
     const el = fixture.nativeElement as HTMLElement;
     expect(el.querySelector('h2')!.textContent).toMatch(/^Orders /);
-    expect(el.querySelectorAll('tbody tr').length).toBe(3);
+    expect(el.querySelectorAll('tbody tr.summary').length).toBe(3);
     const tick = (status: string) => {
       const box = el.querySelector(`[aria-label=Statuses] input[value="${status}"]`) as HTMLInputElement;
       box.checked = true;
@@ -40,9 +40,9 @@ describe('the Orders table', () => {
       fixture.detectChanges();
     };
     tick('cancelled');
-    expect(el.querySelectorAll('tbody th[scope=row]').length).toBe(1);
+    expect(el.querySelectorAll('tbody tr.summary th[scope=row]').length).toBe(1);
     tick('filled'); // more than one status at once
-    expect(el.querySelectorAll('tbody th[scope=row]').length).toBe(2);
+    expect(el.querySelectorAll('tbody tr.summary th[scope=row]').length).toBe(2);
     expect(el.querySelector('summary')!.textContent).toContain('filled, cancelled');
     (el.querySelector('button.clear') as HTMLButtonElement).click();
     pick(el, 'Market', 'BTC up');
@@ -52,10 +52,10 @@ describe('the Orders table', () => {
     pick(el, 'Side', 'buy');
     pick(el, 'Placed', '1h');
     fixture.detectChanges();
-    expect(el.querySelectorAll('tbody th[scope=row]').length).toBe(2);
+    expect(el.querySelectorAll('tbody tr.summary th[scope=row]').length).toBe(2);
     pick(el, 'Hedged', 'hedged');
     fixture.detectChanges();
-    expect(el.querySelectorAll('tbody th[scope=row]').length).toBe(1); // the one with a (paper) fill
+    expect(el.querySelectorAll('tbody tr.summary th[scope=row]').length).toBe(1); // the one with a (paper) fill
   });
 
   it('works out where "Placed" starts', () => {
@@ -76,20 +76,35 @@ describe('the Orders table', () => {
     const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
     set('From date', day(tomorrow));
     fixture.detectChanges();
-    expect(el.querySelectorAll('tbody th[scope=row]').length).toBe(0);
+    expect(el.querySelectorAll('tbody tr.summary th[scope=row]').length).toBe(0);
     set('From date', '');
     set('To date', day(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1)));
     fixture.detectChanges();
-    expect(el.querySelectorAll('tbody th[scope=row]').length).toBe(0);
+    expect(el.querySelectorAll('tbody tr.summary th[scope=row]').length).toBe(0);
     set('To date', day(now));
     fixture.detectChanges();
-    expect(el.querySelectorAll('tbody th[scope=row]').length).toBeGreaterThanOrEqual(2);
+    expect(el.querySelectorAll('tbody tr.summary th[scope=row]').length).toBeGreaterThanOrEqual(2);
   });
 
   it('turns days into times', () => {
     expect(dayRange('', '')).toEqual([null, null]);
     const [first, last] = dayRange('2026-12-10', '2026-12-10');
     expect(Date.parse(last!) - Date.parse(first!)).toBe(24 * 3600_000);
+  });
+  it("shows each order's instrument group and filters by it", () => {
+    const fixture = TestBed.createComponent(OrdersSent);
+    fixture.componentRef.setInput('orders', [{ ...orders[0], group: 'football' }, { ...orders[2], group: 'btc_15m' }, orders[1]]);
+    fixture.componentRef.setInput('fills', [fill]);
+    fixture.detectChanges();
+    const el = fixture.nativeElement as HTMLElement;
+    const groups = () => [...el.querySelectorAll('tbody tr.summary')].map((r) => (r.children[3] as HTMLElement | undefined)?.textContent?.trim());
+    expect(groups()).toEqual(['BTC 15m', 'Football', '–']); // newest first
+    pick(el, 'Group', 'btc_15m');
+    fixture.detectChanges();
+    expect(ids(el)).toEqual(['BTC up']);
+    pick(el, 'Group', 'none');
+    fixture.detectChanges();
+    expect(groups()).toEqual(['–']);
   });
 });
 
@@ -120,4 +135,5 @@ describe("an order's strategy", () => {
     expect(shown).toContain('hedge_step_cents');
     expect(shown).toContain('btc_15m, btc_hourly');
   });
+
 });

@@ -393,6 +393,14 @@ class Rester:
             self.stop(f"{quote.symbol}: {why}; {self.unhedged:g} contracts unhedged in all, more than the "
                       f"{unhedged_cap:g} allowed: check both accounts")
 
+    def hand_hedged(self, symbol: str, shares: float) -> None:
+        """A hedge done by hand was recorded for a fill on `symbol` (the Trades tab): those contracts
+        aren't unhedged any more, and a market stopped for a failed hedge gets resting orders again."""
+        self.unhedged = round(max(0.0, self.unhedged - shares), 6)
+        if self.stopped.get(symbol, "").startswith("a hedge on Kalshi left"):
+            del self.stopped[symbol]
+            log.warning("Resting orders on %s again: its hedge was done by hand", symbol)
+
     def state(self) -> dict:
         return {"quotes": [q.state_dict() for q in self.quotes.values()], "hedging": self.hedging,
                 "unhedged": self.unhedged, "stopped": dict(self.stopped), "notes": dict(self.notes)}

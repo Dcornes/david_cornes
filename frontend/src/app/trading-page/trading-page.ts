@@ -21,8 +21,9 @@ import { TradesView } from './trades-view';
 import { ExchangeOrdersView } from './exchange-orders';
 import { OrdersSent } from './orders-sent';
 import { SettingsView } from './settings-view';
+import { GroupPicker, picked } from './group-picker';
 import { LatencyView } from './latency-view';
-import { dayKey } from './analytics-stats';
+import { dayKey, fillGroups } from './analytics-stats';
 import { XYChart, XYPoint } from './xy-chart';
 import { CandleSeries, ChartLevel, ChartOrder, LineSeries, TimeChart } from './time-chart';
 import {
@@ -122,7 +123,7 @@ interface Ticket {
  * platform's paper account. Nothing is sent to either platform.
  */
 @Component({
-  imports: [AutoTraderView, DatePipe, DecimalPipe, DepthLadder, FormsModule, LatencyView, MarketPicker, OrdersSent, ExchangeOrdersView, TradesView, PositionsView, RouterLink, SettingsView, SiteNav, SprayTable, TimeChart, TimeZonePipe, TradeAnalytics, XYChart],
+  imports: [AutoTraderView, DatePipe, DecimalPipe, DepthLadder, FormsModule, LatencyView, MarketPicker, OrdersSent, ExchangeOrdersView, TradesView, PositionsView, RouterLink, SettingsView, GroupPicker, SiteNav, SprayTable, TimeChart, TimeZonePipe, TradeAnalytics, XYChart],
   providers: [MarketStream],
   selector: 'app-trading-page',
   styleUrls: ['../shared/markets/markets.css', './trading-page.css'],
@@ -286,7 +287,7 @@ export class TradingPage implements OnInit, OnDestroy {
   }
 
   /** The screen's view: the trading panels, the spray table, or the analytics of the fills. */
-  protected readonly view = signal<'trading' | 'spray' | 'trades' | 'orders' | 'analytics' | 'auto' | 'positions' | 'latency' | 'settings'>('trading');
+  protected readonly view = signal<'trading' | 'spray' | 'trades' | 'orders' | 'analytics' | 'auto' | 'positions' | 'latency' | 'settings'>('auto');
   /** The markets still trading, for the positions tab: the games on show and every extra market listed in the market
    * picker or streamed (not the expired ones). */
   protected readonly liveMarkets = computed(() => {
@@ -493,11 +494,25 @@ export class TradingPage implements OnInit, OnDestroy {
   });
 
   /** Today's running net P/L, fill by fill (live or paper, as on show), for the chart by the accounts. */
+  /** The instrument groups the P/L chart shows (none ticked: all; 'none' not known). */
+  protected readonly pnlGroup = signal<ReadonlySet<string>>(new Set());
+  private readonly fillGroup = computed(() => fillGroups(this.shownOrders()));
+  private readonly todayFills = computed(() => this.shownFills().filter((f) => dayKey(f.at) === this.today()));
+  /** Today's fills in each group, for the picker. */
+  protected readonly pnlGroupCounts = computed(() => {
+    const of = this.fillGroup();
+    const counts = new Map<string, number>();
+    for (const f of this.todayFills()) {
+      counts.set(of(f), (counts.get(of(f)) ?? 0) + 1);
+    }
+    return counts;
+  });
   protected readonly pnlToday = computed<XYPoint[]>(() => {
-    const day = this.today();
+    const group = this.pnlGroup();
+    const of = this.fillGroup();
     let total = 0;
-    return this.shownFills()
-      .filter((f) => dayKey(f.at) === day)
+    return this.todayFills()
+      .filter((f) => picked(group, of(f)))
       .map((f) => {
         total += f.net_pnl;
         return {

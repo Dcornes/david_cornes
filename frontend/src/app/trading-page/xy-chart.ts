@@ -8,6 +8,15 @@ export interface XYPoint {
   tip: string;
 }
 
+/** A line drawn over the points (an average, say), followed by the crosshair: its value at the
+ * pointer is marked and listed. */
+export interface Trend {
+  label: string;
+  color: string;
+  points: { x: number; y: number }[];
+  dashed?: boolean;
+}
+
 export interface LegendItem {
   label: string;
   color: string;
@@ -36,6 +45,25 @@ export function niceTicks(low: number, high: number, count = 5): number[] {
   return ticks;
 }
 
+/** A line's value at x: straight between its points either side; null outside them. */
+export function valueAt(points: { x: number; y: number }[], x: number): number | null {
+  const sorted = [...points].sort((a, b) => a.x - b.x);
+  for (let i = 0; i < sorted.length; i++) {
+    const p = sorted[i];
+    if (p.x === x) {
+      return p.y;
+    }
+    if (p.x > x) {
+      if (!i) {
+        return null;
+      }
+      const q = sorted[i - 1];
+      return q.y + ((x - q.x) / (p.x - q.x)) * (p.y - q.y);
+    }
+  }
+  return null;
+}
+
 /** Powers of ten covering low to high (both above zero). */
 export function logTicks(low: number, high: number): number[] {
   const ticks: number[] = [];
@@ -58,6 +86,9 @@ export function logTicks(low: number, high: number): number[] {
         <ul class="legend">
           @for (l of legend(); track l.label) {
             <li><i [style.background]="l.color"></i>{{ l.label }}</li>
+          }
+          @for (t of trends(); track t.label) {
+            <li><b class="swatch" [style.border-color]="t.color" [class.dashed]="t.dashed"></b>{{ t.label }}</li>
           }
         </ul>
       }
@@ -84,7 +115,13 @@ export function logTicks(low: number, high: number): number[] {
             <circle class="dot" [attr.cx]="p.cx" [attr.cy]="p.cy" r="4" [attr.fill]="p.color" />
             <circle class="hit" [attr.cx]="p.cx" [attr.cy]="p.cy" r="9" (mouseenter)="hover.set(p)" />
           }
+          @for (t of geometry().trendPaths; track t.label) {
+            <path class="trend" [attr.d]="t.path" [attr.stroke]="t.color" [class.dashed]="t.dashed" />
+          }
           @if (cross(); as c) {
+            @for (m of trendMarks(); track m.label) {
+              <circle class="mark" [attr.cx]="c.x" [attr.cy]="m.cy" r="4" [attr.fill]="m.color" />
+            }
             <line class="cross" [attr.x1]="c.x" [attr.x2]="c.x" [attr.y1]="pad.top" [attr.y2]="h - pad.bottom" />
             <rect class="cross-tag" [attr.x]="c.x - 34" [attr.y]="h - pad.bottom + 3" width="68" height="15" rx="3" />
             <text class="cross-text" [attr.x]="c.x" [attr.y]="h - pad.bottom + 14" text-anchor="middle">{{ crossFormat()(c.value) }}</text>
@@ -93,6 +130,11 @@ export function logTicks(low: number, high: number): number[] {
             <circle class="ring" [attr.cx]="p.cx" [attr.cy]="p.cy" r="6" />
           }
         </svg>
+        @if (cross(); as c) {
+          @if (trendMarks().length) {
+            <div class="tip" [style.left.%]="(c.x / w) * 100" [style.top.%]="10" [class.flip]="c.x > w * 0.6">{{ crossTip() }}</div>
+          }
+        }
         @if (hover(); as p) {
           <div class="tip" [style.left.%]="(p.cx / w) * 100" [style.top.%]="(p.cy / h) * 100" [class.flip]="p.cx > w * 0.6">{{ p.tip }}</div>
         }
@@ -110,6 +152,11 @@ export function logTicks(low: number, high: number): number[] {
     .tick { fill: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; }
     .title { fill: var(--muted); font-size: 10px; font-weight: 600; }
     .line { fill: none; stroke-width: 2; stroke-linejoin: round; }
+    .trend { fill: none; stroke-width: 2; stroke-linejoin: round; pointer-events: none; }
+    .trend.dashed { stroke-dasharray: 5 3; }
+    .mark { stroke: var(--surface); stroke-width: 2; pointer-events: none; }
+    .legend b.swatch { display: inline-block; width: 1rem; height: 0; margin-right: 0.3rem; border-top: 2px solid; vertical-align: 0.2rem; }
+    .legend b.swatch.dashed { border-top-style: dashed; }
     .dot { stroke: var(--surface); stroke-width: 2; pointer-events: none; }
     .hit { fill: transparent; cursor: crosshair; }
     .cross { stroke: var(--text); stroke-width: 1; stroke-dasharray: 3 3; opacity: 0.6; pointer-events: none; }
@@ -142,6 +189,9 @@ export class XYChart {
    * tooltip of the last point at or before it (a running total: its value then). Linear x only. */
   readonly crosshair = input(false);
   readonly crossFormat = input<(v: number) => string>((v) => `${v}`);
+  /** Lines over the points (linear x): with the crosshair on, each one's value at the pointer is marked
+   * and listed, instead of snapping to a point (hovering a point still shows its own tooltip). */
+  readonly trends = input<Trend[]>([]);
 
   protected readonly w = W;
   protected readonly h = H;
@@ -160,16 +210,37 @@ export class XYChart {
     const { dots, x0, x1 } = this.geometry();
     const x = Math.min(W - PAD.right, Math.max(PAD.left, ((event.clientX - box.left) / box.width) * W));
     this.cross.set({ x, value: x0 + ((x - PAD.left) / (W - PAD.left - PAD.right)) * (x1 - x0) });
+    if (this.trends().length) {
+      return;
+    }
     const before = dots.filter((d) => d.cx <= x + 0.5);
     const near = before.length ? before.reduce((a, b) => (b.cx >= a.cx ? b : a)) : null;
     this.hover.set(near);
   }
 
+  /** Each trend's value where the crosshair is (straight between its points), and where to mark it. */
+  protected readonly trendMarks = computed(() => {
+    const c = this.cross();
+    const g = this.geometry();
+    if (!c) {
+      return [];
+    }
+    return this.trends().flatMap((t) => {
+      const value = valueAt(t.points, c.value);
+      return value == null ? [] : [{ label: t.label, color: t.color, value, cy: g.sy(value) }];
+    });
+  });
+
+  protected readonly crossTip = computed(() => {
+    const c = this.cross();
+    return c ? [this.crossFormat()(c.value), ...this.trendMarks().map((m) => `${m.label}: ${this.yFormat()(m.value)}`)].join('\n') : '';
+  });
+
   protected readonly geometry = computed(() => {
     const log = this.xLog();
     const points = this.points().filter((p) => Number.isFinite(p.y) && Number.isFinite(p.x) && (!log || p.x > 0));
     const xs = points.map((p) => p.x);
-    const ys = points.map((p) => p.y);
+    const ys = [...points.map((p) => p.y), ...this.trends().flatMap((t) => t.points.map((p) => p.y))];
     let [x0, x1] = [Math.min(...xs), Math.max(...xs)];
     let [y0, y1] = [Math.min(0, ...ys), Math.max(0, ...ys)];
     if (y0 === y1) {
@@ -196,10 +267,17 @@ export class XYChart {
     const sy = (y: number) => PAD.top + (1 - (y - y0) / (y1 - y0)) * (H - PAD.top - PAD.bottom);
     const dots = points.map((p) => ({ cx: sx(p.x), cy: sy(p.y), color: p.color, tip: p.tip }));
     const ordered = [...dots].sort((a, b) => a.cx - b.cx);
+    const trendPaths = this.trends().map((t) => ({
+      label: t.label, color: t.color, dashed: !!t.dashed,
+      path: [...t.points].sort((a, b) => a.x - b.x).filter((p) => p.x >= x0 && p.x <= x1)
+        .map((p, i) => `${i ? 'L' : 'M'}${sx(p.x).toFixed(1)},${sy(p.y).toFixed(1)}`).join(''),
+    }));
     return {
       dots,
       x0,
       x1,
+      sy,
+      trendPaths,
       path: ordered.map((d, i) => `${i ? 'L' : 'M'}${d.cx.toFixed(1)},${d.cy.toFixed(1)}`).join(''),
       xTicks: xTickValues.map((value) => ({ value, at: sx(value) })),
       yTicks: yTickValues.map((value) => ({ value, at: sy(value) })),

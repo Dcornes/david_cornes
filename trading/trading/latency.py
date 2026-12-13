@@ -226,8 +226,11 @@ WATCH = StallWatch()
 _gc_started: float | None = None
 
 
+_freeze_due = False
+
+
 def _gc_callback(phase: str, info: dict) -> None:
-    global _gc_started
+    global _gc_started, _freeze_due
     if info.get("generation") != 2:
         return
     if phase == "start":
@@ -235,6 +238,18 @@ def _gc_callback(phase: str, info: dict) -> None:
     elif _gc_started is not None:
         record("gc_pause", (time.perf_counter() - _gc_started) * 1000)
         _gc_started = None
+        _freeze_due = True
+
+
+def freeze_if_due() -> None:
+    """After a full collection, set aside what survived it (gc.freeze), so the next full collection
+    looks only at what was made since, not the whole server's long-lived data again: those
+    collections stop everything (gc_pause), and took 150 ms or more. Done here, out of the
+    collector's own callback."""
+    global _freeze_due
+    if _freeze_due:
+        _freeze_due = False
+        gc.freeze()
 
 
 if _gc_callback not in gc.callbacks:

@@ -1,7 +1,7 @@
 import { TestBed } from '@angular/core/testing';
 import { vi } from 'vitest';
 import { AutoState, PaperFill } from '../predictions-page/paper';
-import { adjustedBreakeven, AutoTraderView } from './auto-trader';
+import { adjustedBreakeven, AutoTraderView, groupOf, outsideRange, sportOf } from './auto-trader';
 
 describe('adjustedBreakeven', () => {
   it('rounds breakeven out to a whole cent, as the server trades', () => {
@@ -10,6 +10,44 @@ describe('adjustedBreakeven', () => {
     expect(adjustedBreakeven(0.03)).toBe(0.03); // already whole: stays (not 0.04 from float error)
     expect(adjustedBreakeven(0.07)).toBe(0.07);
     expect(adjustedBreakeven(0)).toBe(0);
+  });
+});
+
+describe('sportOf', () => {
+  it("names a market's sport from its group, with soccer's league", () => {
+    expect(sportOf({ group: 'KXNFLGAME-26DEC14KCDEN', kind: 'Winner' })).toBe('NFL');
+    expect(sportOf({ group: 'KXNCAAFGAME-26DEC13ARMYNAVY', kind: 'Winner' })).toBe('College football');
+    expect(sportOf({ group: 'KXNBASPREAD-26DEC12LALBOS', kind: 'Spreads' })).toBe('NBA');
+    expect(sportOf({ group: 'KXNCAAMBGAME-26DEC12DUKEUNC', kind: 'Winner' })).toBe('College basketball');
+    expect(sportOf({ group: 'SOCCER', kind: 'EPL · Arsenal vs Chelsea' })).toBe('Soccer · EPL');
+    expect(sportOf({ group: 'BTC', kind: '15 min · 3:15 PM' })).toBe('Bitcoin');
+    expect(sportOf({ group: null, kind: null })).toBe('');
+  });
+});
+
+describe('price range', () => {
+  const q = (bid: number | null, ask: number | null) => ({ bid, ask });
+  it('works out a market\'s instrument group as the server does', () => {
+    expect(groupOf({ group: 'BTC', kind: '15 min · 3:15 PM' })).toBe('btc_15m');
+    expect(groupOf({ group: 'BTC', kind: '5PM ET Dec 12' })).toBe('btc_daily');
+    expect(groupOf({ group: 'BTC', kind: '3PM ET Dec 12' })).toBe('btc_hourly');
+    expect(groupOf({ group: 'KXNCAAFGAME-X', kind: 'Winner' })).toBe('football');
+    expect(groupOf({ group: 'KXNBASPREAD-X', kind: 'Spreads' })).toBe('basketball');
+    expect(groupOf({ group: 'SOCCER', kind: 'EPL · A vs B' })).toBe('soccer');
+  });
+  it('leaves out bids too low, asks too high and mids in the skipped band', () => {
+    const range = { min_bid_cents: 5, max_ask_cents: 95 };
+    expect(outsideRange(range, { Kalshi: q(0.5, 0.52), Polymarket: q(0.48, 0.5) })).toBeNull();
+    expect(outsideRange(range, { Kalshi: q(0.001, 0.11), Polymarket: q(0.1, 0.12) })).toBe("Kalshi's bid 0.1¢, below the lowest 5¢");
+    expect(outsideRange(range, { Kalshi: q(0.9, 0.97), Polymarket: q(0.9, 0.92) })).toBe("Kalshi's ask 97.0¢, above the highest 95¢");
+    expect(outsideRange(range, { Kalshi: q(null, 0.3), Polymarket: q(0.28, 0.3) })).toBe('Kalshi has no bid');
+    expect(outsideRange(range, { Kalshi: null, Polymarket: null })).toBeNull(); // no prices yet
+    const band = { skip_mid_from_cents: 40, skip_mid_to_cents: 60 };
+    expect(outsideRange(band, { Kalshi: q(0.49, 0.51), Polymarket: q(0.5, 0.52) })).toBe('mid 50.5¢, in the skipped band 40–60¢');
+    expect(outsideRange(band, { Kalshi: q(0.3, 0.32), Polymarket: q(0.31, 0.33) })).toBeNull();
+    const two = { ...band, skip_mid2_from_cents: 80, skip_mid2_to_cents: 90 };
+    expect(outsideRange(two, { Kalshi: q(0.84, 0.86), Polymarket: q(0.85, 0.87) })).toBe('mid 85.5¢, in the skipped band 80–90¢');
+    expect(outsideRange({}, { Kalshi: q(0.001, 0.99), Polymarket: q(null, null) })).toBeNull();
   });
 });
 

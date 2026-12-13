@@ -3,6 +3,7 @@ exchanges' orders, positions and fills, and the auto trader.
 """
 
 import asyncio
+import copy
 import dataclasses
 import logging
 
@@ -217,6 +218,16 @@ class OptionsRequest(BaseModel):
     rest_hold_cents: float | None = None  # resting: leave an order be until Kalshi moves more than this; None: off
     instrument_groups: list[str] | None = None  # the groups the auto trader is active in (auto_trader.INSTRUMENT_GROUPS); None: all
     hedge_step_cents: float = 2.0  # resting: each hedge try after the first, this much worse
+    # each instrument group's own values for auto_trader.GROUP_KEYS (None or {}: the same for all groups)
+    group_options: dict[str, dict] | None = None
+    # only markets where every platform's best YES bid is at least this and its ask at most this, cents; None: no bound
+    min_bid_cents: float | None = None
+    max_ask_cents: float | None = None
+    # skip markets whose mid is in this middle band, cents (both, or neither: off)
+    skip_mid_from_cents: float | None = None
+    skip_mid_to_cents: float | None = None
+    skip_mid2_from_cents: float | None = None  # a second band to skip
+    skip_mid2_to_cents: float | None = None
 
 
 @router.put("/trading/options")
@@ -232,7 +243,10 @@ async def set_trading_options(request: OptionsRequest) -> dict:
                                             request.unhedged_cap, request.rest_markets, request.min_rest_ms,
                                             request.settle_stop_seconds, request.market_hedge,
                                             request.market_hedge_cents, request.instrument_groups,
-                                            request.rest_hold_cents, request.hedge_step_cents)
+                                            request.rest_hold_cents, request.hedge_step_cents, request.group_options,
+                                            request.min_bid_cents, request.max_ask_cents,
+                                            request.skip_mid_from_cents, request.skip_mid_to_cents,
+                                            request.skip_mid2_from_cents, request.skip_mid2_to_cents)
     except ValueError as error:
         raise HTTPException(422, str(error)) from error
     try:
@@ -321,6 +335,79 @@ async def exchange_orders() -> dict:
     wherever they were placed: {"orders": [...], "errors": platform -> why they couldn't be read}."""
     paper_trader()
     return await bc.broadcaster.exchange_orders()
+
+
+class HedgeRequest(BaseModel):
+    platform: str  # the platform whose leg came up short
+    quantity: float  # contracts hedged by hand
+    price: float  # YES dollars
+    fee: float | None = None  # dollars; None: estimated from the platform's fee rate
+    fill_id: str | None = None  # the exchange's fill, if picked from its list
+    at: str | None = None  # when it filled (ISO)
+
+
+async def find_fill(trade_id: str) -> tuple[dict, bool]:
+    """A fill by its trade id: the one on show (True), or read from the database (False). 404 if none."""
+    fill = next((f for f in paper_trader().fills if f.get("trade_id") == trade_id), None)
+    if fill is not None:
+        return fill, True
+    fill = await asyncio.to_thread(order_store.load_fill, trade_id)
+    if fill is None:
+        raise HTTPException(404, "No trade with that id")
+    return fill, False
+
+
+def saved(fill: dict, in_memory: bool) -> dict:
+    """Save a fill whose hedges by hand changed, and show it."""
+    order_store.save([], [fill], bc.broadcaster.instruments())
+    if in_memory:
+        bc.broadcaster.publish_paper()
+    return {"fill": paper_trading.actual(fill)}
+
+
+@router.post("/trading/fills/{trade_id}/hedge")
+async def record_hedge(trade_id: str, request: HedgeRequest, replace: int | None = None) -> dict:
+    """Record a hedge done by hand on a live trade whose leg came up short (paper_trading.record_hedge):
+    the trade's P/L then counts it, and the auto trader's resting orders go back on that market if a
+    failed hedge had stopped them. `replace`: the index of a hedge by hand on that leg to replace
+    (an edit). Changes only the record: nothing is sent to the exchanges."""
+    if request.platform not in PLATFORMS:
+        raise HTTPException(422, f"platform must be one of {', '.join(PLATFORMS)}")
+    fill, in_memory = await find_fill(trade_id)
+    draft = copy.deepcopy(fill)  # changed here, and kept only if it all goes through
+    if replace is not None:
+        try:
+            paper_trading.remove_hedge(draft, request.platform, replace)
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+    fee = request.fee
+    if fee is None:
+        rate = bc.broadcaster.fee_rates(fill["symbol"]).get(request.platform)
+        fee = paper_trading.leg_fee(request.platform, request.price, request.quantity, rate)
+        if fee is None:
+            raise HTTPException(422, f"{request.platform}'s fee rate isn't known: enter the fee")
+    try:
+        paper_trading.record_hedge(draft, request.platform, request.quantity, request.price, fee, request.fill_id, request.at)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    fill.clear()
+    fill.update(draft)
+    bc.broadcaster.rester.hand_hedged(fill["symbol"], request.quantity)
+    log.warning("Recorded a hedge by hand on trade %s: %s %g at %.4f (fee %.4f)%s", trade_id, request.platform,
+                request.quantity, request.price, fee, "" if replace is None else f", replacing hedge {replace + 1}")
+    return saved(fill, in_memory)
+
+
+@router.delete("/trading/fills/{trade_id}/hedge/{platform}/{index}")
+async def remove_hedge(trade_id: str, platform: str, index: int) -> dict:
+    """Take a hedge recorded by hand off a trade (paper_trading.remove_hedge). The record only."""
+    fill, in_memory = await find_fill(trade_id)
+    try:
+        removed = paper_trading.remove_hedge(fill, platform, index)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    log.warning("Removed a hedge by hand from trade %s: %s %g at %.4f", trade_id, platform, removed["quantity"], removed["price"])
+    return saved(fill, in_memory)
 
 
 @router.get("/trading/fills/exchanges")

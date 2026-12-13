@@ -19,6 +19,17 @@ class AutoExecution:
     """The auto trader: its markets, its checks on each price change (trading/auto_trader.py) and its orders.
     Mixed into GameBroadcaster (trading/broadcaster.py), whose __init__ sets what it uses."""
 
+    def options_for(self, symbol: str) -> auto_trader.Options:
+        """The settings a market trades under: its instrument group's own values over the rest (the settings tab)."""
+        group = self.symbol_groups.get(symbol)
+        cached = getattr(self, "_group_options", None)
+        if cached is None or cached[0] is not self.options:
+            cached = self._group_options = (self.options, {})
+        found = cached[1].get(group)
+        if found is None:
+            found = cached[1][group] = auto_trader.for_group(self.options, group)  # once per group, until the settings change
+        return found
+
     def auto_go(self, symbol: str, snapshot: dict) -> None:
         """The auto trader's turn on new prices, by the settings tab's order type: take both
         platforms at once (auto_trade), or keep resting orders on Polymarket (rest_trade)."""
@@ -62,7 +73,14 @@ class AutoExecution:
         if decision is None:
             return
         side, price = decision
-        risky = auto_trader.too_risky(self.options, self.moves, symbol, details.get("past", 0.0), PLATFORMS)
+        outside = auto_trader.outside_range(self.options_for(symbol), snapshot)
+        if outside:
+            activity = auto.note(symbol)
+            if activity.note != f"Skipped: {outside}":
+                activity.note = f"Skipped: {outside}"
+                self.publish_paper()
+            return None
+        risky = auto_trader.too_risky(self.options_for(symbol), self.moves, symbol, details.get("past", 0.0), PLATFORMS)
         if risky:
             activity = auto.note(symbol)
             if activity.note != risky:
@@ -213,12 +231,15 @@ class AutoExecution:
 
     def set_options(self, options: auto_trader.Options) -> None:
         if (options.order_type != self.options.order_type or options.rest_edge_cents != self.options.rest_edge_cents
-                or options.rest_hold_cents != self.options.rest_hold_cents):
+                or options.rest_hold_cents != self.options.rest_hold_cents or options.group_options != self.options.group_options):
             self.rester.pull_all("the order type or edge changed")
-        groups_changed = options.instrument_groups != self.options.instrument_groups
+        price_range = lambda o: (o.min_bid_cents, o.max_ask_cents, o.skip_mid_from_cents, o.skip_mid_to_cents,
+                                 o.skip_mid2_from_cents, o.skip_mid2_to_cents)
+        groups_changed = (options.instrument_groups != self.options.instrument_groups or options.group_options != self.options.group_options
+                          or price_range(options) != price_range(self.options))
         self.options = options
         if groups_changed:
-            self.auto_select()  # its markets: only those in the groups now on
+            self.auto_select()  # its markets: only those in the groups now on, with their prices in range
         live_orders.CUSHION_SETTING = options.cushion_cents
         live_orders.MARKET_HEDGE = options.market_hedge
         live_orders.MARKET_HEDGE_CENTS = options.market_hedge_cents
@@ -279,10 +300,14 @@ class AutoExecution:
     def pick_auto_markets(self, markets: list[dict]) -> bool:
         """The one place the auto trader's markets are picked: from `markets`, only those in the
         instrument groups on (the settings tab), then by volume (AutoTrader.select). A market dropped
-        has its resting orders pulled (on the event loop: that sends cancels). True if they changed."""
+        has its resting orders pulled (on the event loop: that sends cancels). A market whose prices are
+        outside the settings tab's price range (its group's) isn't picked. True if they changed."""
         before = self.auto.selected
         groups = set(self.options.instrument_groups)
-        self.auto.select([m for m in markets if auto_trader.instrument_group(m) in groups])
+        self.symbol_groups.update({m["symbol"]: auto_trader.instrument_group(m) for m in markets})
+        order_store.groups.update(self.symbol_groups)  # new orders are saved with their market's group
+        self.auto.select([m for m in markets if auto_trader.instrument_group(m) in groups
+                          and not auto_trader.outside_range(self.options_for(m["symbol"]), self.latest.get(m["symbol"]))])
         for symbol in set(before) - set(self.auto.selected):
             self.rester.pull_symbol(symbol, "it isn't one of the auto trader's markets now")
         return self.auto.selected != before

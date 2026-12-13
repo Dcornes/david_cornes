@@ -32,7 +32,7 @@ import os
 import math
 import time
 from collections import deque
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 
 from app import db
@@ -227,6 +227,52 @@ def too_risky(options: "Options", moves: Moves, symbol: str, past: float, platfo
     return None
 
 
+def market_mid(snapshot: dict | None) -> float | None:
+    """A market's mid in dollars (YES): the middle of each platform's mid (its bid and ask's middle,
+    or the one side it has), over the platforms with a price. None with no price at all."""
+    if not snapshot:
+        return None
+    mids = []
+    for q in paper_trading.platform_quotes(snapshot).values():
+        sides = [p for p in (q.get("bid"), q.get("ask")) if p is not None]
+        if sides:
+            mids.append(sum(sides) / len(sides))
+    return sum(mids) / len(mids) if mids else None
+
+
+def outside_range(options: "Options", snapshot: dict | None) -> str | None:
+    """Why a market's prices are outside the settings tab's price range, or None: a platform's best
+    YES bid below min_bid_cents (or no bid), or its best ask above max_ask_cents (or no ask). None
+    too with no range, or no prices known yet (nothing trades without them anyway). Or its mid in
+    a band skipped (skip_mid_from_cents to skip_mid_to_cents, or the second band)."""
+    if not snapshot:
+        return None
+    for start, end in ((options.skip_mid_from_cents, options.skip_mid_to_cents),
+                       (options.skip_mid2_from_cents, options.skip_mid2_to_cents)):
+        if start is not None and end is not None:
+            mid = market_mid(snapshot)
+            if mid is not None and start - 1e-9 <= mid * 100 <= end + 1e-9:
+                return f"mid {mid * 100:.1f}¢, in the skipped band {start:g}–{end:g}¢"
+    if options.min_bid_cents is None and options.max_ask_cents is None:
+        return None
+    quotes = paper_trading.platform_quotes(snapshot)
+    if not quotes:
+        return None
+    for platform, q in quotes.items():
+        bid, ask = q.get("bid"), q.get("ask")
+        if options.min_bid_cents is not None:
+            if bid is None:
+                return f"{platform} has no bid (lowest bid {options.min_bid_cents:g}¢)"
+            if bid * 100 < options.min_bid_cents - 1e-9:
+                return f"{platform}'s bid {bid * 100:.1f}¢, below the lowest {options.min_bid_cents:g}¢"
+        if options.max_ask_cents is not None:
+            if ask is None:
+                return f"{platform} has no ask (highest ask {options.max_ask_cents:g}¢)"
+            if ask * 100 > options.max_ask_cents + 1e-9:
+                return f"{platform}'s ask {ask * 100:.1f}¢, above the highest {options.max_ask_cents:g}¢"
+    return None
+
+
 def decide(settings: Settings, snapshot: dict, depth: dict, rates: dict[str, float | None],
            details: dict | None = None) -> tuple[str, float] | None:
     """("buy" or "sell", the limit) if the K − P book is past the adjusted breakeven plus the edge now.
@@ -317,7 +363,8 @@ def load() -> tuple[Settings | None, dict[str, dict[str, Tally]]]:
 
 REST_COLUMNS = ("order_type", "rest_edge_cents", "worst_hedge_cents", "unhedged_cap", "rest_markets", "min_rest_ms",
                 "settle_stop_seconds", "market_hedge", "market_hedge_cents", "instrument_groups", "rest_hold_cents",
-                "hedge_step_cents")
+                "hedge_step_cents", "group_options", "min_bid_cents", "max_ask_cents",
+                "skip_mid_from_cents", "skip_mid_to_cents", "skip_mid2_from_cents", "skip_mid2_to_cents")
 LOAD_OPTIONS = f"""
     SELECT paper_delay_on, paper_delay_ms, live_cushion_cents, fast_move_cents, fast_seconds, max_past_cents,
            {", ".join(REST_COLUMNS)}
@@ -400,7 +447,16 @@ class Options:
       the price it was priced against (trading/resting.py). None: off, kept fair on every move;
     - the hedge step: a resting order's hedge on Kalshi is tried at its worst-hedge limit, then
       hedge_step_cents worse on each try after (live_orders.hedge_kalshi); with the market hedge
-      on, what's still missing after the last try is sent at market."""
+      on, what's still missing after the last try is sent at market;
+    - per-group settings (group_options): an instrument group's own values for GROUP_KEYS, over the
+      rest for its markets (for_group); a key not set for a group uses the value for all groups. The
+      market hedge's switch and cap per group apply to resting orders' hedges (an IOC trade's market
+      hedge uses the value for all groups);
+    - the price range: it only trades (and only picks and rests orders on) markets where every
+      platform's best YES bid is at least min_bid_cents and its best ask at most max_ask_cents (see
+      outside_range); a side with no price fails it. None: no bound that side. And the middle band
+      it skips: markets whose mid (market_mid) is from skip_mid_from_cents to skip_mid_to_cents
+      (both set, or neither: off), and a second such band (skip_mid2_from_cents to skip_mid2_to_cents)."""
     paper_delay_on: bool = False
     paper_delay_ms: int = 250
     cushion_cents: float | None = None
@@ -419,6 +475,13 @@ class Options:
     instrument_groups: list[str] = field(default_factory=lambda: list(INSTRUMENT_GROUPS))
     rest_hold_cents: float | None = None
     hedge_step_cents: float = 2.0
+    group_options: dict[str, dict] = field(default_factory=dict)
+    min_bid_cents: float | None = None
+    max_ask_cents: float | None = None
+    skip_mid_from_cents: float | None = None
+    skip_mid_to_cents: float | None = None
+    skip_mid2_from_cents: float | None = None
+    skip_mid2_to_cents: float | None = None
 
     def delay(self, live: bool) -> int:
         """Milliseconds to hold a new order back: none for a live one, or with paper latency off."""
@@ -428,8 +491,11 @@ class Options:
 def check_options(paper_delay_on: bool, paper_delay_ms, cushion_cents, fast_move_cents=None, fast_seconds=2.0,
                   max_past_cents=None, order_type="ioc", rest_edge_cents=3.0, worst_hedge_cents=2.0, unhedged_cap=0,
                   rest_markets=3, min_rest_ms=2000, settle_stop_seconds=60, market_hedge=False,
-                  market_hedge_cents=None, instrument_groups=None, rest_hold_cents=None, hedge_step_cents=2.0) -> Options:
-    """Options, checked (raises ValueError)."""
+                  market_hedge_cents=None, instrument_groups=None, rest_hold_cents=None, hedge_step_cents=2.0,
+                  group_options=None, min_bid_cents=None, max_ask_cents=None, skip_mid_from_cents=None,
+                  skip_mid_to_cents=None, skip_mid2_from_cents=None, skip_mid2_to_cents=None) -> Options:
+    """Options, checked (raises ValueError). `group_options`: each group's own values (see for_group),
+    each checked as the settings that group's markets would trade under."""
     from trading import live_orders
     if paper_delay_ms != int(paper_delay_ms) or not 0 <= paper_delay_ms <= MAX_DELAY_MS:
         raise ValueError(f"the paper latency must be a whole number of milliseconds, 0 to {MAX_DELAY_MS}")
@@ -462,15 +528,62 @@ def check_options(paper_delay_on: bool, paper_delay_ms, cushion_cents, fast_move
         raise ValueError(f"the resting hold must be 0 to {MAX_GUARD_CENTS:g} cents")
     if not 0 <= hedge_step_cents <= MAX_GUARD_CENTS:
         raise ValueError(f"the hedge step must be 0 to {MAX_GUARD_CENTS:g} cents")
+    for name, value in (("lowest bid", min_bid_cents), ("highest ask", max_ask_cents)):
+        if value is not None and not 0 <= value <= 100:
+            raise ValueError(f"the {name} must be 0 to 100 cents")
+    if min_bid_cents is not None and max_ask_cents is not None and min_bid_cents > max_ask_cents:
+        raise ValueError("the lowest bid must be at most the highest ask")
+    for name, start, end in (("band to skip", skip_mid_from_cents, skip_mid_to_cents),
+                             ("second band to skip", skip_mid2_from_cents, skip_mid2_to_cents)):
+        if (start is None) != (end is None):
+            raise ValueError(f"the {name} needs both ends, or neither")
+        if start is not None and not 0 <= start <= end <= 100:
+            raise ValueError(f"the {name} must be from 0 to 100 cents, its start at most its end")
     groups = list(INSTRUMENT_GROUPS) if instrument_groups is None else list(instrument_groups)
     if unknown := [g for g in groups if g not in INSTRUMENT_GROUPS]:
         raise ValueError(f"unknown instrument groups: {', '.join(map(str, unknown))}")
     groups = [g for g in INSTRUMENT_GROUPS if g in groups]  # in order, once each
     cents = lambda v: None if v is None else round(float(v), 2)
-    return Options(bool(paper_delay_on), int(paper_delay_ms), cents(cushion_cents), cents(fast_move_cents),
-                   round(float(fast_seconds), 2), cents(max_past_cents), order_type, cents(rest_edge_cents),
-                   cents(worst_hedge_cents), int(unhedged_cap), int(rest_markets), int(min_rest_ms), int(settle_stop_seconds),
-                   bool(market_hedge), cents(market_hedge_cents), groups, cents(rest_hold_cents), cents(hedge_step_cents))
+    options = Options(bool(paper_delay_on), int(paper_delay_ms), cents(cushion_cents), cents(fast_move_cents),
+                      round(float(fast_seconds), 2), cents(max_past_cents), order_type, cents(rest_edge_cents),
+                      cents(worst_hedge_cents), int(unhedged_cap), int(rest_markets), int(min_rest_ms), int(settle_stop_seconds),
+                      bool(market_hedge), cents(market_hedge_cents), groups, cents(rest_hold_cents), cents(hedge_step_cents),
+                      min_bid_cents=cents(min_bid_cents), max_ask_cents=cents(max_ask_cents),
+                      skip_mid_from_cents=cents(skip_mid_from_cents), skip_mid_to_cents=cents(skip_mid_to_cents),
+                      skip_mid2_from_cents=cents(skip_mid2_from_cents), skip_mid2_to_cents=cents(skip_mid2_to_cents))
+    checked: dict[str, dict] = {}
+    for group, values in (group_options or {}).items():
+        if group not in INSTRUMENT_GROUPS:
+            raise ValueError(f"unknown instrument group: {group}")
+        if not isinstance(values, dict):
+            raise ValueError(f"{INSTRUMENT_GROUPS[group]}'s settings must be a set of values")
+        if unknown := [k for k in values if k not in GROUP_KEYS]:
+            raise ValueError(f"these can't be set per group: {', '.join(map(str, unknown))}")
+        if not values:
+            continue
+        mine = {k: v for k, v in asdict(options).items() if k != "group_options"} | values
+        try:
+            merged = check_options(**mine)
+        except ValueError as error:
+            raise ValueError(f"{INSTRUMENT_GROUPS[group]}: {error}") from error
+        checked[group] = {k: getattr(merged, k) for k in GROUP_KEYS if k in values}
+    options.group_options = {g: checked[g] for g in INSTRUMENT_GROUPS if g in checked}  # in order
+    return options
+
+
+# The settings an instrument group can have its own value for (Options.group_options): the resting
+# orders' and the risky-price skips'. The rest (the order type, the groups on, markets at once, the
+# unhedged cap, the cushion, paper latency) are the same for every group.
+GROUP_KEYS = ("rest_edge_cents", "worst_hedge_cents", "hedge_step_cents", "rest_hold_cents", "min_rest_ms",
+              "settle_stop_seconds", "market_hedge", "market_hedge_cents", "fast_move_cents", "fast_seconds",
+              "max_past_cents", "min_bid_cents", "max_ask_cents",
+              "skip_mid_from_cents", "skip_mid_to_cents", "skip_mid2_from_cents", "skip_mid2_to_cents")
+
+
+def for_group(options: Options, group: str | None) -> Options:
+    """The settings a market in `group` trades under: the group's own values over the rest."""
+    values = options.group_options.get(group or "") if options.group_options else None
+    return replace(options, **values) if values else options
 
 
 def load_options() -> Options:
@@ -486,13 +599,18 @@ def load_options() -> Options:
                    bool(row[13]), number(row[14]),
                    # None: never set, so every group (a group added later is on too)
                    list(INSTRUMENT_GROUPS) if row[15] is None else [g for g in row[15] if g in INSTRUMENT_GROUPS],
-                   number(row[16]), 2.0 if row[17] is None else float(row[17]))
+                   number(row[16]), 2.0 if row[17] is None else float(row[17]),
+                   # each group's own values, as saved (checked when saved); a group or key no longer known is left out
+                   {g: {k: v for k, v in values.items() if k in GROUP_KEYS}
+                    for g, values in (row[18] or {}).items() if g in INSTRUMENT_GROUPS and isinstance(values, dict)},
+                   number(row[19]), number(row[20]), number(row[21]), number(row[22]), number(row[23]), number(row[24]))
 
 
 def save_options(options: Options) -> None:
     if stored():
         with db.pooled_connection() as connection:
-            connection.execute(SAVE_OPTIONS, asdict(options))
+            from psycopg.types.json import Jsonb
+            connection.execute(SAVE_OPTIONS, asdict(options) | {"group_options": Jsonb(options.group_options)})
 
 
 def save(settings: Settings) -> None:

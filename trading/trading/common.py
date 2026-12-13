@@ -23,13 +23,23 @@ BTC_LIST_SECONDS = 60  # Bitcoin's list is listed again sooner: its hourly strik
 MATCH_DEPTH = 50  # order book levels per side that paper orders can walk
 
 
+_KALSHI_ENV = ("KALSHI_API_KEY_ID", "KALSHI_PUBLIC_KEY", "KALSHI_PRIVATE_KEY")
+_kalshi_cache: list = []  # [(what it was read from, the key)]: parsing a private key takes milliseconds
+
+
 def kalshi_key() -> kalshi_ws.KalshiKey | None:
-    """The Kalshi API key, or None if there isn't one or it can't be read."""
+    """The Kalshi API key, or None if there isn't one or it can't be read. Read once, and again only
+    if its environment variables change."""
+    source = (tuple(os.environ.get(name, "") for name in _KALSHI_ENV), kalshi_ws.KalshiKey.__dict__.get("from_env"))
+    if _kalshi_cache and _kalshi_cache[0][0] == source:
+        return _kalshi_cache[0][1]
     try:
-        return kalshi_ws.KalshiKey.from_env()
+        key = kalshi_ws.KalshiKey.from_env()
     except ValueError:
         log.exception("Kalshi's private key couldn't be read; polling Kalshi's prices instead")
-        return None
+        key = None
+    _kalshi_cache[:] = [(source, key)]
+    return key
 
 
 def list_seconds(group: str) -> float:

@@ -1,0 +1,148 @@
+/*
+ * Spreadsheet look for the order and trade tables (table.sheet): gridlines on every cell, a grey
+ * header, compact rows. A grouped table puts a greyed summary row (tr.summary) over its legs
+ * (tr.leg), which open and close under it (expansion.ts).
+ */
+:host {
+  --grid: color-mix(in srgb, var(--text) 18%, transparent);
+  --head: color-mix(in srgb, var(--text) 7%, var(--bg));
+  --summary: color-mix(in srgb, var(--text) 10%, var(--bg));
+}
+
+table.sheet {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+  background: var(--bg);
+}
+
+table.sheet th,
+table.sheet td {
+  padding: 0.15rem 0.45rem;
+  border-right: 1px solid var(--grid);
+  border-bottom: 1px solid var(--grid);
+  text-align: right;
+  white-space: nowrap;
+}
+
+table.sheet tr > :first-child {
+  border-left: 1px solid var(--grid);
+}
+
+table.sheet thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  border-top: 1px solid var(--grid);
+  background: var(--head);
+  color: var(--text);
+  font-weight: 600;
+  text-align: center;
+}
+
+table.sheet th[scope='row'] {
+  font-weight: inherit;
+}
+
+table.sheet tr.summary > td,
+table.sheet tr.summary > th {
+  background: var(--summary);
+  font-weight: 600;
+}
+
+table.sheet tr.leg > td,
+table.sheet tr.leg > th {
+  background: var(--bg);
+  font-weight: 400;
+}
+
+table.sheet tr.leg > th.name {
+  padding-left: 1.3rem;
+}
+
+table.sheet tbody tr:hover > td,
+table.sheet tbody tr:hover > th {
+  background: color-mix(in srgb, var(--accent, #2a78d6) 9%, var(--bg));
+}
+
+table.sheet td.text {
+  max-width: 22rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: left;
+}
+
+table.sheet .toggle-cell {
+  width: 1.4rem;
+  padding: 0;
+  text-align: center;
+  background: var(--head);
+}
+
+.expand-all {
+  display: inline-flex;
+  gap: 0.3rem;
+}
+
+.expand-all button {
+  padding: 0.1rem 0.6rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+
+.expand-all button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+table.sheet .name .muted {
+  margin-left: 0.35rem;
+  font-weight: 400;
+}
+
+/* Softer colours for numbers and sides: each blended toward the text colour, so they read as
+   green / red / blue / amber without glaring (light or dark). */
+table.sheet {
+  --soft-green: color-mix(in srgb, #2e9e5b 62%, var(--text));
+  --soft-red: color-mix(in srgb, #e34948 62%, var(--text));
+  --soft-blue: color-mix(in srgb, #2a78d6 62%, var(--text));
+  --soft-amber: color-mix(in srgb, #d4a017 62%, var(--text));
+}
+
+table.sheet .buy,
+table.sheet .leg-buy,
+table.sheet .pos,
+table.sheet .profit,
+table.sheet .hedge.hedged {
+  color: var(--soft-green);
+}
+
+table.sheet .sell,
+table.sheet .leg-sell,
+table.sheet .neg,
+table.sheet .loss,
+table.sheet .cost {
+  color: var(--soft-red);
+}
+
+table.sheet .gain {
+  color: var(--soft-blue);
+}
+
+table.sheet .hedge.unhedged,
+table.sheet .not-filled,
+table.sheet .short {
+  color: var(--soft-amber);
+}
+
+table.sheet .tag.live {
+  border-color: var(--soft-red);
+  color: var(--soft-red);
+}

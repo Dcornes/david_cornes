@@ -37,11 +37,14 @@ const REFRESH_MS = 15_000;
 @Component({
   selector: 'app-exchange-orders',
   imports: [DatePipe, DecimalPipe],
+  styleUrl: './sheet.css',
   template: `
     <section class="card" aria-labelledby="exchange-orders-title">
       <h2 id="exchange-orders-title">Working orders on the exchanges <span class="muted">the real accounts, wherever they were placed</span></h2>
       <div class="tools">
         <button type="button" class="refresh" (click)="load()" [disabled]="loading()">{{ loading() ? 'Reading…' : 'Refresh' }}</button>
+        <button type="button" class="cancel cancel-all" [disabled]="!(state()?.orders?.length) || cancelling().size > 0" (click)="cancelAll()">
+          {{ cancelling().size > 1 ? 'Cancelling ' + cancelling().size + '…' : 'Cancel all' }}</button>
         @if (state(); as s) { <span class="muted">Read {{ s.at | date: 'h:mm:ss a' }} · {{ s.orders.length }} working</span> }
         @for (e of errors(); track e) { <span class="error" role="alert">{{ e }}</span> }
         @if (message()) { <span [class.error]="failed()" role="status">{{ message() }}</span> }
@@ -49,7 +52,7 @@ const REFRESH_MS = 15_000;
       @for (platform of platforms; track platform) {
         @let list = byPlatform()[platform];
         <h3>{{ platform }} <span class="muted">({{ list.length }})</span></h3>
-        <table>
+        <table class="sheet">
           <thead>
             <tr><th scope="col">Placed</th><th scope="col" class="name">Market</th><th scope="col">Side</th><th scope="col">Price</th>
               <th scope="col">Qty</th><th scope="col">Filled</th><th scope="col">Left</th><th scope="col" class="name">Order id</th><th scope="col"><span class="visually-hidden">Cancel</span></th></tr>
@@ -89,10 +92,6 @@ const REFRESH_MS = 15_000;
     .refresh, .cancel { padding: 0.15rem 0.7rem; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); font: inherit; cursor: pointer; }
     .cancel { border-color: #e34948; color: #e34948; font-size: 0.72rem; }
     .cancel:disabled, .refresh:disabled { opacity: 0.5; cursor: default; }
-    table { width: 100%; border-collapse: collapse; font-size: 0.75rem; font-variant-numeric: tabular-nums; }
-    th, td { padding: 0.25rem 0.5rem; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; }
-    thead th { color: var(--muted); font-weight: 600; }
-    th[scope='row'] { font-weight: 400; }
     .name { text-align: left; }
     .muted { color: var(--muted); }
     .name .muted { margin-left: 0.3rem; font-size: 0.68rem; }
@@ -154,6 +153,27 @@ export class ExchangeOrdersView implements OnInit {
     if (!confirm(`Cancel this ${order.platform} order on the exchange?\n${what}`)) {
       return;
     }
+    const why = await this.cancelOne(order);
+    this.failed.set(!!why);
+    this.message.set(why ?? `${order.platform} order ${order.order_id} cancelled`);
+    void this.load();
+  }
+
+  /** Cancel every working order listed, on both exchanges, at once (after one confirmation). */
+  protected async cancelAll(): Promise<void> {
+    const orders = this.state()?.orders ?? [];
+    if (!orders.length || !confirm(`Cancel all ${orders.length} working orders on the exchanges (Kalshi ${this.byPlatform().Kalshi.length}, Polymarket ${this.byPlatform().Polymarket.length})?`)) {
+      return;
+    }
+    const failures = (await Promise.all(orders.map((o) => this.cancelOne(o)))).filter((why): why is string => !!why);
+    this.failed.set(failures.length > 0);
+    this.message.set(failures.length ? `${orders.length - failures.length} of ${orders.length} cancelled. ${failures.join('; ')}`
+      : `All ${orders.length} working orders cancelled`);
+    void this.load();
+  }
+
+  /** Cancel one order on its exchange: null if it's cancelled (or already gone), else why not. */
+  private async cancelOne(order: ExchangeOrder): Promise<string | null> {
     this.cancelling.update((s) => new Set(s).add(order.order_id));
     try {
       const response = await fetch('/api/predictions/trading/orders/exchanges/cancel', {
@@ -163,19 +183,15 @@ export class ExchangeOrdersView implements OnInit {
       });
       const body = await response.json().catch(() => ({}));
       const ok = response.ok && (body.status === 'cancelled' || body.status === 'gone');
-      this.failed.set(!ok);
-      this.message.set(ok ? `${order.platform} order ${order.order_id} ${body.status === 'gone' ? 'was already gone' : 'cancelled'}`
-        : `Couldn't cancel ${order.order_id}: ${body.message ?? body.detail ?? `HTTP ${response.status}`}`);
+      return ok ? null : `Couldn't cancel ${order.order_id}: ${body.message ?? body.detail ?? `HTTP ${response.status}`}`;
     } catch {
-      this.failed.set(true);
-      this.message.set("Couldn't reach the server");
+      return "Couldn't reach the server";
     } finally {
       this.cancelling.update((s) => {
         const next = new Set(s);
         next.delete(order.order_id);
         return next;
       });
-      void this.load();
     }
   }
 }

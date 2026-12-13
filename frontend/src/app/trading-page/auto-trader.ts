@@ -1,8 +1,8 @@
 import { DatePipe, DecimalPipe } from '@angular/common';
 import { Component, computed, DestroyRef, effect, inject, input, OnInit, output, signal } from '@angular/core';
 import { MarketSnapshot } from '../shared/markets/market-stream';
-import { AutoSettings, AutoState, AutoTally, LiveStatus, PaperFill, PaperLeg, RestingQuote, RestingState, spreadBook } from '../predictions-page/paper';
-import { BTC } from './market-picker';
+import { AutoSettings, AutoState, AutoTally, LiveStatus, PaperFill, PaperLeg, RestingQuote, RestingState, spreadBook, TradingOptions } from '../predictions-page/paper';
+import { BTC, SOCCER } from './market-picker';
 import { Funds } from './spray-table';
 import { breakevenFee, quoteOf } from './trading-stats';
 
@@ -55,11 +55,75 @@ interface Row {
   status: string;
 }
 
+/** Kalshi series codes and the sport shown for each, longest code first where one starts another. */
+const SPORTS: [string, string][] = [['NCAAF', 'College football'], ['NCAAMB', 'College basketball'], ['NFL', 'NFL'], ['NBA', 'NBA']];
+
+/** A market's sport, from its group (a game's Kalshi event ticker, KXNFLGAME-...; SOCCER; BTC):
+ * soccer adds the league its kind starts with ("EPL · Arsenal vs Chelsea"). '' if not known. */
+export function sportOf(market: Pick<AutoMarket, 'group' | 'kind'>): string {
+  const group = market.group ?? '';
+  if (group === BTC) {
+    return 'Bitcoin';
+  }
+  if (group === SOCCER) {
+    const league = (market.kind ?? '').split(' · ')[0];
+    return league && league !== market.kind ? `Soccer · ${league}` : 'Soccer';
+  }
+  return SPORTS.find(([code]) => group.startsWith(`KX${code}`))?.[1] ?? '';
+}
+
+/** A market's instrument group (settings-view's INSTRUMENT_GROUPS), as the server works it out
+ * (auto_trader.instrument_group); null if none. */
+export function groupOf(market: Pick<AutoMarket, 'group' | 'kind'>): string | null {
+  const group = market.group ?? '';
+  const kind = market.kind ?? '';
+  if (group === BTC) {
+    return kind.startsWith('15 min') ? 'btc_15m' : kind.startsWith('5PM ET') ? 'btc_daily' : 'btc_hourly';
+  }
+  if (group === SOCCER) {
+    return 'soccer';
+  }
+  if (['KXNFL', 'KXNCAAF'].some((p) => group.startsWith(p))) {
+    return 'football';
+  }
+  return ['KXNBA', 'KXNCAAMB'].some((p) => group.startsWith(p)) ? 'basketball' : null;
+}
+
+type Quote = { bid: number | null; ask: number | null };
+
+/** Why a market's prices are outside the settings tab's price range (its group's), or null, as the
+ * server checks (auto_trader.outside_range): its mid in a band skipped, a platform's bid
+ * below the lowest (or none), or its ask above the highest (or none). Null with no prices yet. */
+export function outsideRange(options: Partial<TradingOptions> | null, quotes: Record<string, Quote | null>): string | null {
+  const known = Object.entries(quotes).filter((e): e is [string, Quote] => !!e[1] && (e[1].bid != null || e[1].ask != null));
+  if (!options || !known.length) {
+    return null;
+  }
+  const { min_bid_cents: low, max_ask_cents: high } = options;
+  const mids = known.map(([, q]) => (q.bid != null && q.ask != null ? (q.bid + q.ask) / 2 : (q.bid ?? q.ask)!));
+  const cents = (mids.reduce((a, b) => a + b, 0) / mids.length) * 100;
+  for (const [from, to] of [[options.skip_mid_from_cents, options.skip_mid_to_cents], [options.skip_mid2_from_cents, options.skip_mid2_to_cents]]) {
+    if (from != null && to != null && cents >= from - 1e-9 && cents <= to + 1e-9) {
+      return `mid ${cents.toFixed(1)}¢, in the skipped band ${from}–${to}¢`;
+    }
+  }
+  for (const [platform, q] of known) {
+    if (low != null && (q.bid == null || q.bid * 100 < low - 1e-9)) {
+      return q.bid == null ? `${platform} has no bid` : `${platform}'s bid ${(q.bid * 100).toFixed(1)}¢, below the lowest ${low}¢`;
+    }
+    if (high != null && (q.ask == null || q.ask * 100 > high + 1e-9)) {
+      return q.ask == null ? `${platform} has no ask` : `${platform}'s ask ${(q.ask * 100).toFixed(1)}¢, above the highest ${high}¢`;
+    }
+  }
+  return null;
+}
+
 const mid = (q: { bid: number | null; ask: number | null } | null) => (q?.bid != null && q?.ask != null ? (q.bid + q.ask) / 2 : (q?.bid ?? q?.ask ?? null));
 
 /** The table's columns that sort, and what each sorts by (null: no value, listed last either way). */
 const SORTS = {
   symbol: (r: Row) => r.market.symbol,
+  sport: (r: Row) => sportOf(r.market) || null,
   volume: (r: Row) => r.market.volume,
   volume5m: (r: Row) => r.market.volume_5m ?? 0,
   now: (r: Row) => (r.bid != null && r.ask != null ? (r.bid + r.ask) / 2 : (r.bid ?? r.ask)),
@@ -166,6 +230,9 @@ function REST_COLUMNS(columns: { key: SortKey; label: string; title?: string; wi
       <div class="tools">
         <input type="search" placeholder="Search markets" aria-label="Search markets" [value]="search()" (input)="search.set($any($event.target).value)" />
         <label><input type="checkbox" [checked]="onlyTraded()" (change)="onlyTraded.set($any($event.target).checked)" title="Only the markets it trades: the most traded, up to Most traded, in the groups on in the settings tab. Untick to see every market in those groups." /> Top {{ current().top }} only</label>
+        @if (outOfRange()) {
+          <span class="muted" title="Their prices are outside the settings tab's price range (Which prices it quotes), so it doesn't trade them">{{ outOfRange() }} outside the price range hidden</span>
+        }
         <label>P/L
           <select [value]="pnlMode()" (change)="pnlMode.set($any($event.target).value)" aria-label="P/L of paper or live trades">
             <option value="paper">paper</option>
@@ -186,7 +253,7 @@ function REST_COLUMNS(columns: { key: SortKey; label: string; title?: string; wi
             <thead>
               <tr>
                 @for (c of columns; track c.key) {
-                  <th scope="col" [class.name]="c.key === 'symbol' || c.key === 'status'" [attr.aria-sort]="ariaSort(c.key)" [title]="c.title ?? ''">
+                  <th scope="col" [class.name]="c.key === 'symbol' || c.key === 'sport' || c.key === 'status'" [attr.aria-sort]="ariaSort(c.key)" [title]="c.title ?? ''">
                     <button type="button" class="sort" (click)="sortBy(c.key)" [title]="'Sort by ' + c.label">
                       {{ c.label }}<span class="arrowhead" aria-hidden="true">{{ sort()?.key === c.key ? (sort()!.up ? '▲' : '▼') : '' }}</span>
                     </button>
@@ -204,6 +271,7 @@ function REST_COLUMNS(columns: { key: SortKey; label: string; title?: string; wi
                     <button type="button" class="link" (click)="open.emit(r.market.symbol)" [title]="'Show ' + r.market.symbol + ' on the trading screen' + startLine(r.market)">{{ r.market.symbol }}</button>
                     <span class="muted kind">{{ r.market.kind }}</span>
                   </th>
+                  <td class="name sport">{{ sportOf(r.market) || '–' }}</td>
                   <td>{{ r.market.volume | number: '1.0-0' }}</td>
                   <td [title]="volumeSplit(r.market)">{{ (r.market.volume_5m ?? 0) | number: '1.0-0' }}</td>
                   @if (!resting()) {
@@ -372,6 +440,26 @@ export class AutoTraderView implements OnInit {
   readonly orderType = input<string>('ioc');
   readonly restEdge = input<number>(3);
   readonly restingState = input<RestingState | null>(null);
+  /** The settings tab's settings: its price range (and each group's own) hides markets outside it. */
+  readonly options = input<TradingOptions | null>(null);
+  /** The settings a market's group trades under: the group's own values over the rest. */
+  private optionsFor(market: AutoMarket): Partial<TradingOptions> | null {
+    const options = this.options();
+    const group = groupOf(market);
+    return options && group ? { ...options, ...(options.group_options?.[group] ?? {}) } as Partial<TradingOptions> : options;
+  }
+  /** The markets whose prices are outside the settings tab's price range now: left out of the table. */
+  private readonly outside = computed(() => {
+    const out = new Set<string>();
+    for (const m of this.markets()) {
+      const snapshot = this.snapshots().get(m.symbol);
+      if (snapshot && outsideRange(this.optionsFor(m), { Kalshi: quoteOf(snapshot, 'Kalshi'), Polymarket: quoteOf(snapshot, 'Polymarket') })) {
+        out.add(m.symbol);
+      }
+    }
+    return out;
+  });
+  protected readonly outOfRange = computed(() => this.outside().size);
   protected readonly resting = computed(() => this.orderType() === 'rest');
   readonly snapshots = input<Map<string, MarketSnapshot>>(new Map());
   /** The paper accounts' money free for new orders. */
@@ -439,6 +527,8 @@ export class AutoTraderView implements OnInit {
     return `\n${market.group === BTC ? 'Settles' : 'Starts'} ${when}`;
   }
 
+  protected readonly sportOf = sportOf;
+
   protected legOf(fill: PaperFill, platform: string): PaperLeg | undefined {
     return fill.legs.find((leg) => leg.platform === platform);
   }
@@ -478,9 +568,11 @@ export class AutoTraderView implements OnInit {
     const activity = this.state()?.activity ?? {};
     const edge = this.current().edge;
     const quotes = new Map((this.restingState()?.quotes ?? []).filter((q) => q.state !== 'done').map((q) => [`${q.symbol}|${q.action}`, q]));
+    const outside = this.outside();
     const rows: Row[] = this.markets()
       .filter((m) => !this.onlyTraded() || selected.has(m.symbol))
       .filter((m) => words.every((w) => `${m.symbol} ${m.title} ${m.kind ?? ''}`.toLowerCase().includes(w)))
+      .filter((m) => !outside.has(m.symbol))
       .map((market) => {
         const snapshot = this.snapshots().get(market.symbol);
         const book = snapshot ? spreadBook(snapshot, 'Kalshi', 'Polymarket') : null;
@@ -546,6 +638,7 @@ export class AutoTraderView implements OnInit {
 
   private readonly iocColumns: { key: SortKey; label: string; title?: string; width: number }[] = [
     { key: 'symbol', label: 'Market', width: 19 },
+    { key: 'sport', label: 'Sport', title: "The market's sport (soccer: and its league)", width: 8.5 },
     { key: 'volume', label: 'Total volume', title: "Kalshi's volume: contracts traded since the market opened", width: 6.5 },
     { key: 'volume5m', label: '5m volume', title: 'Contracts traded in the last 5 minutes, Kalshi + Polymarket (hover a cell for each)', width: 6 },
     { key: 'now', label: 'K − P now', title: 'The Kalshi − Polymarket book now: bid / ask (sorts by the middle)', width: 8.5 },
