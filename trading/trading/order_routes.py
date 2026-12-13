@@ -11,7 +11,7 @@ import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from trading import auto_trader, book_review, book_tape, broadcaster as bc, common, kalshi_hedge, latency, live_orders, order_store, paper_trading
+from trading import auto_trader, book_review, book_tape, recorder, broadcaster as bc, common, kalshi_hedge, latency, live_orders, order_store, paper_trading
 from trading.broadcaster import paper_trader
 from trading.common import PLATFORMS
 
@@ -239,6 +239,7 @@ class OptionsRequest(BaseModel):
     # "quantity" and "edge_cents"); None: as they are
     quantity: float | None = None
     edge_cents: float | None = None
+    rest_min_depth: float | None = None  # resting: the least Kalshi depth to hedge on, times the quantity; None: off
 
 
 @router.put("/trading/options")
@@ -257,7 +258,8 @@ async def set_trading_options(request: OptionsRequest) -> dict:
                                             request.rest_hold_cents, request.hedge_step_cents, request.group_options,
                                             request.min_bid_cents, request.max_ask_cents,
                                             request.skip_mid_from_cents, request.skip_mid_to_cents,
-                                            request.skip_mid2_from_cents, request.skip_mid2_to_cents, request.off_types)
+                                            request.skip_mid2_from_cents, request.skip_mid2_to_cents, request.off_types,
+                                            rest_min_depth=request.rest_min_depth)
         auto = bc.broadcaster.auto
         settings = auto.settings
         if request.quantity is not None or request.edge_cents is not None:  # the "All groups" column's quantity and edge
@@ -649,3 +651,59 @@ async def set_auto_settings(request: AutoSettingsRequest) -> dict:
     bc.broadcaster.auto_select()
     bc.broadcaster.publish_paper()
     return bc.broadcaster.auto.state()
+
+
+# --- the recorder tab (trading/recorder.py): order books saved for backtesting ---
+
+class RecordingRequest(BaseModel):
+    kind: str  # "game" or "btc"
+    kalshi: str | None = None  # a game's event ticker (or a kalshi.com link), or Bitcoin's group (btc_15m, ...)
+    polymarket: str | None = None  # a game's slug (or a polymarket.us link)
+    start_at: str | None = None  # ISO time; None: the game's start (a game), or now (Bitcoin)
+
+
+async def recordings_state() -> dict:
+    paper_trader()
+    try:
+        counts = await asyncio.to_thread(recorder.RECORDER.counts)
+    except Exception:
+        log.exception("Couldn't count the recordings' rows")
+        counts = {}
+    return {"recordings": recorder.RECORDER.state(counts), "upcoming": recorder.RECORDER.upcoming(bc.broadcaster)}
+
+
+@router.get("/trading/recordings")
+async def list_recordings() -> dict:
+    """The recorder tab: each recording, what it's doing, its markets now and the rows saved; and the
+    events coming up to record."""
+    return await recordings_state()
+
+
+@router.post("/trading/recordings")
+async def add_recording(request: RecordingRequest) -> dict:
+    """Record a game's winner markets from its start, or a Bitcoin series market after market."""
+    paper_trader()
+    try:
+        await asyncio.to_thread(recorder.RECORDER.add, request.kind, request.kalshi, request.polymarket,
+                                request.start_at, bc.broadcaster)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    except Exception as error:
+        log.exception("Couldn't save a recording")
+        raise HTTPException(503, "Couldn't save the recording to the database") from error
+    bc.broadcaster.watch_history()
+    return await recordings_state()
+
+
+@router.post("/trading/recordings/{recording_id}/stop")
+async def stop_recording(recording_id: int) -> dict:
+    paper_trader()
+    try:
+        await asyncio.to_thread(recorder.RECORDER.stop, recording_id)
+    except KeyError as error:
+        raise HTTPException(404, "No such recording") from error
+    except Exception as error:
+        log.exception("Couldn't stop a recording")
+        raise HTTPException(503, "Couldn't save that it stopped") from error
+    bc.broadcaster.watch_history()
+    return await recordings_state()

@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 
 from prediction_markets import extras
 
-from trading import auto_trader, latency, live_orders, order_sender, order_store, paper_trading
+from trading import auto_trader, latency, live_orders, order_sender, order_store, paper_trading, recorder
 from trading.common import MATCH_DEPTH, PLATFORMS
 
 log = logging.getLogger(__name__)
@@ -263,6 +263,10 @@ class AutoExecution:
         """Read back the auto trader's saved settings and its trades' P/L (it stays off until
         switched on)."""
         try:
+            await asyncio.to_thread(recorder.RECORDER.load)  # the recorder tab's recordings (trading/recorder.py)
+        except Exception:
+            log.exception("Couldn't read back the recorder tab's recordings")
+        try:
             settings, tallies = await asyncio.to_thread(auto_trader.load)
         except Exception:
             log.exception("Couldn't read back the auto trader's settings")
@@ -348,6 +352,7 @@ class AutoExecution:
             latest = self.latest.get(symbol)
             if trade and latest and self.auto.on:
                 self.auto_go(symbol, latest)
+        self.watch_history()  # whole games' history: soccer's games on now and Bitcoin's 15-minute market
         if changed:
             self.publish_paper()  # screens show which markets it trades
 

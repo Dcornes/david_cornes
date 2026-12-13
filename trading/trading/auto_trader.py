@@ -367,7 +367,8 @@ def load() -> tuple[Settings | None, dict[str, dict[str, Tally]]]:
 REST_COLUMNS = ("order_type", "rest_edge_cents", "worst_hedge_cents", "unhedged_cap", "rest_markets", "min_rest_ms",
                 "settle_stop_seconds", "market_hedge", "market_hedge_cents", "instrument_groups", "rest_hold_cents",
                 "hedge_step_cents", "group_options", "min_bid_cents", "max_ask_cents",
-                "skip_mid_from_cents", "skip_mid_to_cents", "skip_mid2_from_cents", "skip_mid2_to_cents", "off_types")
+                "skip_mid_from_cents", "skip_mid_to_cents", "skip_mid2_from_cents", "skip_mid2_to_cents", "off_types",
+                "rest_min_depth")
 LOAD_OPTIONS = f"""
     SELECT paper_delay_on, paper_delay_ms, live_cushion_cents, fast_move_cents, fast_seconds, max_past_cents,
            {", ".join(REST_COLUMNS)}
@@ -385,6 +386,7 @@ SAVE_OPTIONS = f"""
         {", ".join(f"{c} = EXCLUDED.{c}" for c in REST_COLUMNS)}, updated_at = now()
 """
 MAX_DELAY_MS = 5000
+MAX_MIN_DEPTH = 100  # the least Kalshi depth to rest on, times the quantity, at most
 ORDER_TYPES = ("ioc", "rest")  # take both at once, or rest on Polymarket and hedge on Kalshi (trading/resting.py)
 MAX_UNHEDGED_CAP = 100
 MAX_REST_MS = 60_000
@@ -497,6 +499,8 @@ class Options:
       each only the kinds of market not switched off (off_types: group -> MARKET_TYPES keys left out);
     - the resting hold: a resting order stays put until Kalshi moves more than rest_hold_cents from
       the price it was priced against (trading/resting.py). None: off, kept fair on every move;
+    - the least Kalshi depth (rest_min_depth): a resting order is pulled at once when Kalshi has less
+      than this times its quantity from its best price to the hedge's worst (trading/resting.py);
     - the hedge step: a resting order's hedge on Kalshi is tried at its worst-hedge limit, then
       hedge_step_cents worse on each try after (live_orders.hedge_kalshi); with the market hedge
       on, what's still missing after the last try is sent at market;
@@ -539,6 +543,9 @@ class Options:
     # None: the auto trader's (Settings.quantity, Settings.edge: the settings tab's "All groups")
     quantity: int | None = None
     edge_cents: float | None = None
+    # resting: the least Kalshi depth to hedge on, times the quantity, from its best price to the hedge's
+    # worst (trading/resting.py); less pulls the order at once. None: off
+    rest_min_depth: float | None = None
 
     def delay(self, live: bool) -> int:
         """Milliseconds to hold a new order back: none for a live one, or with paper latency off."""
@@ -550,7 +557,8 @@ def check_options(paper_delay_on: bool, paper_delay_ms, cushion_cents, fast_move
                   rest_markets=3, min_rest_ms=2000, settle_stop_seconds=60, market_hedge=False,
                   market_hedge_cents=None, instrument_groups=None, rest_hold_cents=None, hedge_step_cents=2.0,
                   group_options=None, min_bid_cents=None, max_ask_cents=None, skip_mid_from_cents=None,
-                  skip_mid_to_cents=None, skip_mid2_from_cents=None, skip_mid2_to_cents=None, off_types=None, quantity=None, edge_cents=None) -> Options:
+                  skip_mid_to_cents=None, skip_mid2_from_cents=None, skip_mid2_to_cents=None, off_types=None, quantity=None, edge_cents=None,
+                  rest_min_depth=None) -> Options:
     """Options, checked (raises ValueError). `group_options`: each group's own values (see for_group),
     each checked as the settings that group's markets would trade under."""
     from trading import live_orders
@@ -600,6 +608,8 @@ def check_options(paper_delay_on: bool, paper_delay_ms, cushion_cents, fast_move
         raise ValueError(f"the quantity must be a whole number of contracts, 0 to {MAX_QUANTITY}")
     if edge_cents is not None and not 0 <= edge_cents <= MAX_EDGE * 100:
         raise ValueError(f"the edge must be 0 to {MAX_EDGE * 100:g} cents")
+    if rest_min_depth is not None and not 0 < rest_min_depth <= MAX_MIN_DEPTH:
+        raise ValueError(f"the least Kalshi depth must be above 0 and at most {MAX_MIN_DEPTH} times the quantity")
     groups = list(INSTRUMENT_GROUPS) if instrument_groups is None else list(instrument_groups)
     if unknown := [g for g in groups if g not in INSTRUMENT_GROUPS]:
         raise ValueError(f"unknown instrument groups: {', '.join(map(str, unknown))}")
@@ -612,7 +622,8 @@ def check_options(paper_delay_on: bool, paper_delay_ms, cushion_cents, fast_move
                       min_bid_cents=cents(min_bid_cents), max_ask_cents=cents(max_ask_cents),
                       skip_mid_from_cents=cents(skip_mid_from_cents), skip_mid_to_cents=cents(skip_mid_to_cents),
                       skip_mid2_from_cents=cents(skip_mid2_from_cents), skip_mid2_to_cents=cents(skip_mid2_to_cents),
-                      quantity=None if quantity is None else int(quantity), edge_cents=cents(edge_cents))
+                      quantity=None if quantity is None else int(quantity), edge_cents=cents(edge_cents),
+                      rest_min_depth=cents(rest_min_depth))
     off: dict[str, list[str]] = {}
     for group, keys in (off_types or {}).items():
         if group not in MARKET_TYPES:
@@ -650,7 +661,7 @@ GROUP_KEYS = ("rest_edge_cents", "worst_hedge_cents", "hedge_step_cents", "rest_
               "settle_stop_seconds", "market_hedge", "market_hedge_cents", "fast_move_cents", "fast_seconds",
               "max_past_cents", "min_bid_cents", "max_ask_cents",
               "skip_mid_from_cents", "skip_mid_to_cents", "skip_mid2_from_cents", "skip_mid2_to_cents",
-              "quantity", "edge_cents")
+              "quantity", "edge_cents", "rest_min_depth")
 
 
 def for_group(options: Options, group: str | None) -> Options:
@@ -679,7 +690,8 @@ def load_options() -> Options:
                    number(row[19]), number(row[20]), number(row[21]), number(row[22]), number(row[23]), number(row[24]),
                    # each group's kinds of market switched off, as saved; a kind no longer known is left out
                    {g: [k for k, _ in MARKET_TYPES[g] if k in keys] for g, keys in (row[25] or {}).items()
-                    if g in MARKET_TYPES and isinstance(keys, list)})
+                    if g in MARKET_TYPES and isinstance(keys, list)},
+                   rest_min_depth=number(row[26]))
 
 
 def save_options(options: Options) -> None:

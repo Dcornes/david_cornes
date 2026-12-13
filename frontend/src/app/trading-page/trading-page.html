@@ -164,6 +164,7 @@
     <button type="button" role="tab" [attr.aria-selected]="view() === 'settings'" (click)="view.set('settings')">
       Settings@if (!isLive() && paper()?.options?.paper_delay_on) { <span class="auto-on" title="Paper latency is on">{{ paper()!.options!.paper_delay_ms }} ms</span> }
     </button>
+    <button type="button" role="tab" [attr.aria-selected]="view() === 'recorder'" (click)="view.set('recorder')">Recorder</button>
     <button type="button" role="tab" [attr.aria-selected]="view() === 'spray'" (click)="view.set('spray')">Spray table</button>
     <button type="button" role="tab" [attr.aria-selected]="view() === 'trading'" (click)="view.set('trading')">Trading</button>
   </nav>
@@ -186,6 +187,8 @@
     <app-auto-trader [state]="paper()?.auto ?? null" [orderType]="paper()?.options?.order_type ?? 'ioc'" [restEdge]="paper()?.options?.rest_edge_cents ?? 3"
                      [restingState]="paper()?.resting ?? null" [options]="paper()?.options ?? null" [snapshots]="snapshots()" [paperFunds]="paperFunds()" [liveFunds]="exchangeFunds()" [live]="liveTrading()"
                      [fills]="markedFills()" (open)="viewMarket($event)" />
+  } @else if (view() === 'recorder') {
+    <app-recorder-view />
   } @else if (view() === 'latency') {
     <app-latency-view [live]="isLive()" />
   } @else if (view() === 'settings') {

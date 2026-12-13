@@ -20,9 +20,9 @@ export const MAX_SETTLE_STOP_SECONDS = 3600;
 export type GroupKey = 'rest_edge_cents' | 'worst_hedge_cents' | 'hedge_step_cents' | 'rest_hold_cents' | 'min_rest_ms'
   | 'settle_stop_seconds' | 'market_hedge' | 'market_hedge_cents' | 'fast_move_cents' | 'fast_seconds' | 'max_past_cents'
   | 'min_bid_cents' | 'max_ask_cents' | 'skip_mid_from_cents' | 'skip_mid_to_cents' | 'skip_mid2_from_cents' | 'skip_mid2_to_cents'
-  | 'quantity' | 'edge_cents';
+  | 'quantity' | 'edge_cents' | 'rest_min_depth';
 /** Those that can be off (null). */
-const NULLABLE: string[] = ['rest_hold_cents', 'market_hedge_cents', 'fast_move_cents', 'max_past_cents', 'min_bid_cents', 'max_ask_cents',
+const NULLABLE: string[] = ['rest_hold_cents', 'rest_min_depth', 'market_hedge_cents', 'fast_move_cents', 'max_past_cents', 'min_bid_cents', 'max_ask_cents',
   'skip_mid_from_cents', 'skip_mid_to_cents', 'skip_mid2_from_cents', 'skip_mid2_to_cents'];
 
 /** The groups the auto trader can be active in (the backend's auto_trader.INSTRUMENT_GROUPS). */
@@ -197,6 +197,19 @@ export function groupName(id: string | null | undefined): string {
                       up to {{ o.rest_hold_cents }}¢ less than the edge ({{ holdNote(o) }}), and its hedge may fill up to {{ (o.worst_hedge_cents ?? 2) + o.rest_hold_cents }}¢ past that price.
                     } @else {
                       No hold: each order is moved or pulled as soon as Kalshi’s price changes it.
+                    }
+                  </td>
+                </tr>
+                <tr [class.changed]="isChanged('rest_min_depth') || groupChanged('rest_min_depth')">
+                  <th scope="row"><label for="s-depth">Least Kalshi depth</label></th>
+                  <td><input id="s-depth" #depthBox type="number" class="num" min="0" max="100" step="0.5" placeholder="off" [value]="o.rest_min_depth ?? ''" [disabled]="saving()" (input)="edit({ rest_min_depth: optional(depthBox) })" /> ×</td>
+                  <ng-container *ngTemplateOutlet="perGroup; context: { key: 'rest_min_depth', label: 'Least Kalshi depth' }" />
+                  <td class="muted">
+                    @if (o.rest_min_depth) {
+                      An order is pulled at once when Kalshi has less than {{ o.rest_min_depth }}× its quantity to hedge on, from its best price to the
+                      hedge’s worst ({{ (o.worst_hedge_cents ?? 2) + (o.rest_hold_cents ?? 0) }}¢ past it), and rests again once there’s enough for the least rest.
+                    } @else {
+                      Off: an order only needs its quantity at Kalshi’s best price (and rests through a short gap in it).
                     }
                   </td>
                 </tr>
@@ -620,6 +633,7 @@ export class SettingsView {
           skip_mid_from_cents: next.skip_mid_from_cents ?? null, skip_mid_to_cents: next.skip_mid_to_cents ?? null,
           skip_mid2_from_cents: next.skip_mid2_from_cents ?? null, skip_mid2_to_cents: next.skip_mid2_to_cents ?? null,
           off_types: next.off_types ?? {}, quantity: next.quantity ?? null, edge_cents: next.edge_cents ?? null,
+          rest_min_depth: next.rest_min_depth ?? null,
         }),
       });
       if (response.ok) {

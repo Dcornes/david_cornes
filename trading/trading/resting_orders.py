@@ -17,6 +17,7 @@ from trading.common import PLATFORMS, describe
 log = logging.getLogger(__name__)
 
 EXIT_WAIT_SECONDS = 5.0  # stopping: how long to wait for resting orders' placings to be answered, to cancel them
+DEPTH_LEVELS = 20  # Kalshi levels read for the least depth to rest on (a cent apart: past any worst hedge plus hold)
 
 
 class RestingOrders:
@@ -43,9 +44,11 @@ class RestingOrders:
             auto.stop("Live trading is off")  # never carries on as paper
             self.publish_paper()
             return
+        options = self.options_for(symbol)
         with latency.Timer("rest_check", auto.mode):
-            note = self.rester.update(symbol, quotes, self.fee_rates(symbol).get("Kalshi"), self.options_for(symbol), quantity, live,
-                                      self.rest_blocked(symbol, live, quantity))
+            kalshi_depth = self.depth(symbol, DEPTH_LEVELS).get("Kalshi") if options.rest_min_depth else None
+            note = self.rester.update(symbol, quotes, self.fee_rates(symbol).get("Kalshi"), options, quantity, live,
+                                      self.rest_blocked(symbol, live, quantity), kalshi_depth=kalshi_depth)
         activity = auto.note(symbol)
         if note and activity.note != note:
             activity.note, activity.last_at = note, auto_trader.now()

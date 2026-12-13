@@ -87,3 +87,33 @@ def test_only_changes_are_kept_and_a_capture_starts_with_the_books_as_they_stood
     _, snapshots = tape.take()
     assert [s[2].obj["bids"][0][0] for s in snapshots] == [0.40, 0.41]
     assert snapshots[0][1].timestamp() == pytest.approx(tape.clock_.now - book_tape.BEFORE_SECONDS)
+
+
+def test_whole_games_books_are_kept_on_every_change_with_what_each_market_is() -> None:
+    from trading import book_history
+    clock = [1_000.0]
+    history = book_history.History(enabled=lambda: True, clock=lambda: clock[0])
+    history._thread = object()  # no writer thread in a test
+    market = {"kalshi_ticker": "KXNFLGAME-26DEC13HOUWAS-HOU", "symbol": "Texans win", "polymarket_market": "nfl-hou-was",
+              "polymarket_is_yes": True, "group": "KXNFLGAME-26DEC13HOUWAS", "kind": "Winner", "title": "HOU at WAS", "start": None}
+    depth = {"Kalshi": {"bids": [(0.5, 10.0)], "asks": [(0.52, 4.0)]}, "Polymarket": {"bids": [(0.49, 3.0)], "asks": []}}
+    history.record(market, depth)
+    history.record(market, {k: dict(v) for k, v in depth.items()})  # the same books again: nothing
+    history.record(market, depth | {"Kalshi": {"bids": [(0.5, 9.0)], "asks": [(0.52, 4.0)]}})  # a best size, at once: not yet
+    history.record(market, depth | {"Kalshi": {"bids": [(0.51, 1.0)], "asks": [(0.52, 4.0)]}})  # a best price: at once
+    clock[0] += 0.3
+    history.record(market, depth | {"Kalshi": {"bids": [(0.51, 2.0)], "asks": [(0.52, 4.0)]}})  # a size, 0.3 s on: kept
+    deeper = {"Kalshi": {"bids": [(0.51, 2.0), (0.49, 5.0)], "asks": [(0.52, 4.0)]}}
+    clock[0] += 0.3
+    history.record(market, depth | deeper)  # only deeper down, 0.3 s on: not yet
+    clock[0] += 1.0
+    history.record(market, depth | deeper)  # a second on: kept
+    markets, books = history.take()
+    assert markets == [market] and len(books) == 4  # described once, a row per change kept
+    assert books[0][0] == market["kalshi_ticker"] and books[0][2].obj == {"bids": [[0.5, 10.0]], "asks": [[0.52, 4.0]]}
+    assert books[1][2].obj["bids"] == [[0.51, 1.0]] and books[1][3].obj == {"bids": [[0.49, 3.0]], "asks": []}
+    assert books[2][2].obj["bids"] == [[0.51, 2.0]] and books[3][2].obj["bids"] == [[0.51, 2.0], [0.49, 5.0]]
+    off = book_history.History(enabled=lambda: False)
+    off.record(market, depth)
+    assert off.take() == ([], [])
+

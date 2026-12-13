@@ -1,0 +1,207 @@
+import { DatePipe, DecimalPipe } from '@angular/common';
+import { Component, computed, DestroyRef, inject, signal } from '@angular/core';
+import { TimeZonePipe } from '../shared/time-zone.pipe';
+
+/** A recording (trading/trading/recorder.py): a game's winner markets, or a Bitcoin group's markets one after another. */
+export interface Recording {
+  id: number;
+  kind: 'game' | 'btc';
+  kalshi_id: string | null;
+  polymarket_id: string | null;
+  label: string | null;
+  start_at: string | null;
+  created_at: string;
+  stopped_at: string | null;
+  ended_at: string | null;
+  /** "recording", "starts <time>", "not found yet", "waiting for its next market", "done" or "stopped". */
+  status: string;
+  rows: number;
+  last_at: string | null;
+  markets: string[];
+}
+
+/** An event the tab offers to record: a game starting in the next 2 days (or under way), or a Bitcoin group. */
+export interface UpcomingEvent {
+  kind: 'game' | 'btc';
+  group: string;
+  group_name: string;
+  kalshi: string;
+  polymarket: string | null;
+  title: string;
+  start: string | null;
+  recording: { id: number; status: string } | null;
+}
+
+export interface RecorderState {
+  recordings: Recording[];
+  upcoming: UpcomingEvent[];
+}
+
+const REFRESH_MS = 10_000;
+const URL = '/api/predictions/trading/recordings';
+
+/** "starts 2026-12-14T18:00:00+00:00" → "starts Dec 14, 12:00 PM" (local time); other statuses as they are. */
+export function statusText(status: string): string {
+  const m = /^starts (.+)$/.exec(status);
+  if (!m) {
+    return status;
+  }
+  const when = new Date(m[1]);
+  return isNaN(when.getTime()) ? status
+    : `starts ${when.toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' })}`;
+}
+
+/**
+ * The recorder tab: order books saved for backtesting (book_history). Lists the games coming up in the next
+ * 2 days (and under way) by instrument group, and Bitcoin's groups, each with a Record button; and the
+ * recordings, with what each is doing and a Stop button.
+ */
+@Component({
+  selector: 'app-recorder-view',
+  imports: [DatePipe, DecimalPipe, TimeZonePipe],
+  template: `
+    <div class="recorder">
+      @if (error()) {
+        <p class="error" role="alert">{{ error() }}</p>
+      }
+      <section aria-labelledby="recordings-title">
+        <h3 id="recordings-title">Recordings</h3>
+        @if (recordings().length) {
+          <table class="list">
+            <thead><tr><th scope="col">What</th><th scope="col">Status</th><th scope="col">Markets now</th><th scope="col">Rows saved</th><th scope="col">Last saved</th><th scope="col"></th></tr></thead>
+            <tbody>
+              @for (r of recordings(); track r.id) {
+                <tr [class.finished]="!!(r.stopped_at || r.ended_at)">
+                  <td>{{ r.label || r.kalshi_id || r.polymarket_id }}</td>
+                  <td [class.on]="r.status === 'recording'">{{ status(r.status) }}</td>
+                  <td [title]="r.markets.join(', ')">{{ r.markets.length }}</td>
+                  <td>{{ r.rows | number }}</td>
+                  <td>{{ r.last_at ? (r.last_at | date: 'MMM d, h:mm:ss a') + ' ' + (r.last_at | timeZone) : '–' }}</td>
+                  <td>
+                    @if (!r.stopped_at && !r.ended_at) {
+                      <button type="button" class="stop" [disabled]="busy()" (click)="stop(r)" [attr.aria-label]="'Stop recording ' + (r.label || r.kalshi_id)">Stop</button>
+                    }
+                  </td>
+                </tr>
+              }
+            </tbody>
+          </table>
+        } @else {
+          <p class="muted">Nothing recorded yet: pick an event below.</p>
+        }
+      </section>
+
+      <section aria-labelledby="upcoming-title">
+        <h3 id="upcoming-title">Events in the next 2 days</h3>
+        <p class="muted">A game's winner markets (and the draw, in soccer) are recorded on both platforms from its start until it's over;
+          a Bitcoin group, each of its markets as it opens, until stopped. Only changes are saved: each best price at once, sizes at most
+          4 times a second, deeper levels once a second.</p>
+        @for (g of grouped(); track g.group) {
+          <h4>{{ g.name }}</h4>
+          <table class="list">
+            <tbody>
+              @for (e of g.events; track e.kind + e.kalshi) {
+                <tr>
+                  <td>{{ e.title }}</td>
+                  <td class="when">{{ e.start ? (e.start | date: 'EEE MMM d, h:mm a') + ' ' + (e.start | timeZone) : '' }}</td>
+                  <td class="act">
+                    @if (e.recording) {
+                      <span class="on">{{ status(e.recording.status) }}</span>
+                      <button type="button" class="stop" [disabled]="busy()" (click)="stopId(e.recording.id)" [attr.aria-label]="'Stop recording ' + e.title">Stop</button>
+                    } @else {
+                      <button type="button" class="record" [disabled]="busy()" (click)="record(e)" [attr.aria-label]="'Record ' + e.title">Record</button>
+                    }
+                  </td>
+                </tr>
+              }
+            </tbody>
+          </table>
+        } @empty {
+          <p class="muted">{{ loaded() ? 'No events listed in the next 2 days.' : 'Loading…' }}</p>
+        }
+      </section>
+    </div>
+  `,
+  styles: `
+    .recorder { display: grid; gap: 1.2rem; padding: 0.5rem 0; }
+    h3 { margin: 0 0 0.4rem; font-size: 0.95rem; }
+    h4 { margin: 0.8rem 0 0.2rem; font-size: 0.82rem; color: var(--muted); }
+    table.list { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
+    table.list th, table.list td { padding: 0.25rem 0.5rem; text-align: left; border-bottom: 1px solid var(--outline); }
+    table.list td.when { white-space: nowrap; color: var(--muted); width: 12rem; }
+    table.list td.act { white-space: nowrap; width: 14rem; text-align: right; }
+    tr.finished td { color: var(--muted); }
+    .on { color: var(--accent); font-weight: 600; margin-right: 0.5rem; }
+    .muted { color: var(--muted); font-size: 0.78rem; margin: 0.2rem 0; }
+    .error { color: var(--warn); }
+    button.record, button.stop { font: inherit; font-size: 0.75rem; padding: 0.15rem 0.6rem; cursor: pointer; }
+  `,
+})
+export class RecorderView {
+  protected readonly state = signal<RecorderState | null>(null);
+  protected readonly loaded = computed(() => this.state() !== null);
+  protected readonly busy = signal(false);
+  protected readonly error = signal('');
+  protected readonly recordings = computed(() => this.state()?.recordings ?? []);
+  /** The upcoming events by instrument group, in the server's order. */
+  protected readonly grouped = computed(() => {
+    const groups: { group: string; name: string; events: UpcomingEvent[] }[] = [];
+    for (const e of this.state()?.upcoming ?? []) {
+      let g = groups.find((x) => x.group === e.group);
+      if (!g) {
+        g = { group: e.group, name: e.group_name, events: [] };
+        groups.push(g);
+      }
+      g.events.push(e);
+    }
+    return groups;
+  });
+  protected readonly status = statusText;
+
+  constructor() {
+    void this.load();
+    const timer = setInterval(() => void this.load(), REFRESH_MS);
+    inject(DestroyRef).onDestroy(() => clearInterval(timer));
+  }
+
+  protected async load(): Promise<void> {
+    try {
+      const response = await fetch(URL);
+      if (response.ok) {
+        this.state.set(await response.json());
+      }
+    } catch {
+      // the next refresh tries again
+    }
+  }
+
+  protected record(e: UpcomingEvent): Promise<void> {
+    return this.send(URL, { kind: e.kind, kalshi: e.kalshi, polymarket: e.polymarket });
+  }
+
+  protected stop(r: Recording): Promise<void> {
+    return this.stopId(r.id);
+  }
+
+  protected stopId(id: number): Promise<void> {
+    return this.send(`${URL}/${id}/stop`, null);
+  }
+
+  private async send(url: string, body: unknown): Promise<void> {
+    this.busy.set(true);
+    this.error.set('');
+    try {
+      const response = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: body == null ? undefined : JSON.stringify(body) });
+      const json = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        this.error.set(typeof json.detail === 'string' ? json.detail : `Couldn't do that (HTTP ${response.status})`);
+        return;
+      }
+      this.state.set(json);
+    } catch {
+      this.error.set("Couldn't reach the server");
+    } finally {
+      this.busy.set(false);
+    }
+  }
+}

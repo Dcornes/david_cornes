@@ -139,6 +139,8 @@ export interface TradingOptions {
    * edge_cents). Kept with the auto trader's settings: the trading page adds them here for the settings tab. */
   quantity?: number | null;
   edge_cents?: number | null;
+  /** Resting: the least Kalshi depth to hedge on, times the quantity, from its best price to the hedge's worst (null: off). */
+  rest_min_depth?: number | null;
   /** Each sports group's kinds of market, [key, name], for the dropdown on its name (sent by the server). */
   market_types?: Record<string, [string, string][]>;
 }

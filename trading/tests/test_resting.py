@@ -579,3 +579,44 @@ def test_reading_a_polymarket_order() -> None:
     client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
     assert asyncio.run(live_orders.polymarket_order(client, pm_signer(), "pm-7")) == {
         "order_id": "pm-7", "state": "ORDER_STATE_PARTIALLY_FILLED", "filled": 1.5, "left": 0.5}
+
+
+def test_thin_kalshi_depth_up_to_the_hedges_worst_price_pulls_at_once_and_waits_before_resting_again() -> None:
+    calls = Calls()
+    ended: list = []
+    rester = resting.Rester(calls.placed.append, calls.cancelled.append, lambda *a: None, calls.stops.append, ended.append)
+    o = options(rest_min_depth=2.0, worst_hedge_cents=2.0, min_rest_ms=1000)
+    # a sell is hedged buying Kalshi's asks: 0.51 best, so up to 0.53 counts (0.54 is past the worst hedge)
+    deep = {"bids": [(0.50, 10.0)], "asks": [(0.51, 3.0), (0.53, 4.0), (0.54, 50.0)]}
+    assert resting.depth_within(deep, "sell", 0.53) == 7.0 and resting.depth_within(deep, "buy", 0.48) == 10.0
+    rester.update("X", books(), RATE, o, 3, False, now=0.0, kalshi_depth=deep)
+    assert {q.action for q in calls.placed} == {"buy", "sell"}  # 7 and 10 on Kalshi, 6 needed
+    thin = {"bids": [(0.50, 10.0)], "asks": [(0.51, 3.0), (0.54, 50.0)]}
+    note = rester.update("X", books(), RATE, o, 3, False, now=0.1, kalshi_depth=thin)
+    assert [q.action for q in calls.cancelled] == ["sell"] and "thin Kalshi depth: 3 to hedge on up to 0.53, under 6" in note
+    assert ended[-1].why.startswith("thin Kalshi depth")  # logged with its reason
+    rester.update("X", books(), RATE, o, 3, False, now=0.5, kalshi_depth=deep)
+    assert ("X", "sell") not in rester.quotes  # back, but not for long enough yet
+    rester.update("X", books(), RATE, o, 3, False, now=1.2, kalshi_depth=deep)
+    assert rester.quotes[("X", "sell")].state == "resting"
+    rester.update("X", books(), RATE, options(min_rest_ms=1000), 3, False, now=1.3, kalshi_depth=thin)  # off: not checked
+    assert rester.quotes[("X", "sell")].state == "resting"
+
+
+def test_each_done_resting_order_gets_a_log_row_with_why_it_ended() -> None:
+    from trading import rest_log
+    log = rest_log.RestLog(enabled=lambda: True, clock=lambda: 1_000.5)
+    log._thread = object()  # no writer thread in a test
+    quote = resting.Quote("X", "sell", 0.55, 3, 0.51, True, order_id="pm-1", placed_wall=1_000.0)
+    quote.why = "Kalshi moved: 0.55 no longer clears the edge (now 0.57)"
+    log.ended(quote)
+    filled = resting.Quote("X", "buy", 0.46, 3, 0.50, False, filled=3, placed_wall=999.0)
+    filled.why = "moving to 0.47"
+    log.ended(filled)
+    rows = log.take()
+    assert [r[11:] for r in rows] == [("cancelled", "kalshi_moved", quote.why), ("filled", None, None)]
+    assert rows[0][10] == 500 and rows[1][10] == 1500  # rested, ms
+    assert [rest_log.kind_of(w) for w in ("moving to 0.47", "thin Kalshi depth: 1", "fast market: Kalshi moved 6¢",
+                                          "refused: no", "the auto trader stopped", "Polymarket's bid 3.0¢, below the lowest 5¢",
+                                          "something new")] == \
+        ["moving", "thin_depth", "fast_market", "refused", "trader_stopped", "price_range", "other"]

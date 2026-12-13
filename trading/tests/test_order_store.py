@@ -217,7 +217,7 @@ def test_the_settings_tab_sets_checks_and_saves_its_options(monkeypatch) -> None
                        "min_bid_cents": None, "max_ask_cents": None,
                        "skip_mid_from_cents": None, "skip_mid_to_cents": None,
                        "skip_mid2_from_cents": None, "skip_mid2_to_cents": None, "off_types": {},
-                       "quantity": None, "edge_cents": None}
+                       "quantity": None, "edge_cents": None, "rest_min_depth": None}
     assert saved == [auto_trader.Options(True, 400, 1.0)] and live_orders.cushion() == 0.01
     body["market_hedge"] = True
     assert client.put("/api/predictions/trading/options", json=body).json()["options"]["market_hedge"] is True

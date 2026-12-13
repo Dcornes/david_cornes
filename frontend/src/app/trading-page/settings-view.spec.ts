@@ -50,7 +50,7 @@ describe('SettingsView', () => {
       order_type: 'ioc', rest_edge_cents: 3, worst_hedge_cents: 2, unhedged_cap: 0, rest_markets: 3, min_rest_ms: 2000, settle_stop_seconds: 60, market_hedge: false, market_hedge_cents: null,
       instrument_groups: null, rest_hold_cents: null, hedge_step_cents: 2, group_options: {},
       min_bid_cents: null, max_ask_cents: null, skip_mid_from_cents: null, skip_mid_to_cents: null,
-      skip_mid2_from_cents: null, skip_mid2_to_cents: null, off_types: {}, quantity: null, edge_cents: null });
+      skip_mid2_from_cents: null, skip_mid2_to_cents: null, off_types: {}, quantity: null, edge_cents: null, rest_min_depth: null });
     expect(emitted).toEqual([state]);
   });
 
@@ -251,5 +251,25 @@ describe('SettingsView', () => {
     expect(sent.quantity).toBe(5);
     expect(sent.edge_cents).toBe(2);
     expect(sent.group_options).toEqual({ football: { quantity: 1, edge_cents: 4 } });
+  });
+
+  it('sets the least Kalshi depth for resting orders, for all groups and a group of its own', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({ orders: [], fills: [] }) });
+    vi.stubGlobal('fetch', fetchMock);
+    const fixture = render({ ...options, order_type: 'rest' });
+    const el = fixture.nativeElement as HTMLElement;
+    expect(el.textContent).toContain('Off: an order only needs its quantity');
+    const all = el.querySelector('#s-depth') as HTMLInputElement;
+    all.value = '2';
+    all.dispatchEvent(new Event('input'));
+    const btc = el.querySelector('input[aria-label="Least Kalshi depth, BTC 15m"]') as HTMLInputElement;
+    btc.value = 'off';
+    btc.dispatchEvent(new Event('input'));
+    fixture.detectChanges();
+    expect(el.textContent).toContain('less than 2× its quantity');
+    await submit(fixture);
+    const sent = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(sent.rest_min_depth).toBe(2);
+    expect(sent.group_options).toEqual({ btc_15m: { rest_min_depth: null } });
   });
 });

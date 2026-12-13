@@ -77,6 +77,7 @@ class Quote:
     why: str | None = None  # why it was pulled
     is_yes: bool = True  # Polymarket's market is the shown team's YES (else its prices are 1 − ours)
     gap_since: float | None = None  # Kalshi's depth to hedge on has been missing since (monotonic)
+    placed_wall: float = field(default_factory=time.time)  # when it was placed (epoch seconds), for its log row
     checked: bool = False  # its fills were read from Polymarket's REST API (the order stream was down): later executions are ignored
 
     def left(self) -> float:
@@ -135,6 +136,17 @@ def hedge_limit(quote: Quote, worst_cents: float, hold_cents: float | None = Non
     return round(min(0.99, max(0.01, limit)), 2)
 
 
+def depth_within(levels: dict | None, action: str, limit: float) -> float | None:
+    """Contracts on Kalshi a resting order's hedge could take up to its worst price `limit`: for a
+    Polymarket sell (hedged by buying on Kalshi) the asks at or below it, for a buy the bids at or
+    above it. `levels`: Kalshi's {"bids": [(price, size)], "asks": [...]}; None: not known."""
+    if not levels:
+        return None
+    if action == "sell":
+        return round(sum(size for price, size in levels.get("asks", []) if price <= limit + 1e-9), 6)
+    return round(sum(size for price, size in levels.get("bids", []) if price >= limit - 1e-9), 6)
+
+
 def worse(quote: Quote, wanted: float) -> bool:
     """Whether its price no longer clears the edge: a buy above the price wanted now, a sell below."""
     return quote.price > wanted + 1e-9 if quote.action == "buy" else quote.price < wanted - 1e-9
@@ -149,8 +161,10 @@ class Rester:
     - stop(reason): stop the auto trader (which calls pull_all)."""
 
     def __init__(self, place: Callable[[Quote], None], cancel: Callable[[Quote], None],
-                 filled: Callable[[Quote, float, float], None], stop: Callable[[str], None]) -> None:
-        self.place, self.cancel, self.on_fill, self.stop = place, cancel, filled, stop
+                 filled: Callable[[Quote, float, float], None], stop: Callable[[str], None],
+                 ended: Callable[[Quote], None] | None = None) -> None:
+        self.place, self.cancel, self.on_fill, self.stop, self.ended = place, cancel, filled, stop, ended
+        self.thin: dict[tuple[str, str], float] = {}  # (symbol, action) -> when Kalshi's depth was last too thin (monotonic)
         self.quotes: dict[tuple[str, str], Quote] = {}  # (symbol, action) -> its order not done yet
         self.by_order: dict[str, Quote] = {}  # Polymarket order id -> its quote (done ones too, for late fills)
         self.early: dict[str, list[dict]] = {}  # executions of orders whose placing isn't answered yet
@@ -165,9 +179,10 @@ class Rester:
     # --- deciding, on every price change ---
 
     def update(self, symbol: str, quotes: dict, kalshi_rate: float | None, options, quantity: float, live: bool,
-               blocked: str | None = None, now: float | None = None) -> str | None:
+               blocked: str | None = None, now: float | None = None, kalshi_depth: dict | None = None) -> str | None:
         """Keep the market's resting orders fair for these prices (see the module's docstring).
-        `blocked`: why it can't have resting orders now (pulls them), or None. Returns what it's doing."""
+        `blocked`: why it can't have resting orders now (pulls them), or None. `kalshi_depth`: Kalshi's
+        levels, for the least depth (options.rest_min_depth). Returns what it's doing."""
         now = time.monotonic() if now is None else now
         why = blocked or self.stopped.get(symbol)
         notes = []
@@ -176,6 +191,8 @@ class Rester:
             if quote is not None and quote.live != live:
                 why = why or "switched between paper and live"
             wanted, against = (None, why) if why else quote_price(action, quotes, kalshi_rate, options.rest_edge_cents / 100, quantity)
+            if wanted is not None:
+                wanted, against = self._depth_check(symbol, action, wanted, against, options, quantity, now, kalshi_depth, quote)
             if quote is not None and not why and wanted is None and str(against).startswith(DEPTH_GAPS):
                 quote.gap_since = now if quote.gap_since is None else quote.gap_since
                 if now - quote.gap_since < DEPTH_GRACE_SECONDS and quote.state in ("placing", "resting"):
@@ -198,6 +215,33 @@ class Rester:
             notes.append(self._place(symbol, action, wanted, against, quantity, live, now))
         self.notes[symbol] = "; ".join(notes)
         return self.notes[symbol]
+
+    def _depth_check(self, symbol: str, action: str, wanted: float, against: float, options, quantity: float,
+                     now: float, kalshi_depth: dict | None, quote: Quote | None) -> tuple[float | None, float | str]:
+        """The least Kalshi depth (options.rest_min_depth, times the quantity): (None, why) if there's
+        less than that on Kalshi from its best price to the hedge's worst (the Kalshi price, worse by
+        the worst hedge and the hold), which pulls a resting order at once; and after that, no new
+        order until it has stayed enough for min_rest_ms, so a book around the line doesn't place
+        and pull over and over. Otherwise (wanted, against) as they were."""
+        times = getattr(options, "rest_min_depth", None)
+        if not times:
+            return wanted, against
+        need = round(times * quantity, 6)
+        worst = (options.worst_hedge_cents + (getattr(options, "rest_hold_cents", None) or 0)) / 100
+        limit = round(against + worst if action == "sell" else against - worst, 2)
+        depth = depth_within(kalshi_depth, action, limit)
+        key = (symbol, action)
+        if depth is not None and depth < need - 1e-9:
+            self.thin[key] = now
+            return None, f"thin Kalshi depth: {depth:g} to hedge on up to {limit:.2f}, under {need:g}"
+        since = self.thin.get(key)
+        if since is not None:
+            if now - since < options.min_rest_ms / 1000:
+                if quote is None:
+                    return None, f"thin Kalshi depth a moment ago: waiting {options.min_rest_ms / 1000:g} s"
+            else:
+                del self.thin[key]
+        return wanted, against
 
     def _keep(self, quote: Quote, wanted: float | None, against, min_rest: float, now: float, hold: float = 0.0) -> str:
         """Keep, move or pull a quote not done yet. `hold` (dollars): leave it be while Kalshi is
@@ -278,6 +322,11 @@ class Rester:
         quote.state = "done"
         if self.quotes.get((quote.symbol, quote.action)) is quote:
             del self.quotes[(quote.symbol, quote.action)]
+        if self.ended is not None:
+            try:
+                self.ended(quote)  # its log row (trading/rest_log.py)
+            except Exception:
+                log.exception("Couldn't log a resting order")
 
     # --- answers from Polymarket (live) ---
 
@@ -291,8 +340,9 @@ class Rester:
             if quote.state == "resting" and quote.cancel_wanted:
                 self._pull(quote, quote.cancel_wanted)
             return
-        self._done(quote)
         message = result.get("message") or "no answer"
+        quote.why = f"refused: {message}" if result.get("status") == "refused" else f"no clear answer placing: {message}"
+        self._done(quote)
         if result.get("status") == "refused":
             if "POST_ONLY" in message or "would cross" in message.lower():  # the book moved to it first: next time
                 self.notes[quote.symbol] = f"{quote.action} at {quote.price:.2f}: would have taken, not placed"

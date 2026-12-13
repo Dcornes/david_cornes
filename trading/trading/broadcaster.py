@@ -20,6 +20,7 @@ price feeds are in trading/price_feeds.py, the routes in trading/routes.py.
 
 import asyncio
 import logging
+import math
 import os
 import time
 from datetime import datetime, timezone
@@ -30,7 +31,7 @@ from prediction_markets import compare, extras, kalshi
 
 from app.streaming import price_changed, QuoteBroadcaster, sse
 
-from trading import auto_trader, book_tape, game_scores, latency, paper_trading, resting, trade_volume
+from trading import auto_trader, book_history, book_tape, game_scores, latency, paper_trading, recorder, rest_log, resting, trade_volume
 from trading.auto_execution import AutoExecution
 from trading.common import describe, GAMES, PLATFORMS, SEARCH_RETRY_SECONDS
 from trading.listings import Listings
@@ -48,6 +49,7 @@ DOWN_SECONDS = 5  # a platform whose prices have been down this long has every w
 # FROZEN_OTHER_UPDATES times is taken as halted, though still connected (Polymarket US froze every book
 # at once on 2026-12-10 and kept its websocket open). FROZEN_CHECK_SECONDS: how often that's checked.
 FROZEN_SECONDS = 120
+HISTORY_REFRESH_SECONDS = 5  # how often the recordings' markets are worked out again (a game's start)
 FROZEN_OTHER_UPDATES = 20
 FROZEN_CHECK_SECONDS = 10
 PUBLISH_SOON_SECONDS = 0.5  # resting orders' changes reach the screens at most this often
@@ -122,7 +124,9 @@ class GameBroadcaster(Listings, RestingOrders, AutoExecution, OrderFlow, QuoteBr
         self._delayed: set[asyncio.Task] = set()
         self._tick: float | None = None  # when the price being published arrived (perf_counter)
         # The auto trader's resting orders on Polymarket, hedged on Kalshi (the settings tab's order type; trading/resting.py)
-        self.rester = resting.Rester(self.rest_place, self.rest_cancel, self.rest_filled, self.rest_stop)
+        self._history_at = -math.inf  # when they were last worked out (monotonic)
+        self.rester = resting.Rester(self.rest_place, self.rest_cancel, self.rest_filled, self.rest_stop,
+                                     rest_log.LOG.ended)  # each done order's row in resting_order_log
         self.auto.on_stop = lambda: self.rester.pull_all("the auto trader stopped")
         self.order_stream_up = False  # Polymarket US's private websocket (its order updates) is connected
         self._resting: set[asyncio.Task] = set()  # resting orders' placings, cancels and hedges under way
@@ -152,15 +156,46 @@ class GameBroadcaster(Listings, RestingOrders, AutoExecution, OrderFlow, QuoteBr
             latency.freeze_if_due()
 
     def tape(self, symbol: str) -> None:
-        """Keep the books of a market the auto trader trades (or with open orders) for the book tape
-        (trading/book_tape.py), after the price's trading is done."""
+        """Keep a market's books, after the price's trading is done: for the book tape (trading/book_tape.py)
+        if the auto trader trades it (or it has open orders), and for whole games' history
+        (trading/book_history.py) if it's one of the markets kept there."""
         tape = book_tape.TAPE
-        if tape.broken or not (symbol in self.auto.selected or self.paper.has_open(symbol) or symbol in tape.capturing):
+        taped = not tape.broken and (symbol in self.auto.selected or self.paper.has_open(symbol) or symbol in tape.capturing)
+        market = self.history_market(symbol)
+        if not (taped or market):
             return
         try:
-            tape.record(symbol, self.depth(symbol, book_tape.BOOK_LEVELS))
+            depth = self.depth(symbol, book_tape.BOOK_LEVELS)
+            if taped:
+                tape.record(symbol, depth)
+            if market:
+                book_history.HISTORY.record(market, depth)
         except Exception:
-            log.exception("Couldn't keep %s's books for the book tape", symbol)
+            log.exception("Couldn't keep %s's books", symbol)
+
+    def watch_history(self) -> None:
+        """Work out what the recorder tab's recordings record now (trading/recorder.py), and stream
+        those of their markets that wouldn't stream otherwise (a game's other team, soccer's,
+        Bitcoin's). Called when the auto trader's markets are picked again (every minute, and as each
+        15-minute market opens) and when a recording is added or stopped."""
+        rec = recorder.RECORDER
+        if book_history.HISTORY.broken or not book_history.HISTORY.enabled():
+            return
+        rec.refresh(self)
+        self._history_at = time.monotonic()
+        for pair in rec.to_stream:
+            if pair.symbol not in self.extras:
+                self.watch(pair)
+
+    def history_market(self, symbol: str) -> dict | None:
+        """What a market is, if a recording on the recorder tab is saving its books (trading/book_history.py)."""
+        rec = recorder.RECORDER
+        if book_history.HISTORY.broken or not rec.recordings:
+            return None
+        if time.monotonic() - self._history_at > HISTORY_REFRESH_SECONDS:
+            self._history_at = time.monotonic()
+            rec.refresh(self)  # a game's start, or the end of it, between the minute's picks
+        return rec.markets.get(symbol)
 
     def depth(self, symbol: str, count: int) -> dict[str, dict[str, list]]:
         """Each platform's best `count` bids and asks for a contract: from its live order book, or
