@@ -11,7 +11,7 @@ import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from trading import auto_trader, broadcaster as bc, common, kalshi_hedge, latency, live_orders, order_store, paper_trading
+from trading import auto_trader, book_tape, broadcaster as bc, common, kalshi_hedge, latency, live_orders, order_store, paper_trading
 from trading.broadcaster import paper_trader
 from trading.common import PLATFORMS
 
@@ -471,6 +471,20 @@ async def cancel_kalshi_hedge(trade_id: str) -> dict:
         if (more := kalshi_hedge.hedged_quantity(fill) - had) > 1e-9:
             bc.broadcaster.rester.hand_hedged(fill["symbol"], more)
         return saved(fill, in_memory) | {"order": order}
+
+
+@router.get("/trading/fills/{trade_id}/books")
+async def trade_books(trade_id: str) -> dict:
+    """A trade's order books as the book tape saved them (trading/book_tape.py): both platforms'
+    best levels on every change from a second before it until its Kalshi hedge was answered."""
+    paper_trader()
+    try:
+        found = await asyncio.to_thread(book_tape.load, trade_id)
+    except Exception as error:
+        raise HTTPException(503, f"Couldn't read the book tape ({error.__class__.__name__})") from error
+    if found is None:
+        raise HTTPException(404, "No books saved for this trade")
+    return found
 
 
 @router.get("/trading/fills/exchanges")

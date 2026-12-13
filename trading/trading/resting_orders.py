@@ -11,7 +11,7 @@ from prediction_markets import extras
 
 from app import rate_limits
 
-from trading import auto_trader, common, latency, live_orders, order_sender, order_store, paper_trading, polymarket_us, resting
+from trading import auto_trader, book_tape, common, latency, live_orders, order_sender, order_store, paper_trading, polymarket_us, resting
 from trading.common import PLATFORMS, describe
 
 log = logging.getLogger(__name__)
@@ -204,9 +204,12 @@ class RestingOrders:
             order_store.save([order], [fill], self.instruments())
         except Exception:
             log.exception("Couldn't record a resting order's fill on %s", symbol)
+        # its books from a second before the Polymarket fill, until the Kalshi hedge is answered
+        book_tape.TAPE.start((fill or {}).get("trade_id"), symbol, quote.live)
         if quote.live:
             self._rest_task(self._rest_hedged(quote, shares, fill, sending))
         else:
+            book_tape.TAPE.end_soon((fill or {}).get("trade_id"))
             self.rester.hedged(quote, shares, hedged, self.options.unhedged_cap,
                                None if hedged else f"Kalshi's best price was past {limit:.2f}")
             if fill:
@@ -221,6 +224,7 @@ class RestingOrders:
             log.error("Hedging a resting order's fill on %s failed", quote.symbol, exc_info=error)
             result = live_orders.failed(f"{error.__class__.__name__}: {error}", status="unknown")
         log.info("Hedge of %g %s on Kalshi: %s %g", shares, quote.symbol, result.get("status"), result.get("quantity") or 0)
+        book_tape.TAPE.end((fill or {}).get("trade_id"))
         if fill:
             fill["legs"][0].update(result)
             order_store.save([], [fill], self.instruments())

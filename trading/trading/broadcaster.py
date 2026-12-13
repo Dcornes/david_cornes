@@ -30,7 +30,7 @@ from prediction_markets import compare, extras, kalshi
 
 from app.streaming import price_changed, QuoteBroadcaster, sse
 
-from trading import auto_trader, game_scores, latency, paper_trading, resting, trade_volume
+from trading import auto_trader, book_tape, game_scores, latency, paper_trading, resting, trade_volume
 from trading.auto_execution import AutoExecution
 from trading.common import describe, GAMES, PLATFORMS, SEARCH_RETRY_SECONDS
 from trading.listings import Listings
@@ -145,8 +145,20 @@ class GameBroadcaster(Listings, RestingOrders, AutoExecution, OrderFlow, QuoteBr
         finally:
             latency.record("tick", (time.perf_counter() - self._tick) * 1000)
             self._tick = None
+            self.tape(symbol)
             super().publish(snapshot)
             latency.freeze_if_due()
+
+    def tape(self, symbol: str) -> None:
+        """Keep the books of a market the auto trader trades (or with open orders) for the book tape
+        (trading/book_tape.py), after the price's trading is done."""
+        tape = book_tape.TAPE
+        if tape.broken or not (symbol in self.auto.selected or self.paper.has_open(symbol) or symbol in tape.capturing):
+            return
+        try:
+            tape.record(symbol, self.depth(symbol, book_tape.BOOK_LEVELS))
+        except Exception:
+            log.exception("Couldn't keep %s's books for the book tape", symbol)
 
     def depth(self, symbol: str, count: int) -> dict[str, dict[str, list]]:
         """Each platform's best `count` bids and asks for a contract: from its live order book, or

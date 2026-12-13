@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 import httpx
 from prediction_markets import compare, kalshi
 
-from trading import common, kalshi_hedge, latency, live_orders, order_sender, order_store, paper_trading, polymarket_us
+from trading import book_tape, common, kalshi_hedge, latency, live_orders, order_sender, order_store, paper_trading, polymarket_us
 from trading.common import describe, MATCH_DEPTH
 
 log = logging.getLogger(__name__)
@@ -37,6 +37,10 @@ class OrderFlow:
                     task = asyncio.get_running_loop().create_task(self.send_live(fill, sending, instruments))
                     self._sending.add(task)
                     task.add_done_callback(self._sending.discard)
+                # its books from a second before, until its legs are answered (a paper one: once this price is kept)
+                book_tape.TAPE.start(fill.get("trade_id"), symbol, bool(fill.get("live")))
+                if not fill.get("live"):
+                    book_tape.TAPE.end_soon(fill.get("trade_id"))
                 if self._tick is not None:  # the price arrived to its fill made (and its legs queued, if live)
                     latency.record("price_to_send", (time.perf_counter() - self._tick) * 1000, "live" if fill.get("live") else "paper")
             self.save_fills(fills)
@@ -62,6 +66,7 @@ class OrderFlow:
             if any(leg["platform"] == "Kalshi" and leg.get("status") != "not_sent" for leg in fill["legs"]):
                 await self.refresh_balances()  # an order went to Kalshi: its balance has changed
             self.auto_answered(fill)  # after the balance, so a next auto trade is checked against it
+            book_tape.TAPE.end(fill.get("trade_id"))
             self.publish_paper()
 
     def polymarket_balance(self, balance: dict) -> None:
