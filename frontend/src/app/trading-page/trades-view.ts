@@ -5,6 +5,7 @@ import { MarketSnapshot } from '../shared/markets/market-stream';
 import { dayKey, execution, Execution, inDays, presetDays } from './analytics-stats';
 import { asked, filled, hedgeOf, waiting } from './trade-legs';
 import { Expansion } from './expansion';
+import { TradeReplay } from './trade-replay';
 import { markFill, quoteOf } from './trading-stats';
 
 /** A row of the trades table: a fill, or an order that ended with nothing filled. */
@@ -97,7 +98,7 @@ export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], secon
  */
 @Component({
   selector: 'app-trades-view',
-  imports: [DatePipe, DecimalPipe],
+  imports: [DatePipe, DecimalPipe, TradeReplay],
   styleUrl: './sheet.css',
   template: `
     <div class="trades">
@@ -191,7 +192,7 @@ export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], secon
                 <td class="hedge" [class]="'hedge ' + h.state">{{ h.state === 'hedged' ? 'Yes' : h.state === 'unhedged' ? 'No (' + (h.unhedged | number: '1.0-2') + ')' : h.state === 'waiting' ? 'Waiting' : 'Neither filled' }}@if (byHand(e.fill)) {<span class="tag" title="Hedged by hand, recorded here">by hand</span>}</td>
                 <td>{{ wait(e.wait) }}</td>
                 <td [title]="feeSplit(e.fill)">{{ e.fill.fees | number: '1.2-4' }}</td>
-                <td [class]="pnl(e.fill.net_pnl)" [title]="pnlTitle(e.fill)">{{ money(e.fill.net_pnl) }}@if (e.fill.open_marks) {<span class="tag open" [class.unpriced]="unpriced(e.fill)">{{ unpriced(e.fill) ? 'open, no price' : 'open' }}</span>}</td>
+                <td [class]="pnl(e.fill.net_pnl)" [title]="pnlTitle(e.fill)">{{ money(e.fill.net_pnl) }}@if (e.fill.open_marks) {<span class="tag open" [class.unpriced]="unpriced(e.fill)">{{ unpriced(e.fill) ? 'open, no price' : 'open' }}</span>}@if (e.fill.net_pnl < 0 && e.fill.trade_id && !e.fill.settlement) {<button type="button" class="link why" (click)="showReplay(k, e.fill.trade_id)" [attr.aria-label]="'Why ' + e.fill.symbol + ' lost: replay its books'" title="Replay the order books around this trade and see what went wrong">why?</button>}</td>
               </tr>
               @if (open) {
               @for (leg of e.fill.legs; track leg.platform) {
@@ -214,6 +215,16 @@ export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], secon
                   <td>{{ ms(leg.latency_ms ?? null) }}</td>
                   <td>{{ leg.fee == null ? '–' : (leg.fee | number: '1.2-4') }}</td>
                   <td></td>
+                </tr>
+              }
+              @if (e.fill.trade_id && !e.fill.settlement) {
+                <tr class="replay-row">
+                  <td class="toggle-cell"></td>
+                  <td colspan="16" class="left">
+                    <button type="button" class="replay-toggle" [attr.aria-expanded]="replay() === e.fill.trade_id" (click)="toggleReplay(e.fill.trade_id)">{{ replay() === e.fill.trade_id ? 'Hide the books' : 'Replay the books' }}</button>
+                    <span class="muted small">Both platforms' books from 1 s before the fill to 2 s after (trades from Dec 13 on), and what they say went wrong.</span>
+                    @if (replay() === e.fill.trade_id) { <app-trade-replay class="replay" [tradeId]="e.fill.trade_id" /> }
+                  </td>
                 </tr>
               }
               @for (leg of hedgedLegs(e); track leg.platform) {
@@ -407,6 +418,9 @@ export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], secon
     .refresh { padding: 0.2rem 0.8rem; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--text); font: inherit; cursor: pointer; }
     .scroll { overflow: auto; max-height: 75vh; }
     .name { text-align: left; }
+    button.link.why { margin-left: 0.35rem; font-size: var(--text-xs); }
+    tr.replay-row > td { background: var(--bg); font-size: var(--text-sm); white-space: normal; }
+    .replay-row app-trade-replay { margin: 0.5rem 0 0.25rem; }
     .toggle { padding: 0.1rem; border: 0; background: none; color: var(--muted); cursor: pointer; }
     .toggle svg { transition: transform 0.15s; }
     .toggle svg.open { transform: rotate(90deg); }
@@ -434,7 +448,7 @@ export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], secon
     tr.missing th, tr.missing td { color: var(--muted); }
     .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
     button.link { border: 0; background: none; padding: 0; color: var(--accent); text-decoration: underline; cursor: pointer; font-size: inherit; }
-    button.record { margin-left: 0.35rem; font-size: 0.7rem; padding: 0.05rem 0.35rem; }
+    button.record, button.replay-toggle { margin-left: 0.35rem; font-size: 0.7rem; padding: 0.05rem 0.35rem; }
     .hedge-form { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem 0.8rem; margin: 0 0 0.6rem; padding: 0.5rem; border: 1px solid var(--line); border-radius: 4px; }
     .hedge-form h4 { flex-basis: 100%; margin: 0; font-size: 0.8rem; }
     .hedge-form h4 .muted { font-weight: 400; }
@@ -879,6 +893,19 @@ export class TradesView implements OnInit {
 
   protected toggle(key: string): void {
     this.expand.toggle(key);
+  }
+
+  /** The trade whose saved books are on show (one at a time). */
+  protected readonly replay = signal<string | null>(null);
+
+  protected toggleReplay(tradeId: string): void {
+    this.replay.update((open) => (open === tradeId ? null : tradeId));
+  }
+
+  /** Open a trade's row with its books replayed (a losing trade's "why?"). */
+  protected showReplay(key: string, tradeId: string): void {
+    this.expand.open(key);
+    this.replay.set(tradeId);
   }
 
   protected hedge(e: Execution) {

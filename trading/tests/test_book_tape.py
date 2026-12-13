@@ -54,18 +54,19 @@ def test_only_the_books_around_a_trade_are_saved(tape) -> None:
 
 
 def test_memory_keeps_a_few_seconds(tape) -> None:
-    for _ in range(100):
-        tape.record("Bears win", books(0.4))
+    for i in range(100):
+        tape.record("Bears win", books(0.30 + i / 1000))
         tape.clock_.now += 0.5
     assert len(tape.recent["Bears win"]) == int(book_tape.BUFFER_SECONDS / 0.5) + 1
 
 
-def test_a_capture_with_no_hedge_answer_stops_on_its_own(tape) -> None:
+def test_a_capture_ends_two_seconds_after_the_trade_hedged_or_not(tape) -> None:
     tape.start("t2", "Bears win", live=True)
-    tape.clock_.now += book_tape.MAX_SECONDS + 1
+    tape.clock_.now += book_tape.AFTER_SECONDS + 5  # no change of its books for a while
     tape.record("Bears win", books(0.4))
     captures, snapshots = tape.take()
-    assert snapshots == [] and captures[-1][5] == "no hedge answer in time" and tape.capturing == {}
+    assert snapshots == [] and tape.capturing == {}
+    assert captures[-1][4].timestamp() == pytest.approx(1000.0 + book_tape.AFTER_SECONDS)  # ended at its window's end
 
 
 def test_nothing_is_captured_without_a_database_or_a_trade_id(tape) -> None:
@@ -73,3 +74,16 @@ def test_nothing_is_captured_without_a_database_or_a_trade_id(tape) -> None:
     tape.enabled = lambda: False
     tape.start("t3", "Bears win", live=True)
     assert tape.capturing == {} and tape.take() == ([], [])
+
+
+def test_only_changes_are_kept_and_a_capture_starts_with_the_books_as_they_stood(tape) -> None:
+    tape.record("Bears win", books(0.40))
+    tape.clock_.now += 5  # unchanged for 5 s: nothing new to keep
+    tape.record("Bears win", books(0.40))
+    assert len(tape.recent["Bears win"]) == 1
+    tape.start("t4", "Bears win", live=True)
+    tape.record("Bears win", books(0.40))  # the same books again: not saved
+    tape.record("Bears win", books(0.41))
+    _, snapshots = tape.take()
+    assert [s[2].obj["bids"][0][0] for s in snapshots] == [0.40, 0.41]
+    assert snapshots[0][1].timestamp() == pytest.approx(tape.clock_.now - book_tape.BEFORE_SECONDS)

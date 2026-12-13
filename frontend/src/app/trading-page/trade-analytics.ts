@@ -8,6 +8,7 @@ import {
 } from './analytics-stats';
 import { markFill, PricePoint } from './trading-stats';
 import { LegendItem, Trend, XYChart, XYPoint } from './xy-chart';
+import { LossCauses } from './loss-causes';
 import { INSTRUMENT_GROUPS } from './settings-view';
 import { GroupPicker, picked } from './group-picker';
 import { SettingsPerformance } from './settings-performance';
@@ -28,7 +29,7 @@ const SLOW_MS = 1000;
  */
 @Component({
   selector: 'app-trade-analytics',
-  imports: [DatePipe, DecimalPipe, GroupPicker, SettingsPerformance, XYChart],
+  imports: [DatePipe, DecimalPipe, GroupPicker, LossCauses, SettingsPerformance, XYChart],
   template: `
     <div class="analytics">
       <div class="tools">
@@ -164,6 +165,9 @@ const SLOW_MS = 1000;
               </div>
             }
           </div>
+        </section>
+        <section class="card" aria-label="Why trades lost">
+          <app-loss-causes [fills]="periodTraded()" />
         </section>
         <div class="row even">
           <section class="card" aria-label="Net P/L over time">

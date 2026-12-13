@@ -11,7 +11,7 @@ import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from trading import auto_trader, book_tape, broadcaster as bc, common, kalshi_hedge, latency, live_orders, order_store, paper_trading
+from trading import auto_trader, book_review, book_tape, broadcaster as bc, common, kalshi_hedge, latency, live_orders, order_store, paper_trading
 from trading.broadcaster import paper_trader
 from trading.common import PLATFORMS
 
@@ -489,6 +489,51 @@ async def trade_books(trade_id: str) -> dict:
     if found is None:
         raise HTTPException(404, "No books saved for this trade")
     return found
+
+
+@router.get("/trading/fills/{trade_id}/replay")
+async def trade_replay(trade_id: str) -> dict:
+    """A trade replayed from its saved books (trading/book_review.py): both platforms' best bid and
+    ask over the capture, the moments to mark, and what the books say went wrong."""
+    paper_trader()
+    fill, _ = await find_fill(trade_id)
+    try:
+        capture = await asyncio.to_thread(book_review.capture, trade_id)
+        if capture is None:
+            raise HTTPException(404, "No books saved for this trade (the book tape keeps trades from Dec 13 on)")
+        tops = await asyncio.to_thread(book_review.load_tops, trade_id)
+    except HTTPException:
+        raise
+    except Exception as error:
+        raise HTTPException(503, f"Couldn't read the book tape ({error.__class__.__name__})") from error
+    found = book_review.review(fill, capture, tops)
+    return {"capture": capture, "review": found, "series": book_review.series(fill, tops),
+            "events": book_review.events(fill, found)}
+
+
+@router.get("/trading/book-reviews")
+async def book_reviews(days: int = 30) -> dict:
+    """What the books say about every trade the book tape saved in the last `days` days (newest first):
+    each one's review (no chart), for the Analytics tab's "Why trades lost"."""
+    paper_trader()
+    try:
+        captures = await asyncio.to_thread(book_review.captures, days)
+    except Exception as error:
+        raise HTTPException(503, f"Couldn't read the book tape ({error.__class__.__name__})") from error
+    shown = {f.get("trade_id"): f for f in paper_trader().fills if f.get("trade_id")}
+    reviews, missing = [], 0
+    for capture in captures:
+        fill = shown.get(capture["trade_id"]) or await asyncio.to_thread(order_store.load_fill, capture["trade_id"])
+        if fill is None or fill.get("at") is None:
+            missing += 1
+            continue
+        try:
+            reviews.append(await asyncio.to_thread(book_review.REVIEWS.get, fill, capture))
+        except Exception:
+            log.exception("Couldn't review trade %s's books", capture["trade_id"])
+            missing += 1
+    return {"reviews": reviews, "captures": len(captures), "missing": missing,
+            "causes": {k: {"title": t, "why": w, "fix": f} for k, (t, w, f) in book_review.CAUSES.items()}}
 
 
 @router.get("/trading/fills/exchanges")
