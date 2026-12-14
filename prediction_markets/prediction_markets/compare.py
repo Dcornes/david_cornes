@@ -19,6 +19,7 @@ from . import kalshi, polymarket_us
 
 # The leagues games are picked from: Kalshi's series -> Polymarket US's league.
 LEAGUES = {kalshi.NFL_GAMES: "nfl", kalshi.NBA_GAMES: "nba", kalshi.NCAAF_GAMES: "cfb", kalshi.NCAAMB_GAMES: "cbb",
+           kalshi.NCAAWB_GAMES: "wcbb",
            kalshi.NHL_GAMES: "nhl", kalshi.ATP_MATCHES: "atp", kalshi.WTA_MATCHES: "wta"}
 DECIDED_PRICE = 0.95  # a game whose favourite trades this high is all but over; pick another
 MAX_LOOKUPS = 12  # Polymarket US lookups per search, most traded Kalshi games first

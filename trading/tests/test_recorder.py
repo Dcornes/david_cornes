@@ -1,7 +1,7 @@
 """The recorder tab (trading/recorder.py): which markets a recording records and when, and the events offered."""
 
 import dataclasses
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -61,8 +61,53 @@ def test_a_game_records_both_teams_winners_and_soccer_its_three_from_their_start
     assert rec.status[1].startswith("starts 2026-12-14") and rec.status[2] == "recording"
     assert set(rec.markets) == {"CRY-MUN Crystal Palace win", "CRY-MUN Draw"} and rec.markets["CRY-MUN Draw"]["recording_id"] == 2
     src.known_pairs = {k: v for k, v in src.known_pairs.items() if not k.startswith("CRY-MUN")}  # the game's over: gone from the app
+    rec.refresh(src, NOW + timedelta(minutes=1))
+    assert rec.status[2] == "markets gone for now" and rec.recordings[2].ended_at is None  # a blip in the listings, maybe
+    later = NOW + timedelta(minutes=recorder.MISSING_MINUTES)
+    rec.refresh(src, later)
+    assert rec.status[2] == "done" and rec.recordings[2].ended_at == later and rec.markets == {}
+
+
+def test_a_game_long_past_its_start_ends_even_if_its_end_was_missed() -> None:
+    rec = recorder.Recorder(enabled=lambda: False)  # a restart after the game: its markets were never seen this run
+    rec.recordings = {2: recording("game", "KXEPLGAME-26DEC13CRYMUN", id=2)}
+    src = source()
+    src.known_pairs = {k: v for k, v in src.known_pairs.items() if not k.startswith("CRY-MUN")}
     rec.refresh(src, NOW)
-    assert rec.status[2] == "done" and rec.recordings[2].ended_at == NOW and rec.markets == {}
+    assert rec.status[2] == "not found yet"
+    rec.refresh(src, NOW + timedelta(hours=recorder.LONGEST_GAME_HOURS))  # 19:00 start + 6 h, and more
+    assert rec.status[2] == "done"
+
+
+def test_the_ticked_groups_games_are_recorded_from_a_little_before_their_start_once() -> None:
+    rec = recorder.Recorder(enabled=lambda: False)
+    rec.auto = {"football"}
+    src = source()
+    assert rec.due(src, NOW) == []  # Browns at Giants is tomorrow
+    soon = datetime(2026, 12, 14, 17, 50, tzinfo=timezone.utc)  # 10 minutes before
+    assert [e["kalshi"] for e in rec.due(src, soon)] == ["KXNFLGAME-26DEC14CLENYG"]
+    rec.auto = {"football", "soccer"}  # soccer's game is under way (a restart): the rest of it
+    assert {e["kalshi"] for e in rec.due(src, NOW)} == {"KXEPLGAME-26DEC13CRYMUN"}
+    saved = []
+    rec.add = lambda *args, **kw: saved.append((args, kw))
+    rec.add_due(rec.due(src, soon))
+    (args, kw), = saved
+    assert args[:3] == ("game", "KXNFLGAME-26DEC14CLENYG", "nfl-cle-nyg-2026-12-14") and kw == {"label": "Browns at Giants", "auto": True}
+    assert args[3] == datetime(2026, 12, 14, 17, 45, tzinfo=timezone.utc)
+    stopped = recording("game", "KXNFLGAME-26DEC14CLENYG", id=3)
+    stopped.stopped_at = NOW
+    rec.recordings = {3: stopped}  # stopped by hand: not started again
+    assert rec.due(src, soon) == []
+    rec.recordings = {}
+    rec.adding = {("game", "KXNFLGAME-26DEC14CLENYG")}  # being saved now
+    assert rec.due(src, soon) == []
+
+
+def test_only_groups_of_games_can_be_recorded_automatically() -> None:
+    rec = recorder.Recorder(enabled=lambda: False)
+    for group in ("btc_15m", "nope"):
+        with pytest.raises(ValueError):
+            rec.set_auto(group, True)
 
 
 def test_bitcoin_records_its_groups_markets_one_after_another_until_stopped() -> None:
@@ -85,4 +130,4 @@ def test_the_tab_offers_the_next_two_days_events_by_group_with_their_recordings(
         ("football", "KXNFLGAME-26DEC14CLENYG"), ("soccer", "KXEPLGAME-26DEC13CRYMUN"),
         ("btc_hourly", "btc_hourly"), ("btc_15m", "btc_15m")]  # next week's game isn't
     assert events[0]["polymarket"] == "nfl-cle-nyg-2026-12-14" and events[1]["polymarket"] == "epl-cry-mun-2026-12-13"
-    assert events[1]["recording"] == {"id": 7, "status": "recording"} and events[0]["recording"] is None
+    assert events[1]["recording"] == {"id": 7, "status": "recording", "auto": False} and events[0]["recording"] is None

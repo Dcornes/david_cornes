@@ -13,6 +13,8 @@ describe('RecorderView', () => {
       { kind: 'btc', group: 'btc_15m', group_name: 'BTC 15 minute', kalshi: 'btc_15m', polymarket: null,
         title: 'BTC 15 minute: every market, one after another', start: null, recording: { id: 3, status: 'recording' } },
     ],
+    auto: [{ group: 'football', name: 'Football (NFL, college)', on: false }, { group: 'soccer', name: 'Soccer', on: true }],
+    auto_lead_minutes: 15,
   };
 
   afterEach(() => vi.unstubAllGlobals());
@@ -46,6 +48,18 @@ describe('RecorderView', () => {
     (fixture.nativeElement.querySelector('button[aria-label="Stop recording BTC 15 minute"]') as HTMLButtonElement).click();
     await fixture.whenStable();
     expect(fetchMock.mock.calls.at(-1)![0]).toBe('/api/predictions/trading/recordings/3/stop');
+  });
+
+  it('ticks a group of games to record automatically', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve(state) });
+    const fixture = await render(fetchMock);
+    const boxes = [...(fixture.nativeElement as HTMLElement).querySelectorAll<HTMLInputElement>('.auto input')];
+    expect(boxes.map((b) => b.checked)).toEqual([false, true]);
+    boxes[0].click();
+    await fixture.whenStable();
+    const [url, init] = fetchMock.mock.calls.at(-1)!;
+    expect(url).toBe('/api/predictions/trading/recordings/auto');
+    expect(JSON.parse(init.body)).toEqual({ group: 'football', on: true });
   });
 
   it('shows a start in local time', () => {

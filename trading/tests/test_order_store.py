@@ -206,6 +206,7 @@ def test_the_settings_tab_sets_checks_and_saves_its_options(monkeypatch) -> None
     assert live_orders.cushion() == 0.02  # the default
     body = {"paper_delay_on": True, "paper_delay_ms": 400, "cushion_cents": 1}
     options = client.put("/api/predictions/trading/options", json=body).json()["options"]
+    assert options.pop("subgroups") == {g: [list(x) for x in subs] for g, subs in auto_trader.SUBGROUPS.items()}
     assert options.pop("market_types") == {g: [list(t) for t in types] for g, types in auto_trader.MARKET_TYPES.items()}  # the dropdowns' choices
     assert options == {"paper_delay_on": True, "paper_delay_ms": 400, "cushion_cents": 1.0, "cushion_default": 2.0,
                        "fast_move_cents": None, "fast_seconds": 2.0, "max_past_cents": None, "order_type": "ioc",
@@ -217,7 +218,8 @@ def test_the_settings_tab_sets_checks_and_saves_its_options(monkeypatch) -> None
                        "min_bid_cents": None, "max_ask_cents": None,
                        "skip_mid_from_cents": None, "skip_mid_to_cents": None,
                        "skip_mid2_from_cents": None, "skip_mid2_to_cents": None, "off_types": {},
-                       "quantity": None, "edge_cents": None, "rest_min_depth": None}
+                       "quantity": None, "edge_cents": None, "rest_min_depth": None,
+                       "fast_pause_seconds": 0.0, "off_subgroups": []}
     assert saved == [auto_trader.Options(True, 400, 1.0)] and live_orders.cushion() == 0.01
     body["market_hedge"] = True
     assert client.put("/api/predictions/trading/options", json=body).json()["options"]["market_hedge"] is True

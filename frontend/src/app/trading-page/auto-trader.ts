@@ -1,7 +1,7 @@
 import { DatePipe, DecimalPipe } from '@angular/common';
 import { Component, computed, DestroyRef, effect, inject, input, OnInit, output, signal } from '@angular/core';
 import { MarketSnapshot } from '../shared/markets/market-stream';
-import { AutoSettings, AutoState, AutoTally, LiveStatus, PaperFill, PaperLeg, RestingQuote, RestingState, spreadBook, TradingOptions } from '../predictions-page/paper';
+import { AutoSettings, AutoState, RankBy, AutoTally, LiveStatus, PaperFill, PaperLeg, RestingQuote, RestingState, spreadBook, TradingOptions } from '../predictions-page/paper';
 import { BTC, SOCCER } from './market-picker';
 import { Funds } from './spray-table';
 import { breakevenFee, quoteOf } from './trading-stats';
@@ -20,7 +20,46 @@ export interface AutoMarket {
   volume_5m_by?: Record<string, number>;
   /** When its event starts (a game), or when it settles (Bitcoin's markets); ISO time, null if unknown. */
   start?: string | null;
+  /** Cents its mid moved over the last hour (all its moves added up). */
+  volatility?: number;
 }
+
+/** Each instrument group's short name, for the Group column and its filter. */
+const GROUP_NAMES: Record<string, string> = {
+  football: 'Football', basketball: 'Basketball', hockey: 'Hockey', tennis: 'Tennis', soccer: 'Soccer',
+  btc_daily: 'Bitcoin', btc_hourly: 'Bitcoin', btc_15m: 'Bitcoin',
+};
+
+/** A market's subgroup within its instrument group: its league (NFL, College, NBA, EPL, ATP...), or Bitcoin's kind
+ * of market (15 min, Hourly, Daily). '' if not known. */
+export function subgroupOf(market: Pick<AutoMarket, 'group' | 'kind'>): string {
+  const group = groupOf(market);
+  if (group === 'btc_15m' || group === 'btc_hourly' || group === 'btc_daily') {
+    return { btc_15m: '15 min', btc_hourly: 'Hourly', btc_daily: 'Daily' }[group];
+  }
+  if (group === 'soccer') {
+    const league = (market.kind ?? '').split(' · ')[0];
+    return league && league !== market.kind ? league : '';
+  }
+  const sport = sportOf(market);
+  return sport.startsWith('College') ? 'College' : sport.startsWith('Women') ? "Women's college" : sport.replace(/^Tennis \((\w+)\)$/, '$1');
+}
+
+/** A market's group and subgroup, for its row: "Football · NFL", "Bitcoin · 15 min". */
+export function groupLabel(market: Pick<AutoMarket, 'group' | 'kind'>): string {
+  const group = groupOf(market);
+  const name = group ? GROUP_NAMES[group] : '';
+  const sub = subgroupOf(market);
+  return name && sub ? `${name} · ${sub}` : name || sub;
+}
+
+/** How the markets can be picked (AutoSettings.rank_by). */
+const RANKS: { value: RankBy; label: string; title: string }[] = [
+  { value: 'total', label: 'Top by total volume', title: "The most traded by Kalshi's volume since each market opened" },
+  { value: '5m', label: 'Top by 5-minute volume', title: "The most traded by both platforms' contracts in the last 5 minutes (picked again every minute)" },
+  { value: 'volatility', label: 'Top by volatility', title: "The most volatile: how far each market's mid moved over the last hour, all its moves added up (picked again every minute)" },
+  { value: 'manual', label: 'Ticked by hand', title: 'Only the markets ticked in the table, whatever their volume' },
+];
 
 /** Breakeven rounded out to a whole cent: 0.0322 to sell at becomes 0.04, and −0.0322 to buy at −0.04
  * (up for positive prices, down for negative ones), as the server trades (auto_trader.adjusted_breakeven). */
@@ -28,16 +67,37 @@ export function adjustedBreakeven(fee: number): number {
   return Math.ceil(Math.round(fee * 100 * 1e6) / 1e6) / 100;
 }
 
+const WIDTHS_KEY = 'auto-trader-widths';
+
+function readWidths(): Record<string, number> {
+  try {
+    const saved = JSON.parse(localStorage.getItem(WIDTHS_KEY) ?? '{}');
+    return saved && typeof saved === 'object' ? saved : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveWidths(widths: Record<string, number>): void {
+  try {
+    localStorage.setItem(WIDTHS_KEY, JSON.stringify(widths));
+  } catch {
+    // storage unavailable: kept for this visit only
+  }
+}
+
 /** Rows listed at most (search to find the rest). */
 const ROWS = 150;
 /** The market list is read again this often (games and their markets get listed as they load). */
 const RELOAD_MS = 60_000;
-const DEFAULTS: AutoSettings = { quantity: 0, edge: 0.01, min_volume: 0, top: 25, rank_by: 'total' };
+const DEFAULTS: AutoSettings = { quantity: 0, edge: 0.01, min_volume: 0, top: 25, rank_by: 'total', manual: [] };
 
 /** A market's row: where its K − P book and thresholds are now, and its auto trades' P/L. */
 interface Row {
   market: AutoMarket;
   traded: boolean;
+  /** Ticked to trade (picking by hand). */
+  ticked: boolean;
   bid: number | null;
   ask: number | null;
   breakeven: number | null;
@@ -56,7 +116,7 @@ interface Row {
 }
 
 /** Kalshi series codes and the sport shown for each, longest code first where one starts another. */
-const SPORTS: [string, string][] = [['NCAAF', 'College football'], ['NCAAMB', 'College basketball'], ['NFL', 'NFL'], ['NBA', 'NBA'], ['NHL', 'NHL'], ['ATP', 'Tennis (ATP)'], ['WTA', 'Tennis (WTA)']];
+const SPORTS: [string, string][] = [['NCAAF', 'College football'], ['NCAAMB', 'College basketball'], ['NCAAWB', "Women's college basketball"], ['NFL', 'NFL'], ['NBA', 'NBA'], ['NHL', 'NHL'], ['ATP', 'Tennis (ATP)'], ['WTA', 'Tennis (WTA)']];
 
 /** A market's sport, from its group (a game's Kalshi event ticker, KXNFLGAME-...; SOCCER; BTC):
  * soccer adds the league its kind starts with ("EPL · Arsenal vs Chelsea"). '' if not known. */
@@ -86,7 +146,7 @@ export function groupOf(market: Pick<AutoMarket, 'group' | 'kind'>): string | nu
   if (['KXNFL', 'KXNCAAF'].some((p) => group.startsWith(p))) {
     return 'football';
   }
-  if (['KXNBA', 'KXNCAAMB'].some((p) => group.startsWith(p))) {
+  if (['KXNBA', 'KXNCAAMB', 'KXNCAAWB'].some((p) => group.startsWith(p))) {
     return 'basketball';
   }
   return group.startsWith('KXNHL') ? 'hockey' : ['KXATP', 'KXWTA'].some((p) => group.startsWith(p)) ? 'tennis' : null;
@@ -126,9 +186,11 @@ const mid = (q: { bid: number | null; ask: number | null } | null) => (q?.bid !=
 /** The table's columns that sort, and what each sorts by (null: no value, listed last either way). */
 const SORTS = {
   symbol: (r: Row) => r.market.symbol,
-  sport: (r: Row) => sportOf(r.market) || null,
+  pick: (r: Row) => (r.ticked ? 1 : 0),
+  sport: (r: Row) => groupLabel(r.market) || null,
   volume: (r: Row) => r.market.volume,
   volume5m: (r: Row) => r.market.volume_5m ?? 0,
+  volatility: (r: Row) => r.market.volatility ?? 0,
   now: (r: Row) => (r.bid != null && r.ask != null ? (r.bid + r.ask) / 2 : (r.bid ?? r.ask)),
   kalshi: (r: Row) => mid(r.kalshi),
   poly: (r: Row) => mid(r.poly),
@@ -199,12 +261,17 @@ function REST_COLUMNS(columns: { key: SortKey; label: string; title?: string; wi
       </div>
 
       <form class="settings" (submit)="$event.preventDefault(); saveSettings()">
-        <label>Min volume <input class="num wide" type="number" min="0" step="1000" [value]="draft().min_volume" (input)="edit('min_volume', $event)" title="A market's Kalshi volume (contracts traded), at least" /></label>
-        <label>Most traded <input class="num" type="number" min="1" max="100" step="1" [value]="draft().top" (input)="edit('top', $event)" title="Trade this many of the most traded markets above the volume, at most" /></label>
-        <label>by <select [value]="draft().rank_by ?? 'total'" (change)="editRank($event)" title="What most traded means: Kalshi's total volume, or both platforms' contracts traded in the last 5 minutes (picked again every minute)">
-          <option value="total">total volume</option>
-          <option value="5m">5-minute volume</option>
+        <label>Pick markets <select [value]="draft().rank_by ?? 'total'" (change)="editRank($event)" aria-label="How the markets are picked">
+          @for (r of ranks; track r.value) {
+            <option [value]="r.value" [title]="r.title" [selected]="(draft().rank_by ?? 'total') === r.value">{{ r.label }}</option>
+          }
         </select></label>
+        @if (!manual()) {
+          <label>Top <input class="num" type="number" min="1" max="100" step="1" [value]="draft().top" (input)="edit('top', $event)" title="Trade this many of the top markets, at most" /></label>
+          <label>Min volume <input class="num wide" type="number" min="0" step="1000" [value]="draft().min_volume" (input)="edit('min_volume', $event)" title="A market's Kalshi volume (contracts traded), at least" /></label>
+        } @else {
+          <span class="muted">Tick the markets to trade in the table's first column ({{ ticked().size }} ticked; each saved as it's ticked).</span>
+        }
         <button type="submit" [disabled]="!changed() || busy()">Save</button>
         <span class="muted">Trading {{ selected().size }} market{{ selected().size === 1 ? '' : 's' }}</span>
         @if (error()) {
@@ -229,7 +296,22 @@ function REST_COLUMNS(columns: { key: SortKey; label: string; title?: string; wi
 
       <div class="tools">
         <input type="search" placeholder="Search markets" aria-label="Search markets" [value]="search()" (input)="search.set($any($event.target).value)" />
-        <label><input type="checkbox" [checked]="onlyTraded()" (change)="onlyTraded.set($any($event.target).checked)" title="Only the markets it trades: the most traded, up to Most traded, in the groups on in the settings tab. Untick to see every market in those groups." /> Top {{ current().top }} only</label>
+        <label>Group
+          <select [value]="groupFilter()" (change)="groupFilter.set($any($event.target).value); subgroupFilter.set('')" aria-label="Show one group">
+            <option value="" [selected]="!groupFilter()">all</option>
+            @for (g of groupChoices(); track g) { <option [value]="g" [selected]="groupFilter() === g">{{ g }}</option> }
+          </select>
+        </label>
+        @if (subgroupChoices().length > 1) {
+          <label>League
+            <select [value]="subgroupFilter()" (change)="subgroupFilter.set($any($event.target).value)" aria-label="Show one league">
+              <option value="" [selected]="!subgroupFilter()">all</option>
+              @for (g of subgroupChoices(); track g) { <option [value]="g" [selected]="subgroupFilter() === g">{{ g }}</option> }
+            </select>
+          </label>
+        }
+        <label><input type="checkbox" [checked]="onlyTraded()" (change)="onlyTraded.set($any($event.target).checked)" title="Only the markets it trades now (in the groups on in the settings tab). Untick to see every market in those groups." /> Trading only</label>
+        <label><input type="checkbox" [checked]="onlyPnl()" (change)="onlyPnl.set($any($event.target).checked)" title="Only the markets with auto trades (of the P/L shown)" /> With P/L only</label>
         @if (outOfRange()) {
           <span class="muted" title="Their prices are outside the settings tab's price range (Which prices it quotes), so it doesn't trade them">{{ outOfRange() }} outside the price range hidden</span>
         }
@@ -248,15 +330,20 @@ function REST_COLUMNS(columns: { key: SortKey; label: string; title?: string; wi
         <div class="scroll" [style.--table-min]="tableWidth + 'rem'">
           <table>
             <colgroup>
-              @for (c of columns; track c.key) { <col [style.width.rem]="c.width" /> }
+              @for (c of columns; track c.key) { <col [style.width.rem]="widthOf(c)" /> }
             </colgroup>
             <thead>
               <tr>
                 @for (c of columns; track c.key) {
-                  <th scope="col" [class.name]="c.key === 'symbol' || c.key === 'sport' || c.key === 'status'" [attr.aria-sort]="ariaSort(c.key)" [title]="c.title ?? ''">
-                    <button type="button" class="sort" (click)="sortBy(c.key)" [title]="'Sort by ' + c.label">
+                  <th scope="col" [class.name]="c.key === 'symbol' || c.key === 'sport' || c.key === 'status'" [class.tick]="c.key === 'pick'" [attr.aria-sort]="ariaSort(c.key)" [title]="c.title ?? ''">
+                    <button type="button" class="sort" (click)="sortBy(c.key)" [title]="'Sort by ' + (c.title ?? c.label)">
                       {{ c.label }}<span class="arrowhead" aria-hidden="true">{{ sort()?.key === c.key ? (sort()!.up ? '▲' : '▼') : '' }}</span>
                     </button>
+                    @if (c.key !== 'pick') {
+                      <span class="grip" role="separator" aria-orientation="vertical" [attr.aria-label]="'Resize ' + c.label"
+                            title="Drag to resize (double-click: back to its width)" (pointerdown)="startResize($event, c)"
+                            (dblclick)="resetWidth(c.key)" (click)="$event.stopPropagation()"></span>
+                    }
                   </th>
                 }
               </tr>
@@ -267,13 +354,19 @@ function REST_COLUMNS(columns: { key: SortKey; label: string; title?: string; wi
                 @let act = state()?.activity?.[r.market.symbol];
                 <tr [class.armed]="r.traded" [class.picked]="picked() === r.market.symbol" [attr.aria-selected]="picked() === r.market.symbol"
                   (click)="pick(r.market.symbol)">
+                  @if (manual()) {
+                    <td class="tick" (click)="$event.stopPropagation()">
+                      <input type="checkbox" [checked]="r.ticked" [disabled]="busy()" (change)="tick(r.market.symbol, $any($event.target).checked)" [attr.aria-label]="'Trade ' + r.market.symbol" />
+                    </td>
+                  }
                   <th scope="row" class="name" [title]="r.market.symbol + ' · ' + r.market.kind + startLine(r.market)">
                     <button type="button" class="link" (click)="open.emit(r.market.symbol)" [title]="'Show ' + r.market.symbol + ' on the trading screen' + startLine(r.market)">{{ r.market.symbol }}</button>
                     <span class="muted kind">{{ r.market.kind }}</span>
                   </th>
-                  <td class="name sport">{{ sportOf(r.market) || '–' }}</td>
+                  <td class="name sport" [title]="groupLabel(r.market)">{{ groupLabel(r.market) || '–' }}</td>
                   <td>{{ r.market.volume | number: '1.0-0' }}</td>
                   <td [title]="volumeSplit(r.market)">{{ (r.market.volume_5m ?? 0) | number: '1.0-0' }}</td>
+                  <td title="Cents its mid moved over the last hour, all its moves added up">{{ (r.market.volatility ?? 0) | number: '1.0-1' }}</td>
                   @if (!resting()) {
                     <td>{{ r.bid == null && r.ask == null ? (r.traded ? 'waiting for prices' : 'not streaming') : price(r.bid) + ' / ' + price(r.ask) }}</td>
                   }
@@ -344,7 +437,7 @@ function REST_COLUMNS(columns: { key: SortKey; label: string; title?: string; wi
                   </tr>
                 }
               } @empty {
-                <tr><td [attr.colspan]="columns.length" class="muted">{{ search() || onlyTraded() ? 'No markets match.' : 'No markets yet: the market picker lists them once the games load.' }}</td></tr>
+                <tr><td [attr.colspan]="columns.length" class="muted">{{ manual() && onlyTraded() && !ticked().size ? 'Nothing ticked yet: untick Trading only to see every market, then tick the ones to trade.' : search() || onlyTraded() || groupFilter() || onlyPnl() ? 'No markets match.' : 'No markets yet: the market picker lists them once the games load.' }}</td></tr>
               }
             </tbody>
             @if (totals(); as t) {
@@ -421,6 +514,9 @@ function REST_COLUMNS(columns: { key: SortKey; label: string; title?: string; wi
     tbody tr { cursor: pointer; }
     tbody tr:hover { background: color-mix(in srgb, var(--accent) 14%, transparent); }
     tbody tr.picked, tbody tr.picked:hover { background: color-mix(in srgb, var(--accent) 26%, transparent); box-shadow: inset 3px 0 0 var(--accent); }
+    thead th { position: sticky; }
+    .grip { position: absolute; top: 0; right: 0; bottom: 0; width: 6px; cursor: col-resize; touch-action: none; }
+    .grip:hover, .grip.on { background: color-mix(in srgb, var(--accent) 45%, transparent); }
     .sort { padding: 0; border: 0; background: none; color: inherit; font: inherit; font-weight: 600; cursor: pointer; white-space: nowrap; }
     .sort:hover { color: var(--text); }
     .sort:focus-visible { outline: 2px solid var(--accent); }
@@ -428,6 +524,8 @@ function REST_COLUMNS(columns: { key: SortKey; label: string; title?: string; wi
     .link { padding: 0; border: 0; background: none; color: var(--text); font: inherit; cursor: pointer; text-align: left; }
     .link:hover { color: var(--accent); text-decoration: underline; }
     .kind { margin-left: 0.4rem; font-size: 0.7rem; }
+    th.tick, td.tick { text-align: center; padding: 0.25rem 0.2rem; cursor: default; }
+    td.tick input { margin: 0; cursor: pointer; }
     input.num { width: 4.5rem; padding: 0.1rem 0.3rem; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); color: var(--text); font: inherit; text-align: right; }
     input.num.wide { width: 6.5rem; }
     .hit { color: var(--accent); font-weight: 700; }
@@ -489,6 +587,20 @@ export class AutoTraderView implements OnInit {
   protected readonly error = signal('');
   protected readonly search = signal('');
   protected readonly onlyTraded = signal(true);
+  protected readonly onlyPnl = signal(false);
+  /** The Group and League filters ('': all). */
+  protected readonly groupFilter = signal('');
+  protected readonly subgroupFilter = signal('');
+  protected readonly groupChoices = computed(() =>
+    [...new Set(this.markets().map((m) => { const g = groupOf(m); return g ? GROUP_NAMES[g] : ''; }).filter(Boolean))]);
+  protected readonly subgroupChoices = computed(() => {
+    const group = this.groupFilter();
+    return group ? [...new Set(this.markets().filter((m) => GROUP_NAMES[groupOf(m) ?? ''] === group).map(subgroupOf).filter(Boolean))].sort() : [];
+  });
+  protected readonly ranks = RANKS;
+  /** Picking the markets by hand (as saved). */
+  protected readonly manual = computed(() => this.current().rank_by === 'manual');
+  protected readonly ticked = computed(() => new Set(this.current().manual ?? []));
   /** Whose P/L the table shows: the auto trader's mode, until picked here. */
   protected readonly pnlMode = signal<'paper' | 'live'>('paper');
   /** The settings being edited here (null: as the server has them). */
@@ -505,6 +617,7 @@ export class AutoTraderView implements OnInit {
     return !!e && (e.min_volume !== c.min_volume || e.top !== c.top
       || (e.rank_by ?? 'total') !== (c.rank_by ?? 'total'));
   });
+  protected readonly groupLabel = groupLabel;
   protected readonly selected = computed(() => new Set(this.state()?.selected ?? []));
   /** The row clicked: highlighted, with its auto trades in rows beneath it; clicking it again closes it. */
   protected readonly picked = signal<string | null>(null);
@@ -560,7 +673,7 @@ export class AutoTraderView implements OnInit {
     if (this.current().quantity < 1 && !groups.some((g) => ((g as { quantity?: number }).quantity ?? 0) >= 1)) {
       return 'Set a quantity on the settings tab first.';
     }
-    return this.selected().size ? '' : 'No markets match the volume yet.';
+    return this.selected().size ? '' : this.manual() ? 'Tick the markets to trade in the table first.' : 'No markets match the volume yet.';
   });
 
   constructor() {
@@ -596,10 +709,17 @@ export class AutoTraderView implements OnInit {
     const activity = this.state()?.activity ?? {};
     const quotes = new Map((this.restingState()?.quotes ?? []).filter((q) => q.state !== 'done').map((q) => [`${q.symbol}|${q.action}`, q]));
     const outside = this.outside();
+    const ticked = this.ticked();
+    const group = this.groupFilter();
+    const subgroup = this.subgroupFilter();
     const rows: Row[] = this.markets()
-      .filter((m) => !this.onlyTraded() || selected.has(m.symbol))
-      .filter((m) => words.every((w) => `${m.symbol} ${m.title} ${m.kind ?? ''}`.toLowerCase().includes(w)))
-      .filter((m) => !outside.has(m.symbol))
+      // picking by hand with nothing ticked yet: every market, to tick
+      .filter((m) => !this.onlyTraded() || (this.manual() && !ticked.size) || selected.has(m.symbol) || (this.manual() && ticked.has(m.symbol)))
+      .filter((m) => words.every((w) => `${m.symbol} ${m.title} ${m.kind ?? ''} ${groupLabel(m)}`.toLowerCase().includes(w)))
+      .filter((m) => !group || GROUP_NAMES[groupOf(m) ?? ''] === group)
+      .filter((m) => !subgroup || subgroupOf(m) === subgroup)
+      .filter((m) => !this.onlyPnl() || !!tallies[m.symbol])
+      .filter((m) => !outside.has(m.symbol) || ticked.has(m.symbol))
       .map((market) => {
         const snapshot = this.snapshots().get(market.symbol);
         const book = snapshot ? spreadBook(snapshot, 'Kalshi', 'Polymarket') : null;
@@ -608,6 +728,7 @@ export class AutoTraderView implements OnInit {
         return {
           market,
           traded: selected.has(market.symbol),
+          ticked: ticked.has(market.symbol),
           bid: book?.bid.price ?? null,
           ask: book?.ask.price ?? null,
           breakeven,
@@ -624,9 +745,10 @@ export class AutoTraderView implements OnInit {
     const sort = this.sort();
     if (!sort) {
       // the markets it trades first, most traded first (by the volume it ranks by)
-      const by5m = this.current().rank_by === '5m';
+      const rank = this.current().rank_by;
       return rows.sort((a, b) => (order.get(a.market.symbol) ?? 1e9) - (order.get(b.market.symbol) ?? 1e9)
-        || (by5m ? (b.market.volume_5m ?? 0) - (a.market.volume_5m ?? 0) : 0) || b.market.volume - a.market.volume);
+        || (rank === '5m' ? (b.market.volume_5m ?? 0) - (a.market.volume_5m ?? 0) : 0)
+        || (rank === 'volatility' ? (b.market.volatility ?? 0) - (a.market.volatility ?? 0) : 0) || b.market.volume - a.market.volume);
     }
     const read: (r: Row) => string | number | null = SORTS[sort.key];
     return rows.sort((a, b) => {
@@ -642,7 +764,48 @@ export class AutoTraderView implements OnInit {
 
   /** The columns' widths added up: the table's narrowest. */
   protected get tableWidth(): number {
-    return this.columns.reduce((sum, c) => sum + c.width, 0);
+    return this.columns.reduce((sum, c) => sum + this.widthOf(c), 0);
+  }
+
+  /** Column widths dragged to (rem), by column, kept in this browser. */
+  protected readonly widths = signal<Record<string, number>>(readWidths());
+
+  protected widthOf(c: { key: string; width: number }): number {
+    return this.widths()[c.key] ?? c.width;
+  }
+
+  /** Drag a column's right edge to resize it (at least 2rem). */
+  protected startResize(event: PointerEvent, c: { key: string; width: number }): void {
+    event.preventDefault();
+    event.stopPropagation();
+    const grip = event.target as HTMLElement;
+    const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+    const startX = event.clientX;
+    const start = this.widthOf(c);
+    grip.classList.add('on');
+    grip.setPointerCapture?.(event.pointerId);
+    const move = (e: PointerEvent) => {
+      const width = Math.max(2, Math.round((start + (e.clientX - startX) / rem) * 4) / 4);
+      this.widths.update((w) => ({ ...w, [c.key]: width }));
+    };
+    const up = () => {
+      grip.classList.remove('on');
+      grip.removeEventListener('pointermove', move);
+      grip.removeEventListener('pointerup', up);
+      grip.removeEventListener('pointercancel', up);
+      saveWidths(this.widths());
+    };
+    grip.addEventListener('pointermove', move);
+    grip.addEventListener('pointerup', up);
+    grip.addEventListener('pointercancel', up);
+  }
+
+  protected resetWidth(key: string): void {
+    this.widths.update((w) => {
+      const { [key]: _, ...rest } = w;
+      return rest;
+    });
+    saveWidths(this.widths());
   }
 
   /** A resting order in its cell: its price on Polymarket (YES), the Kalshi price it's against, and if not resting yet, why. */
@@ -660,14 +823,16 @@ export class AutoTraderView implements OnInit {
 
   /** Each column, with its fixed width in rem (the table never resizes to its contents). */
   protected get columns(): { key: SortKey; label: string; title?: string; width: number }[] {
-    return this.resting() ? REST_COLUMNS(this.iocColumns) : this.iocColumns;
+    const columns = this.resting() ? REST_COLUMNS(this.iocColumns) : this.iocColumns;
+    return this.manual() ? [{ key: 'pick', label: '✓', title: 'Ticked to trade', width: 2 }, ...columns] : columns;
   }
 
   private readonly iocColumns: { key: SortKey; label: string; title?: string; width: number }[] = [
-    { key: 'symbol', label: 'Market', width: 19 },
-    { key: 'sport', label: 'Sport', title: "The market's sport (soccer: and its league)", width: 8.5 },
+    { key: 'symbol', label: 'Market', width: 16 },
+    { key: 'sport', label: 'Group', title: "The market's instrument group and league (Bitcoin: which of its markets)", width: 9.5 },
     { key: 'volume', label: 'Total volume', title: "Kalshi's volume: contracts traded since the market opened", width: 6.5 },
     { key: 'volume5m', label: '5m volume', title: 'Contracts traded in the last 5 minutes, Kalshi + Polymarket (hover a cell for each)', width: 6 },
+    { key: 'volatility', label: 'Volatility', title: "Cents the market's mid moved over the last hour, all its moves added up", width: 5.5 },
     { key: 'now', label: 'K − P now', title: 'The Kalshi − Polymarket book now: bid / ask (sorts by the middle)', width: 8.5 },
     { key: 'kalshi', label: 'Kalshi bid / ask', title: "Kalshi's best bid and ask now, YES (sorts by the middle)", width: 8 },
     { key: 'poly', label: 'Poly bid / ask', title: "Polymarket's best bid and ask now, YES (sorts by the middle)", width: 8 },
@@ -688,7 +853,7 @@ export class AutoTraderView implements OnInit {
   /** A header click: sort by it (names A to Z first, numbers biggest first), again to turn it round, a third time to stop. */
   protected sortBy(key: SortKey): void {
     const now = this.sort();
-    const first = key === 'symbol' || key === 'status';
+    const first = key === 'symbol' || key === 'status' || key === 'sport';
     if (now?.key !== key) {
       this.sort.set({ key, up: first });
     } else if (now.up === first) {
@@ -752,7 +917,20 @@ export class AutoTraderView implements OnInit {
   }
 
   protected editRank(event: Event): void {
-    this.edits.set({ ...this.draft(), rank_by: (event.target as HTMLSelectElement).value === '5m' ? '5m' : 'total' });
+    const value = (event.target as HTMLSelectElement).value as RankBy;
+    this.edits.set({ ...this.draft(), rank_by: RANKS.some((r) => r.value === value) ? value : 'total' });
+  }
+
+  /** Tick a market to trade, or untick it (picking by hand): saved at once. */
+  protected async tick(symbol: string, on: boolean): Promise<void> {
+    const manual = new Set(this.current().manual ?? []);
+    if (on) {
+      manual.add(symbol);
+    } else {
+      manual.delete(symbol);
+    }
+    const c = this.current();
+    await this.put({ min_volume: c.min_volume, top: c.top, rank_by: 'manual', manual: [...manual] });
   }
 
   /** The edge (dollars) an IOC trade in this market wants: its group's own (the settings tab, cents), or the auto trader's. */
@@ -783,8 +961,31 @@ export class AutoTraderView implements OnInit {
         throw new Error(typeof body.detail === 'string' ? body.detail : `HTTP ${response.status}`);
       }
       this.edits.set(null);
+      if (settings.rank_by === 'manual' && !(this.current().manual ?? []).length) {
+        this.onlyTraded.set(false); // nothing ticked yet: every market, to tick
+      }
     } catch (error) {
       this.error.set(`Couldn't save the settings: ${(error as Error).message}`);
+    } finally {
+      this.busy.set(false);
+    }
+  }
+
+  private async put(settings: Partial<AutoSettings>): Promise<void> {
+    this.busy.set(true);
+    this.error.set('');
+    try {
+      const response = await fetch('/api/predictions/trading/auto/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(settings),
+      });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(typeof body.detail === 'string' ? body.detail : `HTTP ${response.status}`);
+      }
+    } catch (error) {
+      this.error.set(`Couldn't save the markets ticked: ${(error as Error).message}`);
     } finally {
       this.busy.set(false);
     }

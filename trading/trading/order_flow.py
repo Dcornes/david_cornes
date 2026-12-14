@@ -139,7 +139,8 @@ class OrderFlow:
                                      "options": dataclasses.asdict(self.options)
                                      | {"cushion_default": live_orders.default_cushion_cents(),
                                         # each group's kinds of market, for the dropdown on its name
-                                        "market_types": auto_trader.MARKET_TYPES},
+                                        "market_types": auto_trader.MARKET_TYPES,
+                                        "subgroups": auto_trader.SUBGROUPS},
                                      "marks": self.position_marks()}
 
     def position_marks(self) -> dict[str, dict]:
@@ -331,6 +332,11 @@ class OrderFlow:
             order_store.warm_order_ids()  # ids ready, so the first order needn't wait on the database
             for trade_id in kalshi_hedge.resting_trades(self.paper.fills):  # hedge orders left resting on Kalshi
                 kalshi_hedge.watch(self, trade_id)
+            try:
+                from trading import outright
+                outright.watch(self)  # outright orders left resting (it stops when none rests)
+            except RuntimeError:
+                pass
 
     async def cancel_finished_orders(self, client: httpx.AsyncClient) -> None:
         """Cancel open orders on games that are over but not on show (e.g. ones read back after a

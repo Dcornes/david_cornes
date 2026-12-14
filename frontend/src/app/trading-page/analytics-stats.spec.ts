@@ -267,3 +267,17 @@ describe('instrument groups and Polymarket prices of fills', () => {
     expect(polymarketPrice({ legs: [{ platform: 'Kalshi', price: 0.3, status: 'filled' }] })).toBeNull();
   });
 });
+
+describe('P/L by instrument group', () => {
+  it('totals each group in order and runs each one up fill by fill', async () => {
+    const { pnlByGroup, cumulativeByGroup } = await import('./analytics-stats');
+    const e = (symbol: string, at: string, net: number) =>
+      ({ fill: { symbol, at, net_pnl: net, gross_pnl: net + 0.1, fees: 0.1 }, quantity: 2 }) as never;
+    const groupOf = (f: { symbol: string }) => (f.symbol.startsWith('BTC') ? 'btc_15m' : f.symbol === '?' ? 'none' : 'football');
+    const fills = [e('BTC a', '2026-12-14T10:00:00Z', -1), e('Bears', '2026-12-14T09:00:00Z', 2), e('Bears', '2026-12-14T11:00:00Z', 0.5), e('?', '2026-12-14T12:00:00Z', 1)];
+    const totals = pnlByGroup(fills, groupOf, ['football', 'btc_15m', 'none']);
+    expect(totals.map((g) => [g.group, g.net, g.fills, g.contracts])).toEqual([['football', 2.5, 2, 4], ['btc_15m', -1, 1, 2], ['none', 1, 1, 2]]);
+    expect(totals[0].fees).toBeCloseTo(0.2);
+    expect(cumulativeByGroup(fills, groupOf).get('football')!.map((p) => p.total)).toEqual([2, 2.5]);
+  });
+});

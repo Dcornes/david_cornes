@@ -40,12 +40,29 @@ def test_each_key_is_parsed_once_and_again_when_it_changes(monkeypatch) -> None:
 
 def test_group_settings_are_built_once_until_the_settings_change() -> None:
     options = auto_trader.Options(group_options={"soccer": {"rest_edge_cents": 7.0}})
-    fake = SimpleNamespace(options=options, symbol_groups={"A win": "soccer", "B win": "football"})
+    fake = SimpleNamespace(options=options, symbol_groups={"A win": "soccer", "B win": "football"}, symbol_subgroups={})
     soccer = AutoExecution.options_for(fake, "A win")
     assert soccer.rest_edge_cents == 7.0 and AutoExecution.options_for(fake, "A win") is soccer
     assert AutoExecution.options_for(fake, "B win") is options
     fake.options = auto_trader.Options(group_options={"soccer": {"rest_edge_cents": 9.0}})
     assert AutoExecution.options_for(fake, "A win").rest_edge_cents == 9.0
+
+
+def test_a_league_and_bitcoins_family_have_their_own_settings_over_their_groups() -> None:
+    options = auto_trader.check_options(False, 0, None, group_options={
+        "football": {"rest_edge_cents": 5.0}, "football.nfl": {"rest_edge_cents": 4.0, "quantity": 2},
+        "btc": {"fast_move_cents": 3.0}, "btc_15m": {"fast_seconds": 4.0}})
+    assert list(options.group_options) == ["football", "football.nfl", "btc", "btc_15m"]
+    nfl = auto_trader.for_group(options, "football", "football.nfl")
+    college = auto_trader.for_group(options, "football", "football.college")
+    assert (nfl.rest_edge_cents, nfl.quantity, college.rest_edge_cents, college.quantity) == (4.0, 2, 5.0, None)
+    btc = auto_trader.for_group(options, "btc_15m")
+    assert (btc.fast_move_cents, btc.fast_seconds) == (3.0, 4.0)
+    assert auto_trader.subgroup({"group": "KXNCAAFGAME-26DEC14DUKUNC"}) == "football.college"
+    assert auto_trader.subgroup({"group": "SOCCER", "kind": "La Liga · Barcelona vs Real Sociedad"}) == "soccer.laliga"
+    off = auto_trader.check_options(False, 0, None, off_subgroups=["football.college"])
+    assert not auto_trader.tradeable_in(off, {"group": "KXNCAAFGAME-26DEC14DUKUNC", "kind": "Winner"})
+    assert auto_trader.tradeable_in(off, {"group": "KXNFLGAME-26DEC14CHIGB", "kind": "Winner"})
 
 
 def test_open_orders_are_found_without_scanning_every_order() -> None:

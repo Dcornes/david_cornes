@@ -56,7 +56,11 @@ class Settings:
     edge: float = 0.01  # dollars wanted beyond breakeven
     min_volume: float = 0.0  # a market's Kalshi volume (contracts traded), at least
     top: int = 25  # the most traded markets above min_volume, at most
-    rank_by: str = "total"  # "most traded": Kalshi's total volume, or "5m": both platforms' last 5 minutes
+    # how its markets are picked: the `top` most traded by Kalshi's total volume ("total"), by both
+    # platforms' last 5 minutes ("5m"), the most volatile ("volatility": the mid's moves over the last
+    # hour), or "manual": just the markets ticked (`manual`), whatever their volume
+    rank_by: str = "total"
+    manual: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -146,11 +150,18 @@ class AutoTrader:
 
     def select(self, markets: list[dict]) -> list[str]:
         """The markets to trade: the `top` most traded (by rank_by) with a volume of at least
-        `min_volume` and both fee rates known (so breakeven is). Sets and returns them."""
+        `min_volume` and both fee rates known (so breakeven is), or (rank_by "manual") the markets
+        ticked that have both fee rates. Sets and returns them."""
         s = self.settings
-        able = [m for m in markets if (m.get("volume") or 0) >= s.min_volume
-                and all((m.get("fees") or {}).get(p) is not None for p in ("Kalshi", "Polymarket"))]
-        if s.rank_by == "5m":  # the last 5 minutes on both platforms, then the total
+        fees_known = [m for m in markets if all((m.get("fees") or {}).get(p) is not None for p in ("Kalshi", "Polymarket"))]
+        if s.rank_by == "manual":
+            ticked = set(s.manual)
+            self.selected = [m["symbol"] for m in fees_known if m["symbol"] in ticked]
+            return self.selected
+        able = [m for m in fees_known if (m.get("volume") or 0) >= s.min_volume]
+        if s.rank_by == "volatility":  # the mid's moves over the last hour, then the total volume
+            able.sort(key=lambda m: (m.get("volatility") or 0, m.get("volume") or 0), reverse=True)
+        elif s.rank_by == "5m":  # the last 5 minutes on both platforms, then the total
             able.sort(key=lambda m: (m.get("volume_5m") or 0, m.get("volume") or 0), reverse=True)
         else:
             able.sort(key=lambda m: m.get("volume") or 0, reverse=True)
@@ -188,6 +199,7 @@ def adjusted_breakeven(fee: float) -> float:
 # Set on the settings tab (Options): both off unless set.
 MAX_FAST_SECONDS = 10.0  # the longest window the fast-market check can look back over
 MAX_GUARD_CENTS = 50.0
+MAX_FAST_PAUSE_SECONDS = 600  # the longest a fast market can be sat out
 
 
 class Moves:
@@ -228,19 +240,102 @@ class Moves:
         return round(high - low, 4)
 
 
-def too_risky(options: "Options", moves: Moves, symbol: str, past: float, platforms=("Kalshi", "Polymarket"),
-              now: float | None = None) -> str | None:
-    """Why not to trade on these prices now, or None (the settings tab's "Skip risky prices"): a fast
-    market (either platform's mid moved fast_move_cents or more within fast_seconds), or a book more
-    than max_past_cents past the threshold. Each is off while unset."""
+class FastPauses:
+    """The markets sitting out a fast market: each until fast_pause_seconds after its last fast move
+    (the settings tab's "Fast market pause"), then traded and quoted again."""
+
+    def __init__(self) -> None:
+        self.until: dict[str, float] = {}  # symbol -> when its pause ends (time.monotonic)
+        self.why: dict[str, str] = {}
+
+    def check(self, symbol: str, fast: str | None, seconds: float, now: float | None = None) -> str | None:
+        """`fast`: why the market is fast now, or None. Why it's to sit out now, or None."""
+        now = time.monotonic() if now is None else now
+        if fast:
+            self.until[symbol] = max(self.until.get(symbol, 0.0), now + seconds)
+            self.why[symbol] = fast
+            return fast
+        until = self.until.get(symbol)
+        if until is not None and now < until:
+            return f"{self.why[symbol]}; paused {until - now:.0f} s more"
+        self.until.pop(symbol, None)
+        self.why.pop(symbol, None)
+        return None
+
+    def left(self, symbol: str, now: float | None = None) -> float:
+        """Seconds until its pause ends (0: none)."""
+        now = time.monotonic() if now is None else now
+        return max(self.until.get(symbol, now) - now, 0.0)
+
+
+def fast_market(options: "Options", moves: Moves, symbol: str, platforms=("Kalshi", "Polymarket"),
+                now: float | None = None) -> str | None:
+    """Why the market is fast now (either platform's mid moved fast_move_cents or more within
+    fast_seconds), or None (and None while that check is off)."""
     if options.fast_move_cents is not None:
         for platform in platforms:
             swing = moves.swing(symbol, platform, options.fast_seconds, now)
             if swing * 100 >= options.fast_move_cents - 1e-9:
                 return f"Skipped: {platform} moved {swing * 100:.0f}¢ in the last {options.fast_seconds:g} s (prices likely gone)"
+    return None
+
+
+def too_risky(options: "Options", moves: Moves, symbol: str, past: float, platforms=("Kalshi", "Polymarket"),
+              now: float | None = None, pauses: FastPauses | None = None) -> str | None:
+    """Why not to trade on these prices now, or None (the settings tab's "Skip risky prices"): a fast
+    market (either platform's mid moved fast_move_cents or more within fast_seconds, and with
+    `pauses`, for fast_pause_seconds after), or a book more than max_past_cents past the threshold.
+    Each is off while unset."""
+    fast = fast_market(options, moves, symbol, platforms, now)
+    if pauses is not None:
+        fast = pauses.check(symbol, fast, options.fast_pause_seconds, now)
+    if fast:
+        return fast
     if options.max_past_cents is not None and past * 100 > options.max_past_cents + 1e-9:
         return f"Skipped: {past * 100:.0f}¢ past the threshold, more than the {options.max_past_cents:g}¢ allowed (likely a stale quote)"
     return None
+
+
+VOLATILITY_SECONDS = 3600  # the window a market's volatility is measured over
+
+
+class Volatility:
+    """How much each market's mid (market_mid) has moved over the last VOLATILITY_SECONDS: the sum of
+    its moves, in cents (the auto trader's "most volatile" pick). Only changes are kept, with a running
+    total, so a price update costs next to nothing."""
+
+    def __init__(self) -> None:
+        self.moves: dict[str, deque] = {}  # symbol -> (when, how far it moved, dollars)
+        self.last: dict[str, float] = {}  # symbol -> its mid last seen
+        self.total: dict[str, float] = {}
+
+    def record(self, snapshot: dict, now: float | None = None) -> None:
+        mid = market_mid(snapshot)
+        if mid is None:
+            return
+        symbol = snapshot["symbol"]
+        last = self.last.get(symbol)
+        self.last[symbol] = mid
+        if last is None or abs(mid - last) < 1e-9:
+            return
+        now = time.monotonic() if now is None else now
+        self.moves.setdefault(symbol, deque()).append((now, abs(mid - last)))
+        self.total[symbol] = self.total.get(symbol, 0.0) + abs(mid - last)
+        self._trim(symbol, now)
+
+    def _trim(self, symbol: str, now: float) -> None:
+        moves = self.moves.get(symbol)
+        while moves and now - moves[0][0] > VOLATILITY_SECONDS:
+            self.total[symbol] -= moves.popleft()[1]
+        if not moves:
+            self.total[symbol] = 0.0  # no rounding left over
+
+    def of(self, symbol: str, now: float | None = None) -> float:
+        """Cents its mid moved over the last hour (0 if none seen)."""
+        if symbol not in self.moves:
+            return 0.0
+        self._trim(symbol, time.monotonic() if now is None else now)
+        return round(max(self.total[symbol], 0.0) * 100, 1)
 
 
 def market_mid(snapshot: dict | None) -> float | None:
@@ -313,10 +408,11 @@ def decide(settings: Settings, snapshot: dict, depth: dict, rates: dict[str, flo
     return None
 
 
-RANKS = ("total", "5m")  # Settings.rank_by
+RANKS = ("total", "5m", "volatility", "manual")  # Settings.rank_by
+MAX_MANUAL = 200  # markets ticked, at most
 
 
-def check_settings(quantity, edge, min_volume, top, rank_by="total") -> Settings:
+def check_settings(quantity, edge, min_volume, top, rank_by="total", manual=None) -> Settings:
     """Settings, checked (raises ValueError)."""
     if quantity != int(quantity) or not 0 <= quantity <= MAX_QUANTITY:
         raise ValueError(f"quantity must be a whole number of contracts, 0 to {MAX_QUANTITY}")
@@ -328,7 +424,10 @@ def check_settings(quantity, edge, min_volume, top, rank_by="total") -> Settings
         raise ValueError(f"the number of markets must be 1 to {MAX_TOP}")
     if rank_by not in RANKS:
         raise ValueError(f"markets are ranked by one of {', '.join(RANKS)}")
-    return Settings(int(quantity), round(float(edge), 4), float(min_volume), int(top), rank_by)
+    manual = list(dict.fromkeys(str(m) for m in (manual or [])))  # in order, once each
+    if len(manual) > MAX_MANUAL:
+        raise ValueError(f"at most {MAX_MANUAL} markets can be ticked")
+    return Settings(int(quantity), round(float(edge), 4), float(min_volume), int(top), rank_by, manual)
 
 
 def now() -> str:
@@ -337,13 +436,13 @@ def now() -> str:
 
 # --- Saved settings (auto_trading_settings) and its trades' P/L (orders.auto) ---
 
-LOAD_SETTINGS = "SELECT quantity, edge, min_volume, top, rank_by FROM auto_trading_settings WHERE id = 1"
+LOAD_SETTINGS = "SELECT quantity, edge, min_volume, top, rank_by, manual_symbols FROM auto_trading_settings WHERE id = 1"
 SAVE_SETTINGS = """
-    INSERT INTO auto_trading_settings (id, quantity, edge, min_volume, top, rank_by, updated_at)
-    VALUES (1, %(quantity)s, %(edge)s, %(min_volume)s, %(top)s, %(rank_by)s, now())
+    INSERT INTO auto_trading_settings (id, quantity, edge, min_volume, top, rank_by, manual_symbols, updated_at)
+    VALUES (1, %(quantity)s, %(edge)s, %(min_volume)s, %(top)s, %(rank_by)s, %(manual)s, now())
     ON CONFLICT (id) DO UPDATE
     SET quantity = EXCLUDED.quantity, edge = EXCLUDED.edge, min_volume = EXCLUDED.min_volume, top = EXCLUDED.top,
-        rank_by = EXCLUDED.rank_by, updated_at = now()
+        rank_by = EXCLUDED.rank_by, manual_symbols = EXCLUDED.manual_symbols, updated_at = now()
 """
 
 
@@ -373,7 +472,8 @@ def load() -> tuple[Settings | None, dict[str, dict[str, Tally]]]:
     review = order_store.review()  # every fill since the paper reset (and every live one), as really traded
     if review:
         tallies = tallies_of(review["fills"])
-    settings = Settings(int(row[0]), float(row[1]), float(row[2]), int(row[3]), row[4] or "total") if row else None
+    settings = Settings(int(row[0]), float(row[1]), float(row[2]), int(row[3]),
+                        row[4] if row[4] in RANKS else "total", list(row[5] or [])) if row else None
     return settings, tallies
 
 
@@ -381,7 +481,7 @@ REST_COLUMNS = ("order_type", "rest_edge_cents", "worst_hedge_cents", "unhedged_
                 "settle_stop_seconds", "market_hedge", "market_hedge_cents", "instrument_groups", "rest_hold_cents",
                 "hedge_step_cents", "group_options", "min_bid_cents", "max_ask_cents",
                 "skip_mid_from_cents", "skip_mid_to_cents", "skip_mid2_from_cents", "skip_mid2_to_cents", "off_types",
-                "rest_min_depth")
+                "rest_min_depth", "fast_pause_seconds", "off_subgroups")
 LOAD_OPTIONS = f"""
     SELECT paper_delay_on, paper_delay_ms, live_cushion_cents, fast_move_cents, fast_seconds, max_past_cents,
            {", ".join(REST_COLUMNS)}
@@ -420,7 +520,7 @@ INSTRUMENT_GROUPS = {
 }
 DAILY_CLOSE = "5PM ET"  # Kalshi's daily Bitcoin event closes then (extras.hour_label's "5PM ET Dec 11")
 FOOTBALL = ("KXNFL", "KXNCAAF")
-BASKETBALL = ("KXNBA", "KXNCAAMB")
+BASKETBALL = ("KXNBA", "KXNCAAMB", "KXNCAAWB")
 HOCKEY = ("KXNHL",)
 TENNIS = ("KXATP", "KXWTA")
 
@@ -444,6 +544,52 @@ def instrument_group(market: dict) -> str | None:
     if group.startswith(TENNIS):
         return "tennis"
     return None
+
+
+# Each instrument group's subgroups (the settings tab's white rows): a sport's leagues, each with its own
+# optional settings over its group's, and switched off on its own (Options.off_subgroups). Bitcoin's
+# three groups sit under one family row, BTC_FAMILY, whose settings are theirs unless they have their own.
+SUBGROUPS: dict[str, list[tuple[str, str]]] = {
+    "football": [("football.nfl", "NFL"), ("football.college", "College")],
+    "basketball": [("basketball.nba", "NBA"), ("basketball.college", "College"), ("basketball.women_college", "Women's college")],
+    "hockey": [("hockey.nhl", "NHL")],
+    "tennis": [("tennis.atp", "ATP"), ("tennis.wta", "WTA")],
+    "soccer": [("soccer.epl", "Premier League"), ("soccer.laliga", "La Liga"), ("soccer.seriea", "Serie A"),
+               ("soccer.bundesliga", "Bundesliga"), ("soccer.ucl", "Champions League"), ("soccer.mls", "MLS")],
+}
+SUBGROUP_IDS = [sub for subs in SUBGROUPS.values() for sub, _ in subs]
+BTC_FAMILY = "btc"
+BTC_GROUP_IDS = ("btc_daily", "btc_hourly", "btc_15m")
+# the keys group_options can have: each family, group and subgroup, top down
+OPTION_SCOPES = [s for g in INSTRUMENT_GROUPS for s in ([BTC_FAMILY] if g == "btc_daily" else []) + [g] + [x for x, _ in SUBGROUPS.get(g, [])]]
+_LEAGUE_PREFIXES = (("KXNFL", "football.nfl"), ("KXNCAAF", "football.college"), ("KXNBA", "basketball.nba"),
+                    ("KXNCAAMB", "basketball.college"), ("KXNCAAWB", "basketball.women_college"), ("KXNHL", "hockey.nhl"), ("KXATP", "tennis.atp"), ("KXWTA", "tennis.wta"))
+_SOCCER_LEAGUES = {name: sub for sub, name in SUBGROUPS["soccer"]}
+
+
+def subgroup(market: dict) -> str | None:
+    """A market's subgroup (SUBGROUPS): its league, from its Kalshi event (a soccer market's: the league its
+    kind starts with). None for Bitcoin's, or one not known."""
+    group = market.get("group") or ""
+    if group == "SOCCER":
+        return _SOCCER_LEAGUES.get((market.get("kind") or "").split(" · ")[0])
+    return next((sub for prefix, sub in _LEAGUE_PREFIXES if group.startswith(prefix)), None)
+
+
+def scope_chain(group: str | None, sub: str | None = None) -> list[str]:
+    """The group_options keys a market's settings come from, broadest first: Bitcoin's family, its group, its subgroup."""
+    chain = [BTC_FAMILY] if group in BTC_GROUP_IDS else []
+    return chain + ([group] if group else []) + ([sub] if sub else [])
+
+
+def scope_name(scope: str) -> str:
+    if scope == BTC_FAMILY:
+        return "BTC"
+    for group, subs in SUBGROUPS.items():
+        for sub, name in subs:
+            if sub == scope:
+                return f"{INSTRUMENT_GROUPS[group].split(' (')[0]} · {name}"
+    return INSTRUMENT_GROUPS.get(scope, scope)
 
 
 def _types() -> dict[str, list[tuple[str, str]]]:
@@ -482,6 +628,8 @@ def tradeable_in(options: "Options", market: dict) -> bool:
     group = instrument_group(market)
     if group not in options.instrument_groups:
         return False
+    if options.off_subgroups and subgroup(market) in options.off_subgroups:
+        return False  # its league is switched off
     off = (options.off_types or {}).get(group)
     return not off or market_type(market) not in off
 
@@ -559,6 +707,10 @@ class Options:
     # resting: the least Kalshi depth to hedge on, times the quantity, from its best price to the hedge's
     # worst (trading/resting.py); less pulls the order at once. None: off
     rest_min_depth: float | None = None
+    # a fast market is sat out this many seconds after its last fast move, then traded and quoted again
+    fast_pause_seconds: float = 0.0
+    # the subgroups (leagues, SUBGROUP_IDS) switched off: their markets aren't traded though their group is on
+    off_subgroups: list[str] = field(default_factory=list)
 
     def delay(self, live: bool) -> int:
         """Milliseconds to hold a new order back: none for a live one, or with paper latency off."""
@@ -571,7 +723,7 @@ def check_options(paper_delay_on: bool, paper_delay_ms, cushion_cents, fast_move
                   market_hedge_cents=None, instrument_groups=None, rest_hold_cents=None, hedge_step_cents=2.0,
                   group_options=None, min_bid_cents=None, max_ask_cents=None, skip_mid_from_cents=None,
                   skip_mid_to_cents=None, skip_mid2_from_cents=None, skip_mid2_to_cents=None, off_types=None, quantity=None, edge_cents=None,
-                  rest_min_depth=None) -> Options:
+                  rest_min_depth=None, fast_pause_seconds=0.0, off_subgroups=None) -> Options:
     """Options, checked (raises ValueError). `group_options`: each group's own values (see for_group),
     each checked as the settings that group's markets would trade under."""
     from trading import live_orders
@@ -623,6 +775,10 @@ def check_options(paper_delay_on: bool, paper_delay_ms, cushion_cents, fast_move
         raise ValueError(f"the edge must be 0 to {MAX_EDGE * 100:g} cents")
     if rest_min_depth is not None and not 0 < rest_min_depth <= MAX_MIN_DEPTH:
         raise ValueError(f"the least Kalshi depth must be above 0 and at most {MAX_MIN_DEPTH} times the quantity")
+    if fast_pause_seconds is None or not 0 <= fast_pause_seconds <= MAX_FAST_PAUSE_SECONDS:
+        raise ValueError(f"the fast-market pause must be 0 to {MAX_FAST_PAUSE_SECONDS} seconds")
+    if unknown := [s for s in (off_subgroups or []) if s not in SUBGROUP_IDS]:
+        raise ValueError(f"unknown subgroups: {', '.join(map(str, unknown))}")
     groups = list(INSTRUMENT_GROUPS) if instrument_groups is None else list(instrument_groups)
     if unknown := [g for g in groups if g not in INSTRUMENT_GROUPS]:
         raise ValueError(f"unknown instrument groups: {', '.join(map(str, unknown))}")
@@ -636,7 +792,8 @@ def check_options(paper_delay_on: bool, paper_delay_ms, cushion_cents, fast_move
                       skip_mid_from_cents=cents(skip_mid_from_cents), skip_mid_to_cents=cents(skip_mid_to_cents),
                       skip_mid2_from_cents=cents(skip_mid2_from_cents), skip_mid2_to_cents=cents(skip_mid2_to_cents),
                       quantity=None if quantity is None else int(quantity), edge_cents=cents(edge_cents),
-                      rest_min_depth=cents(rest_min_depth))
+                      rest_min_depth=cents(rest_min_depth), fast_pause_seconds=round(float(fast_pause_seconds), 1),
+                      off_subgroups=[s for s in SUBGROUP_IDS if s in (off_subgroups or [])])
     off: dict[str, list[str]] = {}
     for group, keys in (off_types or {}).items():
         if group not in MARKET_TYPES:
@@ -648,22 +805,29 @@ def check_options(paper_delay_on: bool, paper_delay_ms, cushion_cents, fast_move
             off[group] = [k for k in known if k in keys]  # in order, once each
     options.off_types = {g: off[g] for g in MARKET_TYPES if g in off}
     checked: dict[str, dict] = {}
-    for group, values in (group_options or {}).items():
-        if group not in INSTRUMENT_GROUPS:
+    given = group_options or {}
+    for group, values in given.items():
+        if group not in OPTION_SCOPES:
             raise ValueError(f"unknown instrument group: {group}")
         if not isinstance(values, dict):
-            raise ValueError(f"{INSTRUMENT_GROUPS[group]}'s settings must be a set of values")
+            raise ValueError(f"{scope_name(group)}'s settings must be a set of values")
         if unknown := [k for k in values if k not in GROUP_KEYS]:
             raise ValueError(f"these can't be set per group: {', '.join(map(str, unknown))}")
         if not values:
             continue
-        mine = {k: v for k, v in asdict(options).items() if k not in ("group_options", "off_types")} | values
+        # checked as the markets it covers trade: over its family's and group's own values
+        parent = next((g for g, subs in SUBGROUPS.items() if group in dict(subs)), None)
+        above = [BTC_FAMILY] if group in BTC_GROUP_IDS else [parent] if parent else []
+        mine = {k: v for k, v in asdict(options).items() if k not in ("group_options", "off_types", "off_subgroups")}
+        for scope in above:
+            mine |= given.get(scope) or {}
+        mine |= values
         try:
             merged = check_options(**mine)
         except ValueError as error:
-            raise ValueError(f"{INSTRUMENT_GROUPS[group]}: {error}") from error
+            raise ValueError(f"{scope_name(group)}: {error}") from error
         checked[group] = {k: getattr(merged, k) for k in GROUP_KEYS if k in values}
-    options.group_options = {g: checked[g] for g in INSTRUMENT_GROUPS if g in checked}  # in order
+    options.group_options = {g: checked[g] for g in OPTION_SCOPES if g in checked}  # in order
     return options
 
 
@@ -674,12 +838,17 @@ GROUP_KEYS = ("rest_edge_cents", "worst_hedge_cents", "hedge_step_cents", "rest_
               "settle_stop_seconds", "market_hedge", "market_hedge_cents", "fast_move_cents", "fast_seconds",
               "max_past_cents", "min_bid_cents", "max_ask_cents",
               "skip_mid_from_cents", "skip_mid_to_cents", "skip_mid2_from_cents", "skip_mid2_to_cents",
-              "quantity", "edge_cents", "rest_min_depth")
+              "quantity", "edge_cents", "rest_min_depth", "fast_pause_seconds")
 
 
-def for_group(options: Options, group: str | None) -> Options:
-    """The settings a market in `group` trades under: the group's own values over the rest."""
-    values = options.group_options.get(group or "") if options.group_options else None
+def for_group(options: Options, group: str | None, sub: str | None = None) -> Options:
+    """The settings a market in `group` (and subgroup `sub`) trades under: its subgroup's own values over
+    its group's, over Bitcoin's family's (a Bitcoin group), over the rest."""
+    if not options.group_options:
+        return options
+    values: dict = {}
+    for scope in scope_chain(group, sub):
+        values |= options.group_options.get(scope) or {}
     return replace(options, **values) if values else options
 
 
@@ -699,12 +868,13 @@ def load_options() -> Options:
                    number(row[16]), 2.0 if row[17] is None else float(row[17]),
                    # each group's own values, as saved (checked when saved); a group or key no longer known is left out
                    {g: {k: v for k, v in values.items() if k in GROUP_KEYS}
-                    for g, values in (row[18] or {}).items() if g in INSTRUMENT_GROUPS and isinstance(values, dict)},
+                    for g, values in (row[18] or {}).items() if g in OPTION_SCOPES and isinstance(values, dict)},
                    number(row[19]), number(row[20]), number(row[21]), number(row[22]), number(row[23]), number(row[24]),
                    # each group's kinds of market switched off, as saved; a kind no longer known is left out
                    {g: [k for k, _ in MARKET_TYPES[g] if k in keys] for g, keys in (row[25] or {}).items()
                     if g in MARKET_TYPES and isinstance(keys, list)},
-                   rest_min_depth=number(row[26]))
+                   rest_min_depth=number(row[26]), fast_pause_seconds=float(row[27] or 0),
+                   off_subgroups=[s for s in SUBGROUP_IDS if s in (row[28] or [])])
 
 
 def save_options(options: Options) -> None:

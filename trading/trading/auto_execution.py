@@ -21,13 +21,13 @@ class AutoExecution:
 
     def options_for(self, symbol: str) -> auto_trader.Options:
         """The settings a market trades under: its instrument group's own values over the rest (the settings tab)."""
-        group = self.symbol_groups.get(symbol)
+        group = (self.symbol_groups.get(symbol), self.symbol_subgroups.get(symbol))
         cached = getattr(self, "_group_options", None)
         if cached is None or cached[0] is not self.options:
             cached = self._group_options = (self.options, {})
         found = cached[1].get(group)
         if found is None:
-            found = cached[1][group] = auto_trader.for_group(self.options, group)  # once per group, until the settings change
+            found = cached[1][group] = auto_trader.for_group(self.options, *group)  # once per subgroup, until the settings change
         return found
 
     def quantity_for(self, symbol: str) -> int:
@@ -93,7 +93,8 @@ class AutoExecution:
                 activity.note = f"Skipped: {outside}"
                 self.publish_paper()
             return None
-        risky = auto_trader.too_risky(self.options_for(symbol), self.moves, symbol, details.get("past", 0.0), PLATFORMS)
+        risky = auto_trader.too_risky(self.options_for(symbol), self.moves, symbol, details.get("past", 0.0), PLATFORMS,
+                                      pauses=self.fast_pauses)
         if risky:
             activity = auto.note(symbol)
             if activity.note != risky:
@@ -307,7 +308,8 @@ class AutoExecution:
         """The markets the auto trader can trade: those in the trading screen's market picker (the
         games on show, every game's extra markets listed, and Bitcoin's), not finished, with their
         Kalshi volume, both platforms' contracts traded in the last 5 minutes (volume_5m, and each
-        platform's in volume_5m_by), and when each starts (a game) or settles (Bitcoin's)."""
+        platform's in volume_5m_by), its volatility (cents its mid moved over the last hour), and when
+        each starts (a game) or settles (Bitcoin's)."""
         shown = self.games()
         matchups = {g["symbol"]: m for g, m in zip(shown, self.matchups)}  # games() is in matchups' order
 
@@ -333,6 +335,7 @@ class AutoExecution:
             by = {"Kalshi": self.traded_5m["Kalshi"].get(m["kalshi_ticker"]),
                   "Polymarket": self.traded_5m["Polymarket"].get(m["polymarket_market"])}
             m["volume_5m_by"], m["volume_5m"] = by, round(sum(by.values()), 2)
+            m["volatility"] = self.volatility.of(m["symbol"])  # cents its mid moved over the last hour
         return markets
 
     def volume_markets(self) -> list[str]:
@@ -363,6 +366,7 @@ class AutoExecution:
         outside the settings tab's price range (its group's) isn't picked. True if they changed."""
         before = self.auto.selected
         self.symbol_groups.update({m["symbol"]: auto_trader.instrument_group(m) for m in markets})
+        self.symbol_subgroups.update({m["symbol"]: auto_trader.subgroup(m) for m in markets})
         order_store.groups.update(self.symbol_groups)  # new orders are saved with their market's group
         self.auto.select([m for m in markets if auto_trader.tradeable_in(self.options, m)
                           and not auto_trader.outside_range(self.options_for(m["symbol"]), self.latest.get(m["symbol"]))])

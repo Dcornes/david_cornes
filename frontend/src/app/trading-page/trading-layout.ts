@@ -9,6 +9,7 @@ export const PANELS = {
   spread: 'Kalshi − Polymarket spread',
   ladder: 'Spread book',
   entry: 'Order entry',
+  outright: 'Outright ladder',
 } as const;
 
 export type PanelId = keyof typeof PANELS;
@@ -58,6 +59,7 @@ export function defaultLayout(): Layout {
         panels: [
           { id: 'ladder', height: 820 },
           { id: 'entry', height: 270 },
+          { id: 'outright', height: 700 },
         ],
       },
     ],
@@ -165,7 +167,7 @@ export function parseLayout(text: string | null): Layout {
     const placed = new Set(kept.flatMap((c) => c.panels.map((p) => p.id)));
     for (const id of Object.keys(PANELS) as PanelId[]) {
       if (!placed.has(id)) {
-        kept[kept.length - 1].panels.push({ id, height: 250 });
+        kept[kept.length - 1].panels.push({ id, height: id === 'outright' ? 700 : 250 });
       }
     }
     return { columns: kept };

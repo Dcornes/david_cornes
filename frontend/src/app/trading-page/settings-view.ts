@@ -1,5 +1,5 @@
 import { NgTemplateOutlet } from '@angular/common';
-import { Component, computed, input, output, signal } from '@angular/core';
+import { Component, computed, effect, input, output, signal } from '@angular/core';
 import { PaperState, RestingState, TradingOptions } from '../predictions-page/paper';
 
 /** The server's limits (trading/trading/auto_trader.py MAX_DELAY_MS, live_orders.py MAX_CUSHION_CENTS). */
@@ -20,7 +20,7 @@ export const MAX_SETTLE_STOP_SECONDS = 3600;
 export type GroupKey = 'rest_edge_cents' | 'worst_hedge_cents' | 'hedge_step_cents' | 'rest_hold_cents' | 'min_rest_ms'
   | 'settle_stop_seconds' | 'market_hedge' | 'market_hedge_cents' | 'fast_move_cents' | 'fast_seconds' | 'max_past_cents'
   | 'min_bid_cents' | 'max_ask_cents' | 'skip_mid_from_cents' | 'skip_mid_to_cents' | 'skip_mid2_from_cents' | 'skip_mid2_to_cents'
-  | 'quantity' | 'edge_cents' | 'rest_min_depth';
+  | 'quantity' | 'edge_cents' | 'rest_min_depth' | 'fast_pause_seconds';
 /** Those that can be off (null). */
 const NULLABLE: string[] = ['rest_hold_cents', 'rest_min_depth', 'market_hedge_cents', 'fast_move_cents', 'max_past_cents', 'min_bid_cents', 'max_ask_cents',
   'skip_mid_from_cents', 'skip_mid_to_cents', 'skip_mid2_from_cents', 'skip_mid2_to_cents'];
@@ -42,6 +42,60 @@ export function groupName(id: string | null | undefined): string {
   return id ? (INSTRUMENT_GROUPS.find((g) => g.id === id)?.short ?? id) : '';
 }
 
+/** A grey row of the settings grid (an instrument group, or Bitcoin's three) and the rows under it. */
+interface Family {
+  id: string;
+  name: string;
+  btc: boolean;
+  subs: { id: string; name: string }[];
+}
+
+/** A column of the settings grid: a setting each group and league can have its own value for. */
+interface GridColumn {
+  key: GroupKey;
+  label: string;
+  unit: string;
+  section: string;
+  title: string;
+  /** Only with this order type. */
+  only?: 'ioc' | 'rest';
+}
+
+const GRID_COLUMNS: GridColumn[] = [
+  { key: 'quantity', label: 'Quantity', unit: '', section: 'Size', title: "Contracts a trade (a resting order's size). 0: not traded." },
+  { key: 'edge_cents', label: 'Edge', unit: ' ¢', section: 'Size', only: 'ioc', title: 'Wanted past the adjusted breakeven before both legs go.' },
+  { key: 'rest_edge_cents', label: 'Edge', unit: ' ¢', section: 'Resting orders', only: 'rest', title: "Beyond Kalshi's taker fee." },
+  { key: 'worst_hedge_cents', label: 'Worst hedge', unit: ' ¢', section: 'Resting orders', only: 'rest', title: "How far past Kalshi's price the first hedge try may fill." },
+  { key: 'hedge_step_cents', label: 'Hedge step', unit: ' ¢', section: 'Resting orders', only: 'rest', title: 'Each hedge try after the first, this much worse.' },
+  { key: 'min_rest_ms', label: 'Rest at least', unit: ' ms', section: 'Resting orders', only: 'rest', title: 'Before an order is moved to a better price (it is still pulled at once when it stops clearing the edge).' },
+  { key: 'rest_hold_cents', label: 'Hold until Kalshi moves', unit: ' ¢', section: 'Resting orders', only: 'rest', title: "An order stays put until Kalshi moves more than this from the price it was priced against: fewer moves, but it may clear up to this much less than the edge. Off: moved or pulled as soon as Kalshi's price changes it." },
+  { key: 'rest_min_depth', label: 'Least Kalshi depth', unit: ' ×', section: 'Resting orders', only: 'rest', title: "An order is pulled when Kalshi has less than this many times its quantity to hedge on, counting every price from Kalshi's best to the worst hedge (plus the hold). Each side is checked on its own. Off: it only needs its quantity at Kalshi's best price." },
+  { key: 'settle_stop_seconds', label: 'Stop before settlement', unit: ' s', section: 'Resting orders', only: 'rest', title: 'Bitcoin markets: no resting orders this close to settlement.' },
+  { key: 'market_hedge', label: 'Market hedge', unit: '', section: 'Market hedge', title: "Live: a leg that doesn't fill right away is sent again as a market order for what's missing (resting orders' hedges after their last try). Paper trades are not affected." },
+  { key: 'market_hedge_cents', label: 'Worst price', unit: ' ¢', section: 'Market hedge', title: 'The market hedge buys at most this far above, and sells at least this far below, the price seen. Off: no cap (99¢ to buy, 1¢ to sell).' },
+  { key: 'fast_move_cents', label: 'Fast market move', unit: ' ¢', section: 'Skip risky prices', title: 'Skips (and pulls resting orders) while either platform has moved this much or more within the window. Off: no fast-market check.' },
+  { key: 'fast_seconds', label: 'Window', unit: ' s', section: 'Skip risky prices', title: 'The fast-market window.' },
+  { key: 'fast_pause_seconds', label: 'Pause', unit: ' s', section: 'Skip risky prices', title: 'After a fast move, the market is sat out this long, then traded and quoted again. 0: once the move has left the window.' },
+  { key: 'max_past_cents', label: 'Most past threshold', unit: ' ¢', section: 'Skip risky prices', title: 'Skips a book more than this past the threshold (likely a stale quote). Off: any edge is traded.' },
+  { key: 'min_bid_cents', label: 'Lowest bid', unit: ' ¢', section: 'Which prices it quotes', title: 'Only markets where both exchanges bid this or more (no bid: skipped).' },
+  { key: 'max_ask_cents', label: 'Highest ask', unit: ' ¢', section: 'Which prices it quotes', title: 'Only markets where both exchanges ask this or less (no ask: skipped).' },
+  { key: 'skip_mid_from_cents', label: 'Skip mids from', unit: ' ¢', section: 'Which prices it quotes', title: 'Skips markets whose mid (both exchanges averaged) is in this band (set both ends).' },
+  { key: 'skip_mid_to_cents', label: 'to', unit: ' ¢', section: 'Which prices it quotes', title: 'The end of the band of mids skipped.' },
+  { key: 'skip_mid2_from_cents', label: 'Also skip from', unit: ' ¢', section: 'Which prices it quotes', title: 'A second band of mids to skip (set both ends).' },
+  { key: 'skip_mid2_to_cents', label: 'to', unit: ' ¢', section: 'Which prices it quotes', title: 'The end of the second band.' },
+];
+
+const FOLDED_KEY = 'settings-folded-groups';
+
+function readFolded(): string[] {
+  try {
+    const saved = JSON.parse(localStorage.getItem(FOLDED_KEY) ?? '[]');
+    return Array.isArray(saved) ? saved.filter((x) => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
 @Component({
   selector: 'app-settings-view',
   imports: [NgTemplateOutlet],
@@ -49,88 +103,13 @@ export function groupName(id: string | null | undefined): string {
     <div class="settings-tab">
       @if (shown(); as o) {
         <form (submit)="$event.preventDefault(); submit()">
-          <section class="groups" aria-labelledby="groups-title" [class.changed]="isChanged('instrument_groups') || groupChanged('instrument_groups')">
-            <h3 id="groups-title">Active instrument groups</h3>
-            <div class="choices" role="group" aria-labelledby="groups-title">
-              @for (g of groups; track g.id) {
-                @let on = groupOn(o, g.id);
-                <label class="choice" [class.on]="on">
-                  <input #groupBox class="group-box" type="checkbox" [checked]="on" [disabled]="saving()" (change)="edit({ instrument_groups: toggled(o, g.id, groupBox.checked) })" />
-                  {{ g.name }}
-                </label>
-              }
-            </div>
-            <span class="muted">The auto trader trades only markets in the groups ticked (its resting orders too), every market of their games: winner, spreads, totals and player props (pick which kinds with the dropdown on a group's name in the table). Unticking a group pulls its resting orders.</span>
-            @if (o.instrument_groups && o.instrument_groups.length === 0) {
-              <span class="error">No group is on: the auto trader has no markets to trade.</span>
-            }
-          </section>
-          <table class="settings">
-            <colgroup><col class="label-col" /><col class="value-col" />@for (g of groups; track g.id) {<col class="group-col" />}<col /></colgroup>
-            <thead><tr><th scope="col">Setting</th><th scope="col" title="The value for every group that has none of its own">All groups</th>
-              @for (g of groups; track g.id) {
-                @let kinds = typesOf(o, g.id);
-                <th scope="col" class="group" [class.changed]="typesChanged(g.id)" [title]="g.name + ': its own value (empty: the value for all groups)'">
-                  @if (kinds.length > 1) {
-                    @let off = offCount(o, g.id);
-                    <details class="kinds">
-                      <summary [attr.aria-label]="'Kinds of market ' + g.name + ' trades' + (off ? ': ' + off + ' off' : '')">{{ g.short }}@if (off) {<span class="off-count">{{ kinds.length - off }}/{{ kinds.length }}</span>}</summary>
-                      <div class="kinds-menu" role="group" [attr.aria-label]="'Kinds of market ' + g.name + ' trades'">
-                        @for (k of kinds; track k[0]) {
-                          <label><input #kindBox type="checkbox" [checked]="typeOn(o, g.id, k[0])" [disabled]="saving()"
-                                        (change)="setType(o, g.id, k[0], kindBox.checked)" /> {{ k[1] }}</label>
-                        }
-                        <span class="muted small">Unticked kinds aren't traded (their resting orders are pulled). Save to apply.</span>
-                      </div>
-                    </details>
-                  } @else { {{ g.short }} }
-                </th>
-              }
-              <th scope="col">What it does</th></tr></thead>
-
-            <ng-template #perGroup let-key="key" let-label="label">
-              @for (g of groups; track g.id) {
-                @let own = groupValue(o, g.id, key);
-                <td class="group" [class.set]="own !== undefined">
-                  @if (key === 'market_hedge') {
-                    <select [value]="own === undefined ? '' : own ? 'on' : 'off'" [disabled]="saving()" [attr.aria-label]="label + ', ' + g.short"
-                      (change)="editGroup(g.id, key, $any($event.target).value)">
-                      <option value="">{{ o.market_hedge ? 'On' : 'Off' }} (all)</option><option value="on">On</option><option value="off">Off</option>
-                    </select>
-                  } @else {
-                    <input type="text" inputmode="decimal" class="num" [value]="own === undefined ? '' : own === null ? 'off' : own"
-                      [placeholder]="allValue(o, key)" [disabled]="saving()" [attr.aria-label]="label + ', ' + g.short"
-                      [title]="nullable(key) ? 'Empty: the value for all groups. A number, or off.' : 'Empty: the value for all groups.'"
-                      (input)="editGroup(g.id, key, $any($event.target).value)" />
-                  }
-                </td>
-              }
-            </ng-template>
-
-
-            <tbody aria-labelledby="size-title">
-              <tr class="section"><th [attr.colspan]="cols" id="size-title">Size</th></tr>
-              <tr [class.changed]="isChanged('quantity') || groupChanged('quantity')">
-                <th scope="row"><label for="s-qty">Quantity</label></th>
-                <td><input id="s-qty" #qtyBox type="number" class="num" min="0" step="1" [value]="o.quantity ?? 0" [disabled]="saving()" (input)="edit({ quantity: need(qtyBox) })" /></td>
-                <ng-container *ngTemplateOutlet="perGroup; context: { key: 'quantity', label: 'Quantity' }" />
-                <td class="muted">Contracts a trade (a resting order's size). 0: that group isn't traded.</td>
-              </tr>
-              @if (o.order_type !== 'rest') {
-                <tr [class.changed]="isChanged('edge_cents') || groupChanged('edge_cents')">
-                  <th scope="row"><label for="s-ioc-edge">Edge</label></th>
-                  <td><input id="s-ioc-edge" #iocEdgeBox type="number" class="num" min="0" max="50" step="0.5" [value]="o.edge_cents ?? 1" [disabled]="saving()" (input)="edit({ edge_cents: need(iocEdgeBox) })" /> ¢</td>
-                  <ng-container *ngTemplateOutlet="perGroup; context: { key: 'edge_cents', label: 'Edge' }" />
-                  <td class="muted">Wanted past the adjusted breakeven before both legs go.</td>
-                </tr>
-              }
-            </tbody>
-
-            <tbody aria-labelledby="order-type-title">
-              <tr class="section"><th [attr.colspan]="cols" id="order-type-title">Auto trader’s order type</th></tr>
-              <tr [class.changed]="isChanged('order_type') || groupChanged('order_type')">
+          <table class="settings general">
+            <colgroup><col class="label-col" /><col class="value-col" /><col /></colgroup>
+            <thead><tr><th scope="col">General</th><th scope="col">Value</th><th scope="col">What it does</th></tr></thead>
+            <tbody>
+              <tr [class.changed]="isChanged('order_type')">
                 <th scope="row">Order type</th>
-                <td [attr.colspan]="cols - 1">
+                <td colspan="2">
                   <div class="choices" role="radiogroup" aria-label="Order type">
                     <label class="choice" [class.on]="(o.order_type ?? 'ioc') === 'ioc'">
                       <input type="radio" name="order-type" value="ioc" [checked]="(o.order_type ?? 'ioc') === 'ioc'" [disabled]="saving()" (change)="edit({ order_type: 'ioc' })" />
@@ -153,189 +132,153 @@ export function groupName(id: string | null | undefined): string {
                 </td>
               </tr>
               @if (o.order_type === 'rest') {
-                <tr [class.changed]="isChanged('rest_edge_cents') || groupChanged('rest_edge_cents')">
-                  <th scope="row"><label for="s-edge">Edge</label></th>
-                  <td><input id="s-edge" #edgeBox type="number" class="num" min="0" [max]="maxGuard" step="0.5" [value]="o.rest_edge_cents ?? 3" [disabled]="saving()" (input)="edit({ rest_edge_cents: need(edgeBox) })" /> ¢</td>
-                  <ng-container *ngTemplateOutlet="perGroup; context: { key: 'rest_edge_cents', label: 'Edge' }" />
-                <td class="muted">Beyond Kalshi’s taker fee.</td>
-                </tr>
-                <tr [class.changed]="isChanged('worst_hedge_cents') || groupChanged('worst_hedge_cents')">
-                  <th scope="row"><label for="s-worst">Worst hedge</label></th>
-                  <td><input id="s-worst" #worstBox type="number" class="num" min="0" [max]="maxGuard" step="0.5" [value]="o.worst_hedge_cents ?? 2" [disabled]="saving()" (input)="edit({ worst_hedge_cents: need(worstBox) })" /> ¢</td>
-                  <ng-container *ngTemplateOutlet="perGroup; context: { key: 'worst_hedge_cents', label: 'Worst hedge' }" />
-                <td class="muted">How far past Kalshi’s price the first hedge try may fill.</td>
-                </tr>
-                <tr [class.changed]="isChanged('hedge_step_cents') || groupChanged('hedge_step_cents')">
-                  <th scope="row"><label for="s-step">Hedge step</label></th>
-                  <td><input id="s-step" #stepBox type="number" class="num" min="0" [max]="maxGuard" step="0.5" [value]="o.hedge_step_cents ?? 2" [disabled]="saving()" aria-label="Each hedge try after the first, this many cents worse" (input)="edit({ hedge_step_cents: need(stepBox) })" /> ¢</td>
-                  <ng-container *ngTemplateOutlet="perGroup; context: { key: 'hedge_step_cents', label: 'Hedge step' }" />
-                <td class="muted">Each try after the first, this much worse. Tries: {{ hedgeTries(o) }}{{ o.market_hedge ? ', then at market' : '' }}.</td>
-                </tr>
-                <tr [class.changed]="isChanged('unhedged_cap') || groupChanged('unhedged_cap')">
+                <tr [class.changed]="isChanged('unhedged_cap')">
                   <th scope="row"><label for="s-cap">Most unhedged</label></th>
                   <td><input id="s-cap" #capBox type="number" class="num" min="0" [max]="maxUnhedged" step="1" [value]="o.unhedged_cap ?? 0" [disabled]="saving()" (input)="edit({ unhedged_cap: need(capBox) })" /> contracts</td>
-                  <td [attr.colspan]="groups.length + 1" class="muted">Edge {{ o.rest_edge_cents ?? 3 }}¢ beyond Kalshi’s fee; {{ (o.unhedged_cap ?? 0) === 0 ? 'the first unhedged contract stops it' : 'stops past ' + o.unhedged_cap + ' unhedged contracts' }}.</td>
+                  <td class="muted">{{ (o.unhedged_cap ?? 0) === 0 ? 'The first unhedged contract stops the auto trader.' : 'Stops past ' + o.unhedged_cap + ' unhedged contracts.' }}</td>
                 </tr>
-                <tr [class.changed]="isChanged('rest_markets') || groupChanged('rest_markets')">
+                <tr [class.changed]="isChanged('rest_markets')">
                   <th scope="row"><label for="s-markets">Markets at once</label></th>
                   <td><input id="s-markets" #marketsBox type="number" class="num" min="1" [max]="maxRestMarkets" step="1" [value]="o.rest_markets ?? 3" [disabled]="saving()" (input)="edit({ rest_markets: need(marketsBox) })" /></td>
-                  <td [attr.colspan]="groups.length + 1" class="muted">Markets with resting orders at the same time.</td>
-                </tr>
-                <tr [class.changed]="isChanged('min_rest_ms') || groupChanged('min_rest_ms')">
-                  <th scope="row"><label for="s-rest">Rest at least</label></th>
-                  <td><input id="s-rest" #restBox type="number" class="num" min="0" [max]="maxRestMs" step="250" [value]="o.min_rest_ms ?? 2000" [disabled]="saving()" (input)="edit({ min_rest_ms: need(restBox) })" /> ms</td>
-                  <ng-container *ngTemplateOutlet="perGroup; context: { key: 'min_rest_ms', label: 'Rest at least' }" />
-                <td class="muted">Before an order is moved to a better price (it is still pulled at once when it stops clearing the edge).</td>
-                </tr>
-                <tr [class.changed]="isChanged('rest_hold_cents') || groupChanged('rest_hold_cents')">
-                  <th scope="row"><label for="s-hold">Hold until Kalshi moves</label></th>
-                  <td><input id="s-hold" #holdBox type="number" class="num" min="0" [max]="maxGuard" step="0.5" placeholder="off" [value]="o.rest_hold_cents ?? ''" [disabled]="saving()" aria-label="Hold a resting order until Kalshi moves more than this many cents" (input)="edit({ rest_hold_cents: optional(holdBox) })" /> ¢</td>
-                  <ng-container *ngTemplateOutlet="perGroup; context: { key: 'rest_hold_cents', label: 'Hold until Kalshi moves' }" />
-                <td class="muted">
-                    @if (o.rest_hold_cents) {
-                      An order stays put until Kalshi moves more than {{ o.rest_hold_cents }}¢ from the price it was priced against: it may clear
-                      up to {{ o.rest_hold_cents }}¢ less than the edge ({{ holdNote(o) }}), and its hedge may fill up to {{ (o.worst_hedge_cents ?? 2) + o.rest_hold_cents }}¢ past that price.
-                    } @else {
-                      No hold: each order is moved or pulled as soon as Kalshi’s price changes it.
-                    }
-                  </td>
-                </tr>
-                <tr [class.changed]="isChanged('rest_min_depth') || groupChanged('rest_min_depth')">
-                  <th scope="row"><label for="s-depth">Least Kalshi depth</label></th>
-                  <td><input id="s-depth" #depthBox type="number" class="num" min="0" max="100" step="0.5" placeholder="off" [value]="o.rest_min_depth ?? ''" [disabled]="saving()" (input)="edit({ rest_min_depth: optional(depthBox) })" /> ×</td>
-                  <ng-container *ngTemplateOutlet="perGroup; context: { key: 'rest_min_depth', label: 'Least Kalshi depth' }" />
-                  <td class="muted">
-                    @if (o.rest_min_depth) {
-                      An order is pulled at once when Kalshi has less than {{ o.rest_min_depth }}× its quantity to hedge on, from its best price to the
-                      hedge’s worst ({{ (o.worst_hedge_cents ?? 2) + (o.rest_hold_cents ?? 0) }}¢ past it), and rests again once there’s enough for the least rest.
-                    } @else {
-                      Off: an order only needs its quantity at Kalshi’s best price (and rests through a short gap in it).
-                    }
-                  </td>
-                </tr>
-                <tr [class.changed]="isChanged('settle_stop_seconds') || groupChanged('settle_stop_seconds')">
-                  <th scope="row"><label for="s-settle">Stop before settlement</label></th>
-                  <td><input id="s-settle" #settleBox type="number" class="num" min="0" [max]="maxSettleStop" step="10" [value]="o.settle_stop_seconds ?? 60" [disabled]="saving()" (input)="edit({ settle_stop_seconds: need(settleBox) })" /> s</td>
-                  <ng-container *ngTemplateOutlet="perGroup; context: { key: 'settle_stop_seconds', label: 'Stop before settlement' }" />
-                <td class="muted">Bitcoin markets: no resting orders this close to settlement.</td>
+                  <td class="muted">Markets with resting orders at the same time.</td>
                 </tr>
               }
-            </tbody>
-
-            <tbody aria-labelledby="hedge-title">
-              <tr class="section"><th [attr.colspan]="cols" id="hedge-title">Market hedge</th></tr>
-              <tr [class.changed]="isChanged('market_hedge') || groupChanged('market_hedge')">
-                <th scope="row">Market hedge</th>
-                <td>
-                  <label class="switch" [class.on]="o.market_hedge">
-                    <input #hedgeBox type="checkbox" role="switch" [checked]="!!o.market_hedge" [disabled]="saving()" (change)="edit({ market_hedge: hedgeBox.checked })" />
-                    {{ o.market_hedge ? 'On' : 'Off' }}
-                  </label>
-                </td>
-                <ng-container *ngTemplateOutlet="perGroup; context: { key: 'market_hedge', label: 'Market hedge' }" />
-                <td class="muted">Live: a leg that doesn’t fill right away is sent again as a market order for what’s missing (resting orders’ hedges after their last try). Paper trades are not affected.</td>
-              </tr>
-              <tr [class.changed]="isChanged('market_hedge_cents') || groupChanged('market_hedge_cents')">
-                <th scope="row"><label for="s-hedge-cap">Worst price</label></th>
-                <td><input id="s-hedge-cap" #hedgeCapBox type="number" class="num" min="0" [max]="maxHedgeCap" step="0.5" placeholder="no cap" [value]="o.market_hedge_cents ?? ''" [disabled]="saving()" aria-label="Market hedge worst price, cents past the price seen" (input)="edit({ market_hedge_cents: optional(hedgeCapBox) })" /> ¢</td>
-                <ng-container *ngTemplateOutlet="perGroup; context: { key: 'market_hedge_cents', label: 'Worst price' }" />
-                <td class="muted">{{ o.market_hedge_cents == null ? 'Empty: no cap (99¢ to buy, 1¢ to sell).' : 'Buys at most ' + o.market_hedge_cents + '¢ above, sells at least ' + o.market_hedge_cents + '¢ below the price seen.' }}</td>
-              </tr>
-            </tbody>
-
-            @if (!live()) {
-              <tbody aria-labelledby="latency-title">
-                <tr class="section"><th [attr.colspan]="cols" id="latency-title">Paper latency</th></tr>
-                <tr [class.changed]="isChanged('paper_delay_on') || groupChanged('paper_delay_on')">
+              @if (!live()) {
+                <tr [class.changed]="isChanged('paper_delay_on') || isChanged('paper_delay_ms')">
                   <th scope="row">Paper latency</th>
                   <td>
                     <label class="switch" [class.on]="o.paper_delay_on">
                       <input #latencyBox type="checkbox" role="switch" [checked]="o.paper_delay_on" [disabled]="saving()" (change)="edit({ paper_delay_on: latencyBox.checked })" />
                       {{ o.paper_delay_on ? 'On' : 'Off' }}
                     </label>
+                    <input id="s-delay" #msBox type="number" class="num" min="0" [max]="maxLatency" step="50" [value]="o.paper_delay_ms" [disabled]="saving()" aria-label="Delay" (input)="edit({ paper_delay_ms: need(msBox) })" /> ms
                   </td>
-                  <td [attr.colspan]="groups.length + 1" class="muted">New paper orders reach the paper book this much later, and fill against the prices then. Live orders are never held back.</td>
+                  <td class="muted">New paper orders reach the paper book this much later (0 to {{ maxLatency }} ms; 100–300 ms is typical from home), and fill against the prices then. Live orders are never held back.</td>
                 </tr>
-                <tr [class.changed]="isChanged('paper_delay_ms') || groupChanged('paper_delay_ms')">
-                  <th scope="row"><label for="s-delay">Delay</label></th>
-                  <td><input id="s-delay" #msBox type="number" class="num" min="0" [max]="maxLatency" step="50" [value]="o.paper_delay_ms" [disabled]="saving()" (input)="edit({ paper_delay_ms: need(msBox) })" /> ms</td>
-                  <td [attr.colspan]="groups.length + 1" class="muted">0 to {{ maxLatency }} ms. Around 100–300 ms is typical from a home connection.</td>
-                </tr>
-              </tbody>
-            } @else {
-              <tbody aria-labelledby="cushion-title">
-                <tr class="section"><th [attr.colspan]="cols" id="cushion-title">Live cushion</th></tr>
-                <tr [class.changed]="isChanged('cushion_cents') || groupChanged('cushion_cents')">
-                  <th scope="row"><label for="s-cushion">Cushion</label></th>
+              } @else {
+                <tr [class.changed]="isChanged('cushion_cents')">
+                  <th scope="row"><label for="s-cushion">Live cushion</label></th>
                   <td><input id="s-cushion" #cushionBox type="number" class="num" min="0" [max]="maxCushion" step="0.5" [value]="o.cushion_cents ?? ''" [placeholder]="o.cushion_default" [disabled]="saving()" (input)="edit({ cushion_cents: optional(cushionBox) })" /> ¢</td>
-                  <td [attr.colspan]="groups.length + 1" class="muted">
-                    An IOC leg may fill this much past the price seen. Now {{ o.cushion_cents ?? o.cushion_default }}¢ a leg{{ o.cushion_cents == null ? ' (the default)' : '' }}.
-                    0 to {{ maxCushion }}¢; empty for the default ({{ o.cushion_default }}¢).
-                  </td>
+                  <td class="muted">An IOC leg may fill this much past the price seen. Now {{ o.cushion_cents ?? o.cushion_default }}¢ a leg{{ o.cushion_cents == null ? ' (the default)' : '' }}; empty for the default ({{ o.cushion_default }}¢).</td>
                 </tr>
-              </tbody>
-            }
-
-            <tbody aria-labelledby="skip-title">
-              <tr class="section"><th [attr.colspan]="cols" id="skip-title">Skip risky prices</th></tr>
-              <tr [class.changed]="isChanged('fast_move_cents') || groupChanged('fast_move_cents')">
-                <th scope="row"><label for="s-fast">Fast market: either platform moved</label></th>
-                <td><input id="s-fast" #fastBox type="number" class="num" min="0" [max]="maxGuard" step="0.5" [value]="o.fast_move_cents ?? ''" placeholder="off" [disabled]="saving()" (input)="edit({ fast_move_cents: optional(fastBox) })" /> ¢</td>
-                <ng-container *ngTemplateOutlet="perGroup; context: { key: 'fast_move_cents', label: 'Fast market' }" />
-                <td class="muted">{{ o.fast_move_cents == null ? 'Off.' : 'Skips (and pulls resting orders) while either price has moved ' + o.fast_move_cents + '¢ or more in the last ' + o.fast_seconds + ' s.' }}</td>
-              </tr>
-              <tr [class.changed]="isChanged('fast_seconds') || groupChanged('fast_seconds')">
-                <th scope="row"><label for="s-seconds">within</label></th>
-                <td><input id="s-seconds" #secondsBox type="number" class="num" min="0.5" [max]="maxFastSeconds" step="0.5" [value]="o.fast_seconds" [disabled]="saving()" (input)="edit({ fast_seconds: need(secondsBox) })" /> s</td>
-                <ng-container *ngTemplateOutlet="perGroup; context: { key: 'fast_seconds', label: 'Fast market window' }" />
-                <td class="muted">The fast-market window.</td>
-              </tr>
-              <tr [class.changed]="isChanged('max_past_cents') || groupChanged('max_past_cents')">
-                <th scope="row"><label for="s-past">Most past the threshold</label></th>
-                <td><input id="s-past" #pastBox type="number" class="num" min="0" [max]="maxGuard" step="0.5" [value]="o.max_past_cents ?? ''" placeholder="off" [disabled]="saving()" (input)="edit({ max_past_cents: optional(pastBox) })" /> ¢</td>
-                <ng-container *ngTemplateOutlet="perGroup; context: { key: 'max_past_cents', label: 'Most past the threshold' }" />
-                <td class="muted">{{ o.max_past_cents == null ? 'Off: any edge past the threshold is traded.' : 'Skips a book more than ' + o.max_past_cents + '¢ past the threshold.' }}</td>
-              </tr>
-            </tbody>
-
-            <tbody aria-labelledby="range-title">
-              <tr class="section"><th [attr.colspan]="cols" id="range-title">Which prices it quotes</th></tr>
-              <tr [class.changed]="isChanged('min_bid_cents') || groupChanged('min_bid_cents')">
-                <th scope="row"><label for="s-min-bid">Lowest bid</label></th>
-                <td><input id="s-min-bid" #minBidBox type="number" class="num" min="0" max="100" step="0.5" [value]="o.min_bid_cents ?? ''" placeholder="off" [disabled]="saving()" (input)="edit({ min_bid_cents: optional(minBidBox) })" /> ¢</td>
-                <ng-container *ngTemplateOutlet="perGroup; context: { key: 'min_bid_cents', label: 'Lowest bid' }" />
-                <td class="muted">{{ o.min_bid_cents == null ? 'Off.' : 'Only markets where both exchanges bid ' + o.min_bid_cents + '¢ or more (no bid: skipped).' }}</td>
-              </tr>
-              <tr [class.changed]="isChanged('max_ask_cents') || groupChanged('max_ask_cents')">
-                <th scope="row"><label for="s-max-ask">Highest ask</label></th>
-                <td><input id="s-max-ask" #maxAskBox type="number" class="num" min="0" max="100" step="0.5" [value]="o.max_ask_cents ?? ''" placeholder="off" [disabled]="saving()" (input)="edit({ max_ask_cents: optional(maxAskBox) })" /> ¢</td>
-                <ng-container *ngTemplateOutlet="perGroup; context: { key: 'max_ask_cents', label: 'Highest ask' }" />
-                <td class="muted">{{ o.max_ask_cents == null ? 'Off.' : 'Only markets where both exchanges ask ' + o.max_ask_cents + '¢ or less (no ask: skipped).' }}</td>
-              </tr>
-              <tr [class.changed]="isChanged('skip_mid_from_cents') || groupChanged('skip_mid_from_cents')">
-                <th scope="row"><label for="s-skip-from">Skip mids from</label></th>
-                <td><input id="s-skip-from" #skipFromBox type="number" class="num" min="0" max="100" step="0.5" [value]="o.skip_mid_from_cents ?? ''" placeholder="off" [disabled]="saving()" (input)="edit({ skip_mid_from_cents: optional(skipFromBox) })" /> ¢</td>
-                <ng-container *ngTemplateOutlet="perGroup; context: { key: 'skip_mid_from_cents', label: 'Skip mids from' }" />
-                <td class="muted" rowspan="2">{{ o.skip_mid_from_cents == null || o.skip_mid_to_cents == null ? 'Off: set both ends to skip a middle band.' : 'Skips markets whose mid (both exchanges averaged) is ' + o.skip_mid_from_cents + '–' + o.skip_mid_to_cents + '¢.' }}</td>
-              </tr>
-              <tr [class.changed]="isChanged('skip_mid_to_cents') || groupChanged('skip_mid_to_cents')">
-                <th scope="row"><label for="s-skip-to">to</label></th>
-                <td><input id="s-skip-to" #skipToBox type="number" class="num" min="0" max="100" step="0.5" [value]="o.skip_mid_to_cents ?? ''" placeholder="off" [disabled]="saving()" (input)="edit({ skip_mid_to_cents: optional(skipToBox) })" /> ¢</td>
-                <ng-container *ngTemplateOutlet="perGroup; context: { key: 'skip_mid_to_cents', label: 'Skip mids to' }" />
-              </tr>
-              <tr [class.changed]="isChanged('skip_mid2_from_cents') || groupChanged('skip_mid2_from_cents')">
-                <th scope="row"><label for="s-skip2-from">Also skip mids from</label></th>
-                <td><input id="s-skip2-from" #skip2FromBox type="number" class="num" min="0" max="100" step="0.5" [value]="o.skip_mid2_from_cents ?? ''" placeholder="off" [disabled]="saving()" (input)="edit({ skip_mid2_from_cents: optional(skip2FromBox) })" /> ¢</td>
-                <ng-container *ngTemplateOutlet="perGroup; context: { key: 'skip_mid2_from_cents', label: 'Also skip mids from' }" />
-                <td class="muted" rowspan="2">{{ o.skip_mid2_from_cents == null || o.skip_mid2_to_cents == null ? 'Off: a second band to skip.' : 'Also skips mids ' + o.skip_mid2_from_cents + '–' + o.skip_mid2_to_cents + '¢.' }}</td>
-              </tr>
-              <tr [class.changed]="isChanged('skip_mid2_to_cents') || groupChanged('skip_mid2_to_cents')">
-                <th scope="row"><label for="s-skip2-to">to</label></th>
-                <td><input id="s-skip2-to" #skip2ToBox type="number" class="num" min="0" max="100" step="0.5" [value]="o.skip_mid2_to_cents ?? ''" placeholder="off" [disabled]="saving()" (input)="edit({ skip_mid2_to_cents: optional(skip2ToBox) })" /> ¢</td>
-                <ng-container *ngTemplateOutlet="perGroup; context: { key: 'skip_mid2_to_cents', label: 'Also skip mids to' }" />
-              </tr>
+              }
             </tbody>
           </table>
+
+          <section class="grid-wrap" aria-labelledby="grid-title">
+            <h3 id="grid-title">By instrument</h3>
+            <p class="muted">Grey rows are each group's settings, for every market in it; the rows under a group are its leagues (Bitcoin: its kinds of market), each with
+              optional settings of its own. An empty box uses the row above it (its value shown faintly); "All groups" is the value for every group with none of its own.
+              Type "off" to switch a setting off for that row. Hover a column's name for what it does.</p>
+            @if (!anyOn(o)) {
+              <p class="error">No group is on: the auto trader has no markets to trade.</p>
+            }
+            <div class="grid-scroll">
+              <table class="grid">
+                <thead>
+                  <tr class="sections">
+                    <th scope="col" rowspan="2" class="inst">Instrument</th>
+                    <th scope="col" rowspan="2" class="on-col" title="Trade this group or league. Unticking pulls its resting orders.">Enabled</th>
+                    @for (sec of sectionsOf(o); track sec.name) {
+                      <th scope="colgroup" [attr.colspan]="sec.columns.length" class="sec">{{ sec.name }}</th>
+                    }
+                  </tr>
+                  <tr>
+                    @for (c of columnsOf(o); track c.key) {
+                      <th scope="col" class="col" [title]="c.title">{{ c.label }}<span class="unit">{{ c.unit }}</span></th>
+                    }
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr class="all">
+                    <th scope="row" class="inst">All groups</th>
+                    <td class="on-col"></td>
+                    @for (c of columnsOf(o); track c.key) {
+                      <td [class.cell-changed]="isChanged(c.key)">
+                        @if (c.key === 'market_hedge') {
+                          <select [value]="o.market_hedge ? 'on' : 'off'" [disabled]="saving()" [attr.aria-label]="c.label + ', all groups'" (change)="edit({ market_hedge: $any($event.target).value === 'on' })">
+                            <option value="on" [selected]="o.market_hedge">On</option><option value="off" [selected]="!o.market_hedge">Off</option>
+                          </select>
+                        } @else {
+                          <input type="text" inputmode="decimal" class="num" [value]="baseText(o, c.key)" [placeholder]="nullable(c.key) ? 'off' : ''"
+                                 [disabled]="saving()" [attr.aria-label]="c.label + ', all groups'" (input)="editBase(c.key, $any($event.target).value)" />
+                        }
+                      </td>
+                    }
+                  </tr>
+                  @for (f of families; track f.id) {
+                    @let familyOn = familyOnState(o, f.id);
+                    <tr class="family">
+                      <th scope="row" class="inst">
+                        @if (f.subs.length) {
+                          <button type="button" class="fold" [class.folded]="folded().has(f.id)" [attr.aria-expanded]="!folded().has(f.id)"
+                                  [attr.aria-label]="(folded().has(f.id) ? 'Show ' : 'Hide ') + f.name + '’s ' + (f.btc ? 'kinds' : 'leagues')"
+                                  (click)="fold(f.id)"></button>
+                        }
+                        @let kinds = typesOf(o, f.id);
+                        @if (kinds.length > 1) {
+                          @let off = offCount(o, f.id);
+                          <details class="kinds" [class.changed]="typesChanged(f.id)">
+                            <summary [attr.aria-label]="'Kinds of market ' + f.name + ' trades' + (off ? ': ' + off + ' off' : '')">{{ f.name }}@if (off) {<span class="off-count">{{ kinds.length - off }}/{{ kinds.length }}</span>}</summary>
+                            <div class="kinds-menu" role="group" [attr.aria-label]="'Kinds of market ' + f.name + ' trades'">
+                              @for (k of kinds; track k[0]) {
+                                <label><input #kindBox type="checkbox" [checked]="typeOn(o, f.id, k[0])" [disabled]="saving()"
+                                              (change)="setType(o, f.id, k[0], kindBox.checked)" /> {{ k[1] }}</label>
+                              }
+                              <span class="muted small">Unticked kinds aren't traded (their resting orders are pulled). Save to apply.</span>
+                            </div>
+                          </details>
+                        } @else { {{ f.name }} }
+                      </th>
+                      <td class="on-col">
+                        <input type="checkbox" class="group-box" [checked]="familyOn === 'on'" [indeterminate]="familyOn === 'some'" [disabled]="saving()"
+                               [attr.aria-label]="'Trade ' + f.name" (change)="setFamilyOn(o, f.id, $any($event.target).checked)" />
+                      </td>
+                      @for (c of columnsOf(o); track c.key) {
+                        <ng-container *ngTemplateOutlet="cell; context: { scope: f.id, c: c, name: f.name }" />
+                      }
+                    </tr>
+                    @for (sub of folded().has(f.id) ? [] : f.subs; track sub.id) {
+                      <tr class="sub" [class.off]="familyOn === 'off' && !f.btc">
+                        <th scope="row" class="inst sub-name">{{ sub.name }}</th>
+                        <td class="on-col">
+                          <input type="checkbox" [checked]="subOn(o, f, sub.id)" [disabled]="saving() || (!f.btc && familyOn === 'off')"
+                                 [attr.aria-label]="'Trade ' + f.name + ' · ' + sub.name" (change)="setSubOn(o, f, sub.id, $any($event.target).checked)" />
+                        </td>
+                        @for (c of columnsOf(o); track c.key) {
+                          <ng-container *ngTemplateOutlet="cell; context: { scope: sub.id, c: c, name: f.name + ' · ' + sub.name }" />
+                        }
+                      </tr>
+                    }
+                  }
+                </tbody>
+              </table>
+            </div>
+            <ng-template #cell let-scope="scope" let-c="c" let-name="name">
+              @let own = groupValue(o, scope, c.key);
+              <td [class.set]="own !== undefined" [class.cell-changed]="cellChanged(scope, c.key)">
+                @if (c.key === 'market_hedge') {
+                  <select [value]="own === undefined ? '' : own ? 'on' : 'off'" [disabled]="saving()" [attr.aria-label]="c.label + ', ' + name"
+                          (change)="editGroup(scope, c.key, $any($event.target).value)">
+                    <option value="" [selected]="own === undefined">{{ inherited(o, scope, c.key) }}</option>
+                    <option value="on" [selected]="own === true">On</option><option value="off" [selected]="own === false">Off</option>
+                  </select>
+                } @else {
+                  <input type="text" inputmode="decimal" class="num" [value]="own === undefined ? '' : own === null ? 'off' : own"
+                         [placeholder]="inherited(o, scope, c.key)" [disabled]="saving()" [attr.aria-label]="c.label + ', ' + name"
+                         (input)="editGroup(scope, c.key, $any($event.target).value)" />
+                }
+              </td>
+            </ng-template>
+            <details class="help">
+              <summary>What each setting does</summary>
+              <dl>
+                @for (c of columnsOf(o); track c.key) {
+                  <dt>{{ c.label }}{{ c.unit ? ' (' + c.unit.trim() + ')' : '' }}</dt><dd>{{ c.title }}</dd>
+                }
+              </dl>
+            </details>
+          </section>
 
           <div class="actions">
             <button type="submit" class="primary" [disabled]="!dirty() || saving()">{{ saving() ? 'Saving…' : 'Submit' }}</button>
@@ -380,6 +323,39 @@ export function groupName(id: string | null | undefined): string {
   `,
   styles: `
     .settings-tab { display: grid; gap: 1rem; padding: 0.5rem 0; }
+    .grid-wrap { display: grid; gap: 0.4rem; }
+    .grid-wrap h3 { margin: 0.4rem 0 0; font-size: 0.95rem; }
+    .grid-scroll { overflow: auto; max-height: 75vh; border: 1px solid var(--line); border-radius: 6px; }
+    table.grid { border-collapse: separate; border-spacing: 0; font-size: 0.78rem; font-variant-numeric: tabular-nums; }
+    table.grid th, table.grid td { padding: 0.25rem 0.35rem; border-bottom: 1px solid var(--line); border-right: 1px solid var(--line); white-space: nowrap; text-align: center; background: var(--bg); }
+    table.grid thead th { position: sticky; z-index: 2; background: var(--surface); color: var(--muted); font-weight: 600; font-size: 0.72rem; }
+    table.grid thead tr.sections th { top: 0; }
+    table.grid thead tr:not(.sections) th { top: 1.7rem; }
+    table.grid thead th.sec { color: var(--text); text-align: center; }
+    table.grid .inst { position: sticky; left: 0; z-index: 1; text-align: left; min-width: 9rem; font-weight: 600; }
+    table.grid thead .inst { z-index: 3; }
+    table.grid .on-col { width: 4rem; }
+    table.grid th.col { max-width: 6rem; white-space: normal; line-height: 1.2; cursor: help; }
+    table.grid .unit { color: var(--muted); font-weight: 400; margin-left: 0.15rem; }
+    table.grid tr.all > * { background: color-mix(in srgb, var(--accent) 8%, var(--bg)); font-weight: 600; }
+    .fold { border: 0; background: none; padding: 0 0.3rem 0 0; cursor: pointer; color: var(--muted); font: inherit; vertical-align: baseline; }
+    .fold::before { content: '▾'; display: inline-block; transition: transform 0.15s; }
+    .fold.folded::before { transform: rotate(-90deg); }
+    table.grid th.inst details.kinds { display: inline-block; }
+    table.grid tr.family > * { background: color-mix(in srgb, var(--muted) 28%, var(--bg)); }
+    table.grid tr.sub .sub-name { font-weight: 400; padding-left: 1.4rem; }
+    table.grid tr.sub.off > * { opacity: 0.5; }
+    table.grid .num { width: 3.6rem; padding: 0.1rem 0.25rem; text-align: right; }
+    table.grid select { font: inherit; font-size: 0.75rem; max-width: 5rem; }
+    table.grid td.set .num, table.grid td.set select { border-color: var(--accent); font-weight: 600; }
+    table.grid td.cell-changed { background: color-mix(in srgb, var(--accent) 18%, var(--bg)); }
+    table.grid .kinds-menu { left: 0; transform: none; }
+    table.grid .kinds { position: relative; }
+    .kinds.changed summary { color: var(--accent); }
+    details.help summary { cursor: pointer; font-size: 0.8rem; color: var(--muted); }
+    details.help dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.2rem 0.8rem; font-size: 0.78rem; margin: 0.4rem 0; }
+    details.help dt { font-weight: 600; }
+    details.help dd { margin: 0; color: var(--muted); }
     .group-col { width: 5.5rem; }
     table.settings th.group { font-size: 0.72rem; text-align: center; position: relative; }
     table.settings th.group.changed summary { color: var(--accent); }
@@ -433,6 +409,19 @@ export class SettingsView {
   readonly live = input(false);
   /** The auto trader's resting orders, shown with their settings. */
   readonly resting = input<RestingState | null>(null);
+  /** The groups whose leagues (Bitcoin: kinds) are folded away, kept on this computer. */
+  protected readonly folded = signal<Set<string>>(new Set(readFolded()));
+
+  protected fold(id: string): void {
+    const next = new Set(this.folded());
+    if (!next.delete(id)) {
+      next.add(id);
+    }
+    this.folded.set(next);
+    try {
+      localStorage.setItem(FOLDED_KEY, JSON.stringify([...next]));
+    } catch { /* storage off: folds last until reload */ }
+  }
   /** The server's new state once a change is saved. */
   readonly changed = output<PaperState>();
 
@@ -545,8 +534,117 @@ export class SettingsView {
     return box.value === '' ? null : +box.value;
   }
 
-  /** Columns in the table: the setting, all groups' value, one a group, and what it does. */
-  protected readonly cols = 3 + INSTRUMENT_GROUPS.length;
+  /** The grid's grey rows (each instrument group; Bitcoin's three under one) and their subgroups. */
+  protected readonly families: Family[] = [
+    ...INSTRUMENT_GROUPS.filter((g) => !g.id.startsWith('btc_')).map((g) => ({ id: g.id, name: g.short, btc: false, subs: [] as { id: string; name: string }[] })),
+    { id: 'btc', name: 'BTC', btc: true, subs: [{ id: 'btc_daily', name: 'Daily (5PM ET)' }, { id: 'btc_hourly', name: 'Hourly' }, { id: 'btc_15m', name: '15 minute' }] },
+  ];
+
+  constructor() {
+    // the leagues come with the settings (the server's auto_trader.SUBGROUPS)
+    effect(() => {
+      const subs = this.options()?.subgroups ?? {};
+      for (const f of this.families) {
+        if (!f.btc) {
+          f.subs = (subs[f.id] ?? []).map(([id, name]) => ({ id, name }));
+        }
+      }
+    });
+  }
+
+  /** The grid's columns: the settings each row can have its own value for, by section (those for the order type chosen). */
+  protected columnsOf(o: TradingOptions): GridColumn[] {
+    return GRID_COLUMNS.filter((c) => !c.only || c.only === (o.order_type === 'rest' ? 'rest' : 'ioc'));
+  }
+
+  protected sectionsOf(o: TradingOptions): { name: string; columns: GridColumn[] }[] {
+    const sections: { name: string; columns: GridColumn[] }[] = [];
+    for (const c of this.columnsOf(o)) {
+      const last = sections[sections.length - 1];
+      if (last?.name === c.section) {
+        last.columns.push(c);
+      } else {
+        sections.push({ name: c.section, columns: [c] });
+      }
+    }
+    return sections;
+  }
+
+  /** A setting's value for every group, as its box shows it. */
+  protected baseText(o: TradingOptions, key: GroupKey): string {
+    const value = (o as unknown as Record<string, unknown>)[key];
+    return value == null ? '' : String(value);
+  }
+
+  /** Set the value for all groups: a number, or (empty or "off") off where a setting can be. */
+  protected editBase(key: GroupKey, text: string): void {
+    const t = text.trim().toLowerCase();
+    const value = t === '' || t === 'off' ? (this.nullable(key) ? null : NaN) : Number(t);
+    this.edit({ [key]: value } as Partial<TradingOptions>);
+  }
+
+  /** What a row's empty box stands for: the nearest row above's own value (its subgroup's group, Bitcoin's family), or all groups'. */
+  protected inherited(o: TradingOptions, scope: string, key: GroupKey): string {
+    for (const above of this.chainAbove(scope)) {
+      const own = this.groupValue(o, above, key);
+      if (own !== undefined) {
+        return key === 'market_hedge' ? (own ? 'On' : 'Off') : own === null ? 'off' : String(own);
+      }
+    }
+    if (key === 'market_hedge') {
+      return o.market_hedge ? 'On' : 'Off';
+    }
+    return this.allValue(o, key);
+  }
+
+  private chainAbove(scope: string): string[] {
+    const family = this.families.find((f) => f.subs.some((s) => s.id === scope));
+    return family ? [family.id] : [];
+  }
+
+  /** Whether a family is on: every one of its groups ('on'), some (Bitcoin's), or none. */
+  protected familyOnState(o: TradingOptions, id: string): 'on' | 'some' | 'off' {
+    if (id !== 'btc') {
+      return this.groupOn(o, id) ? 'on' : 'off';
+    }
+    const on = ['btc_daily', 'btc_hourly', 'btc_15m'].filter((g) => this.groupOn(o, g)).length;
+    return on === 3 ? 'on' : on ? 'some' : 'off';
+  }
+
+  protected setFamilyOn(o: TradingOptions, id: string, on: boolean): void {
+    const ids = id === 'btc' ? ['btc_daily', 'btc_hourly', 'btc_15m'] : [id];
+    this.edit({ instrument_groups: INSTRUMENT_GROUPS.map((g) => g.id).filter((g) => (ids.includes(g) ? on : this.groupOn(o, g))) });
+  }
+
+  protected subOn(o: TradingOptions, f: Family, id: string): boolean {
+    return f.btc ? this.groupOn(o, id) : !(o.off_subgroups ?? []).includes(id);
+  }
+
+  protected setSubOn(o: TradingOptions, f: Family, id: string, on: boolean): void {
+    if (f.btc) {
+      this.edit({ instrument_groups: this.toggled(o, id, on) });
+      return;
+    }
+    const off = new Set(o.off_subgroups ?? []);
+    if (on) off.delete(id);
+    else off.add(id);
+    const order = this.families.flatMap((x) => x.subs.map((s) => s.id));
+    this.edit({ off_subgroups: order.filter((s) => off.has(s)) });
+  }
+
+  protected anyOn(o: TradingOptions): boolean {
+    return !o.instrument_groups || o.instrument_groups.length > 0;
+  }
+
+  /** Whether a row's own value for a setting differs from what's saved. */
+  protected cellChanged(scope: string, key: GroupKey): boolean {
+    if (!this.isChanged('group_options')) {
+      return false;
+    }
+    const saved = (this.options()?.group_options?.[scope] as Record<string, unknown> | undefined)?.[key];
+    const now = (this.shown()?.group_options?.[scope] as Record<string, unknown> | undefined)?.[key];
+    return JSON.stringify(saved ?? 'none') !== JSON.stringify(now ?? 'none');
+  }
 
   /** A group's own value for a setting (undefined: none, so the value for all groups; null: off). */
   protected groupValue(o: TradingOptions, group: string, key: GroupKey): number | boolean | null | undefined {
@@ -633,7 +731,8 @@ export class SettingsView {
           skip_mid_from_cents: next.skip_mid_from_cents ?? null, skip_mid_to_cents: next.skip_mid_to_cents ?? null,
           skip_mid2_from_cents: next.skip_mid2_from_cents ?? null, skip_mid2_to_cents: next.skip_mid2_to_cents ?? null,
           off_types: next.off_types ?? {}, quantity: next.quantity ?? null, edge_cents: next.edge_cents ?? null,
-          rest_min_depth: next.rest_min_depth ?? null,
+          rest_min_depth: next.rest_min_depth ?? null, fast_pause_seconds: next.fast_pause_seconds ?? 0,
+          off_subgroups: next.off_subgroups ?? [],
         }),
       });
       if (response.ok) {

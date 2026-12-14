@@ -63,6 +63,7 @@ SPORTS = {"NFL": "nfl", "NBA": "nba", "NCAAF": "cfb", "NCAAMB": "cbb"}
 # under one group, by match. Kalshi's series -> (Polymarket US league, name shown).
 SOCCER_GROUP = "SOCCER"
 SOCCER_LEAGUES = {"KXEPLGAME": ("epl", "Premier League"), "KXLALIGAGAME": ("lal", "La Liga"),
+                  "KXSERIEAGAME": ("sea", "Serie A"), "KXBUNDESLIGAGAME": ("bun", "Bundesliga"),
                   "KXUCLGAME": ("ucl", "Champions League"), "KXMLSGAME": ("mls", "MLS")}
 BTC_SERIES = "KXBTCD"
 # Bitcoin up or down over 15 minutes: YES (Up) if CF Benchmarks' BRTI at the end is at or above

@@ -1,5 +1,5 @@
 import { DatePipe, DecimalPipe } from '@angular/common';
-import { Component, computed, input, OnInit, signal } from '@angular/core';
+import { Component, computed, input, OnInit, output, signal } from '@angular/core';
 import { KalshiHedgeOrder, PaperFill, PaperLeg, PaperOrder, PositionMark } from '../predictions-page/paper';
 import { MarketSnapshot } from '../shared/markets/market-stream';
 import { dayKey, execution, Execution, inDays, presetDays } from './analytics-stats';
@@ -12,6 +12,8 @@ import { Expansion } from './expansion';
  */
 export const TRADES_EXPANSION = new Expansion<string>(false, 'trades-expanded');
 import { TradeReplay } from './trade-replay';
+import { OutrightHint } from './outright-ladder';
+import { OutrightOrder, OutrightOrders } from './outright-orders';
 import { markFill, quoteOf } from './trading-stats';
 
 /** A row of the trades table: a fill, or an order that ended with nothing filled. */
@@ -62,8 +64,12 @@ interface KalshiOrderForm {
 }
 
 /** The exchange fills not sent from here: Kalshi's by order id; Polymarket's (no order id) by market, price, quantity and time. */
-export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], seconds: number): ExchangeFill[] {
-  const kalshiIds = new Set<string>();
+export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], seconds: number, outright: OutrightOrder[] = []): ExchangeFill[] {
+  const kalshiIds = new Set<string>(outright.filter((o) => o.platform === 'Kalshi' && o.order_id).map((o) => o.order_id!));
+  // the outright ladder's Polymarket orders: their trades (no order id given) matched by market and price, up to what each filled,
+  // from when it was placed (a resting order can fill much later); the price in either team's terms, at its limit or average
+  const ladder = outright.filter((o) => o.platform === 'Polymarket' && o.filled > 0)
+    .map((o) => ({ market: o.market, prices: [o.price, o.avg_price].filter((p): p is number => p != null), left: o.filled, from: o.placed_at ? Date.parse(o.placed_at) - seconds * 1000 : -Infinity }));
   const recorded = new Set(fills.flatMap((f) => f.legs.flatMap((l) => (l.manual_hedges ?? []).map((h) => h.fill_id)).filter(Boolean)));
   exchange = exchange.filter((f) => !recorded.has(f.fill_id)); // recorded as a hedge done by hand
   const polymarketLegs: { symbol: string; price: number; left: number; at: number }[] = [];
@@ -87,6 +93,12 @@ export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], secon
       return !f.order_id || !kalshiIds.has(f.order_id);
     }
     const at = f.at ? Date.parse(f.at) : NaN;
+    const sent = ladder.find((o) => o.market === f.market && o.left >= (f.quantity ?? 0) - 1e-9 && f.price != null && !(at < o.from)
+      && o.prices.some((p) => Math.abs(p - f.price!) < 0.0051 || Math.abs(1 - p - f.price!) < 0.0051));
+    if (sent) {
+      sent.left -= f.quantity ?? 0;
+      return false;
+    }
     const leg = polymarketLegs.find((l) => l.symbol === f.symbol && l.left >= (f.quantity ?? 0) - 1e-9 && f.price != null
       && Math.abs(l.price - f.price) < 0.0051 && Math.abs(l.at - at) <= seconds * 1000);
     if (leg) {
@@ -104,7 +116,7 @@ export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], secon
  */
 @Component({
   selector: 'app-trades-view',
-  imports: [DatePipe, DecimalPipe, TradeReplay],
+  imports: [DatePipe, DecimalPipe, OutrightOrders, TradeReplay],
   styleUrl: './sheet.css',
   template: `
     <div class="trades">
@@ -195,7 +207,7 @@ export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], secon
                     } @else { – }
                   </td>
                 }
-                <td class="hedge" [class]="'hedge ' + h.state">{{ h.state === 'hedged' ? 'Yes' : h.state === 'unhedged' ? 'No (' + (h.unhedged | number: '1.0-2') + ')' : h.state === 'waiting' ? 'Waiting' : 'Neither filled' }}@if (byHand(e.fill)) {<span class="tag" title="Hedged by hand, recorded here">by hand</span>}</td>
+                <td class="hedge" [class]="'hedge ' + h.state">{{ h.state === 'hedged' ? 'Yes' : h.state === 'unhedged' ? 'No (' + (h.unhedged | number: '1.0-2') + ')' : h.state === 'waiting' ? 'Waiting' : 'Neither filled' }}@if (byHand(e.fill)) {<span class="tag" title="Hedged by hand, recorded here">by hand</span>}@if (h.state === 'unhedged' && !e.fill.settlement) {<button type="button" class="link ladder-link" (click)="openLadder(e.fill)" [attr.aria-label]="'Trade ' + e.fill.symbol + ' on the outright ladder'" title="Open this market's outright ladder on the Trading tab, to hedge or trade it on either exchange">ladder</button>}</td>
                 <td>{{ wait(e.wait) }}</td>
                 <td [title]="feeSplit(e.fill)">{{ e.fill.fees | number: '1.2-4' }}</td>
                 <td [class]="pnl(e.fill.net_pnl)" [title]="pnlTitle(e.fill)">{{ money(e.fill.net_pnl) }}@if (e.fill.open_marks) {<span class="tag open" [class.unpriced]="unpriced(e.fill)">{{ unpriced(e.fill) ? 'open, no price' : 'open' }}</span>}@if (e.fill.net_pnl < 0 && e.fill.trade_id && !e.fill.settlement) {<button type="button" class="link why" (click)="showReplay(k, e.fill.trade_id)" [attr.aria-label]="'Why ' + e.fill.symbol + ' lost: replay its books'" title="Replay the order books around this trade and see what went wrong">why?</button>}</td>
@@ -371,6 +383,10 @@ export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], secon
         <p class="muted small">The newest {{ rows().length }} of {{ matching().length }} trades.</p>
       }
       @if (live()) {
+        <section class="outright-trades" aria-labelledby="outright-title">
+          <h3 id="outright-title">Outright orders <span class="muted">sent from the Trading tab's outright ladder over the last 7 days; a hedge's fills are also on its trade above</span></h3>
+          <div class="scroll short"><app-outright-orders [selfLoad]="true" (read)="outright.set($event)" /></div>
+        </section>
         <section class="outside" aria-labelledby="outside-title">
           <h3 id="outside-title">Trades placed on the exchanges' own sites <span class="muted">fills on the real accounts over the last {{ days }} days that no order here sent</span></h3>
           <div class="tools">
@@ -413,6 +429,7 @@ export function outsideFills(exchange: ExchangeFill[], fills: PaperFill[], secon
     </div>
   `,
   styles: `
+    .ladder-link { margin-left: 0.4rem; }
     .trades { display: grid; gap: 0.6rem; margin-top: 1rem; font-size: 0.8125rem; }
     .tools { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; }
     .range { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
@@ -525,6 +542,17 @@ export class TradesView implements OnInit {
     this.to.set(to);
   }
   protected readonly onlyUnhedged = signal(false);
+  /** The outright ladder's orders (read by the list below), so their fills aren't listed as placed elsewhere. */
+  protected readonly outright = signal<OutrightOrder[]>([]);
+  /** An unhedged trade's "ladder" link: its market's outright ladder, set to fill its short leg. */
+  readonly ladder = output<OutrightHint>();
+
+  protected openLadder(fill: PaperFill): void {
+    const short = this.shortLeg(fill);
+    this.ladder.emit(short
+      ? { symbol: fill.symbol, trade_id: fill.trade_id ?? null, platform: short.platform, action: short.action as 'buy' | 'sell', quantity: short.free || short.missing }
+      : { symbol: fill.symbol });
+  }
   /** Which trades show their legs (Expand all / Collapse all, or one at a time). */
   protected readonly expand = TRADES_EXPANSION;
   /** The Record hedge form open now (one at a time), and its state. */
@@ -851,7 +879,7 @@ export class TradesView implements OnInit {
       return [];
     }
     const review = this.review() ?? [];
-    return outsideFills(ex.fills, [...review.filter((f) => f.live), ...this.fills().filter((f) => f.live)], this.matchSeconds);
+    return outsideFills(ex.fills, [...review.filter((f) => f.live), ...this.fills().filter((f) => f.live)], this.matchSeconds, this.outright());
   });
 
   ngOnInit(): void {

@@ -26,6 +26,12 @@ INSERT = """
     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
 """
 PRUNE = "DELETE FROM resting_order_log WHERE placed_at < now() - make_interval(days => %s)"
+OPEN = """
+    INSERT INTO resting_open (order_id, symbol, action, price, quantity, placed_at) VALUES (%s, %s, %s, %s, %s, %s)
+    ON CONFLICT (order_id) DO NOTHING
+"""
+CLOSE = "DELETE FROM resting_open WHERE order_id = %s"
+LOAD_OPEN = "SELECT order_id, symbol, action, price, quantity, placed_at FROM resting_open"
 
 # (what a reason starts with, its kind), first match wins
 KINDS = (
@@ -80,22 +86,58 @@ class RestLog:
     def __init__(self, enabled=lambda: db.engine() is not None, clock=time.time) -> None:
         self.enabled, self.clock = enabled, clock
         self.waiting: queue.SimpleQueue = queue.SimpleQueue()
+        # resting_open changes, in order: ("open", row) when a live order rests, ("close", order_id) when done
+        self.open_changes: queue.SimpleQueue = queue.SimpleQueue()
         self._thread: threading.Thread | None = None
         self.broken = False  # the table isn't there (the migration hasn't run): stop trying
+
+    def opened(self, quote) -> None:
+        """A live resting order is on Polymarket: note it in resting_open until it's done, so that if the
+        server stops without cancelling it, the next one knows it's the bot's (sweep_orphans)."""
+        if self.broken or not self.enabled() or not quote.live or not quote.order_id:
+            return
+        self.open_changes.put(("open", (quote.order_id, quote.symbol, quote.action, quote.price, quote.quantity,
+                                        utc(getattr(quote, "placed_wall", None) or self.clock()))))
+        self._start()
+
+    def closed(self, order_id: str) -> None:
+        """One of resting_open's orders is done (or was found gone): forget it."""
+        if self.broken or not self.enabled() or not order_id:
+            return
+        self.open_changes.put(("close", order_id))
+        self._start()
+
+    def load_open(self) -> dict[str, tuple]:
+        """resting_open's orders: order id -> (symbol, action, price, quantity, placed_at). Blocks."""
+        with db.pooled_connection() as connection:
+            return {r[0]: tuple(r[1:]) for r in connection.execute(LOAD_OPEN).fetchall()}
+
+    def _start(self) -> None:
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._write_loop, name="rest-log", daemon=True)
+            self._thread.start()
+
+    def take_open_changes(self) -> list:
+        changes = []
+        while True:
+            try:
+                changes.append(self.open_changes.get_nowait())
+            except queue.Empty:
+                return changes
 
     def ended(self, quote) -> None:
         """A resting order is done: queue its row."""
         if self.broken or not self.enabled():
             return
+        if quote.live and quote.order_id:
+            self.open_changes.put(("close", quote.order_id))
         now = self.clock()
         placed = getattr(quote, "placed_wall", None) or now
         reason = None if quote.filled >= quote.quantity - 1e-9 else quote.why
         self.waiting.put((quote.live, quote.symbol, quote.action, quote.price, quote.quantity, quote.filled,
                           quote.kalshi_price, quote.order_id, utc(placed), utc(now), max(0, round((now - placed) * 1000)),
                           outcome_of(quote), kind_of(reason), reason))
-        if self._thread is None:
-            self._thread = threading.Thread(target=self._write_loop, name="rest-log", daemon=True)
-            self._thread.start()
+        self._start()
 
     def take(self) -> list:
         rows = []
@@ -115,6 +157,15 @@ class RestLog:
         while True:
             time.sleep(FLUSH_SECONDS)
             rows = self.take()
+            changes = self.take_open_changes()
+            try:
+                if changes:
+                    with db.pooled_connection() as connection:
+                        with connection.cursor() as cursor:
+                            for kind, value in changes:  # in order: an order opened and closed in one flush ends gone
+                                cursor.execute(OPEN if kind == "open" else CLOSE, value if kind == "open" else (value,))
+            except Exception:
+                log.exception("Couldn't save %d resting_open changes", len(changes))
             try:
                 if time.monotonic() - pruned > PRUNE_SECONDS:
                     pruned = time.monotonic()

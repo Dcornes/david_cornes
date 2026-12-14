@@ -11,12 +11,13 @@ from prediction_markets import extras
 
 from app import rate_limits
 
-from trading import auto_trader, book_tape, common, latency, live_orders, order_sender, order_store, paper_trading, polymarket_us, resting
+from trading import auto_trader, book_tape, common, latency, live_orders, order_sender, order_store, paper_trading, polymarket_us, rest_log, resting
 from trading.common import PLATFORMS, describe
 
 log = logging.getLogger(__name__)
 
 EXIT_WAIT_SECONDS = 5.0  # stopping: how long to wait for resting orders' placings to be answered, to cancel them
+SWEEP_SECONDS = 60  # how often Polymarket's open orders are checked for the bot's own, left behind
 DEPTH_LEVELS = 20  # Kalshi levels read for the least depth to rest on (a cent apart: past any worst hedge plus hold)
 
 
@@ -62,8 +63,9 @@ class RestingOrders:
         if outside := auto_trader.outside_range(options, self.latest.get(symbol)):
             return outside
         if options.fast_move_cents is not None:
-            risky = auto_trader.too_risky(options, self.moves, symbol, 0.0, PLATFORMS)
+            risky = auto_trader.too_risky(options, self.moves, symbol, 0.0, PLATFORMS, pauses=self.fast_pauses)
             if risky:
+                self.recheck_later(symbol, max(self.fast_pauses.left(symbol), options.fast_seconds))
                 return risky.replace("Skipped: ", "fast market: ")
         pair = self.known_pairs.get(symbol)
         if pair is not None and pair.group == extras.BTC_GROUP and pair.start:
@@ -86,6 +88,26 @@ class RestingOrders:
             if available < quantity:
                 return f"not enough on {where}{'' if live else ' (paper)'}: {available:.2f} for {quantity} contracts"
         return None
+
+    def recheck_later(self, symbol: str, seconds: float) -> None:
+        """Look at a market's resting orders again once its fast-market pause is over: a market that
+        goes quiet after a jump sends no new prices, so nothing else would put its orders back."""
+        old = self._rechecks.pop(symbol, None)
+        if old is not None:
+            old.cancel()
+
+        def again() -> None:
+            self._rechecks.pop(symbol, None)
+            latest = self.latest.get(symbol)
+            if latest is not None and self.auto.on and self.options.order_type == "rest":
+                try:
+                    self.rest_trade(symbol, latest)
+                except Exception:
+                    log.exception("Couldn't look at %s's resting orders again", symbol)
+        try:
+            self._rechecks[symbol] = asyncio.get_running_loop().call_later(seconds + 0.1, again)
+        except RuntimeError:
+            pass  # no event loop (a test): nothing to schedule
 
     def _rest_task(self, coroutine) -> None:
         task = asyncio.get_running_loop().create_task(coroutine)
@@ -248,6 +270,50 @@ class RestingOrders:
         """Polymarket US's order stream: an execution of one of the account's orders."""
         self.rester.execution(execution)
         self.publish_paper_soon()
+
+    async def keep_orphans_swept(self, every: float = SWEEP_SECONDS) -> None:
+        """sweep_orphans at the start and every `every` seconds. Until cancelled."""
+        while True:
+            try:
+                await self.sweep_orphans()
+            except Exception:
+                log.exception("Couldn't check Polymarket's open orders for ones left behind")
+            await asyncio.sleep(every)
+
+    async def sweep_orphans(self) -> list[str]:
+        """Cancel the bot's own resting orders that Polymarket still has open but nothing here follows:
+        ones left when the server stopped without cancelling them (a hard stop or a hung loop), which
+        could fill with no Kalshi hedge and no trade recorded (2026-12-13: several did). The bot's are
+        the ones in resting_open (rest_log.opened); any other open order was placed by hand and is
+        left alone. Returns the order ids cancelled."""
+        signer = polymarket_us.key()
+        if signer is None or getattr(self, "stopping", False) or rest_log.LOG.broken or not rest_log.LOG.enabled():
+            return []
+        mine = await asyncio.to_thread(rest_log.LOG.load_open)
+        if not mine:
+            return []
+        open_orders = await order_sender.SENDER.run(lambda client: live_orders.polymarket_open_orders(client, signer))
+        on_polymarket = {o["order_id"]: o for o in open_orders if o.get("order_id")}
+        cancelled = []
+        for order_id, (symbol, action, price, quantity, _placed) in mine.items():
+            if order_id in self.rester.by_order:
+                continue  # followed here: it ends (and leaves resting_open) the usual way
+            order = on_polymarket.get(order_id)
+            if order is None:
+                log.warning("Resting order %s (%s %s %g at %.2f) ended while nothing here followed it: "
+                            "check Polymarket's fills for it (any fill wasn't hedged)", order_id, action, symbol, quantity, price)
+                rest_log.LOG.closed(order_id)
+                continue
+            result = await order_sender.SENDER.run(
+                lambda client, o=order: live_orders.cancel_resting(client, signer, o["order_id"], o.get("market") or ""))
+            filled = order.get("filled") or 0
+            log.warning("Cancelled resting order %s (%s %s %g at %.2f) left on Polymarket by an earlier run: %s%s",
+                        order_id, action, symbol, quantity, price, result.get("status"),
+                        f"; {filled:g} had filled with no Kalshi hedge" if filled else "")
+            if result.get("status") in ("cancelled", "gone"):
+                rest_log.LOG.closed(order_id)
+                cancelled.append(order_id)
+        return cancelled
 
     async def cancel_resting_on_exit(self, wait: float = EXIT_WAIT_SECONDS) -> None:
         """The server is stopping (or reloading): cancel live resting orders, which Polymarket keeps

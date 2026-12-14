@@ -20,6 +20,7 @@ import { PositionsView } from './positions-view';
 import { TradesView } from './trades-view';
 import { ExchangeOrdersView } from './exchange-orders';
 import { OrdersSent } from './orders-sent';
+import { OutrightHint, OutrightLadder } from './outright-ladder';
 import { SettingsView } from './settings-view';
 import { GroupPicker, picked } from './group-picker';
 import { LatencyView } from './latency-view';
@@ -74,6 +75,7 @@ const SPREAD_CANDLES: CandleSeries[] = [{ key: 'mid', label: 'K − P mid', up: 
 
 interface Depth {
   symbol: string;
+  platforms?: Partial<Record<'Kalshi' | 'Polymarket', BookDepth>>;
   books: Record<BookId, BookDepth>;
   full_depth: string[];
   last?: LastTrade;
@@ -124,7 +126,7 @@ interface Ticket {
  * platform's paper account. Nothing is sent to either platform.
  */
 @Component({
-  imports: [AutoTraderView, DatePipe, DecimalPipe, DepthLadder, FormsModule, LatencyView, MarketPicker, RecorderView, OrdersSent, ExchangeOrdersView, TradesView, PositionsView, RouterLink, SettingsView, GroupPicker, SiteNav, SprayTable, TimeChart, TimeZonePipe, TradeAnalytics, XYChart],
+  imports: [AutoTraderView, DatePipe, DecimalPipe, DepthLadder, FormsModule, LatencyView, MarketPicker, RecorderView, OrdersSent, OutrightLadder, ExchangeOrdersView, TradesView, PositionsView, RouterLink, SettingsView, GroupPicker, SiteNav, SprayTable, TimeChart, TimeZonePipe, TradeAnalytics, XYChart],
   providers: [MarketStream],
   selector: 'app-trading-page',
   styleUrls: ['../shared/markets/markets.css', './trading-page.css'],
@@ -772,6 +774,24 @@ export class TradingPage implements OnInit, OnDestroy {
 
   protected columnTrack(index: number, column: ColumnLayout): string {
     return column.panels.map((p) => p.id).join(',') || String(index);
+  }
+
+  /** The outright ladder's books: each platform's, for the contract on show. */
+  protected readonly outrightBooks = computed(() => {
+    const depth = this.depth();
+    return depth && depth.symbol === this.symbol() ? (depth.platforms ?? {}) : {};
+  });
+  /** The unhedged trade the outright ladder was opened from (its short leg), if it was. */
+  protected readonly outrightHint = signal<OutrightHint | null>(null);
+
+  /** An unhedged trade's link on the Trades tab: its market on the trading screen, the outright ladder open on its short leg. */
+  protected async openLadder(hint: OutrightHint): Promise<void> {
+    this.outrightHint.set(hint);
+    if (this.layout().columns.some((c) => c.panels.some((p) => p.id === 'outright' && p.collapsed))) {
+      this.setLayout(toggleCollapsed(this.layout(), 'outright'));
+    }
+    await this.viewMarket(hint.symbol);
+    setTimeout(() => document.querySelector('app-outright-ladder')?.scrollIntoView({ block: 'start', behavior: 'smooth' }));
   }
 
   /** A market picked in the spray table: show it on the trading screen. */

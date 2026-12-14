@@ -141,8 +141,14 @@ export interface TradingOptions {
   edge_cents?: number | null;
   /** Resting: the least Kalshi depth to hedge on, times the quantity, from its best price to the hedge's worst (null: off). */
   rest_min_depth?: number | null;
+  /** A fast market is sat out this many seconds after its last fast move, then traded and quoted again (0: once the move leaves the window). */
+  fast_pause_seconds?: number;
   /** Each sports group's kinds of market, [key, name], for the dropdown on its name (sent by the server). */
   market_types?: Record<string, [string, string][]>;
+  /** Each sports group's subgroups (leagues), [id, name], each with its own optional settings (sent by the server). */
+  subgroups?: Record<string, [string, string][]>;
+  /** The subgroups switched off: their markets aren't traded though their group is on. */
+  off_subgroups?: string[];
 }
 
 /** A resting order on Polymarket (the shown team's terms) and the Kalshi price it was priced against. */
@@ -286,6 +292,8 @@ export interface AutoState {
 }
 
 /** Global: the same for every market it trades. */
+export type RankBy = 'total' | '5m' | 'volatility' | 'manual';
+
 export interface AutoSettings {
   /** Contracts a trade. */
   quantity: number;
@@ -295,8 +303,11 @@ export interface AutoSettings {
   min_volume: number;
   /** The most traded markets above min_volume, at most. */
   top: number;
-  /** Most traded by Kalshi's total volume, or by both platforms' contracts traded in the last 5 minutes. */
-  rank_by?: 'total' | '5m';
+  /** How its markets are picked: the top ones by Kalshi's total volume, both platforms' last 5 minutes, or the mid's
+   * moves over the last hour (volatility); or 'manual': just the markets ticked (manual). */
+  rank_by?: RankBy;
+  /** The markets ticked, traded when rank_by is 'manual'. */
+  manual?: string[];
 }
 
 export interface AutoActivity {

@@ -153,7 +153,7 @@ export function dayName(date: Date | null, now = new Date()): string {
 }
 
 /** Leagues by their Kalshi series' code, in the order listed, with the names shown. */
-const LEAGUE_NAMES: Record<string, string> = { NFL: 'NFL', NBA: 'NBA', NCAAF: 'College football', NCAAMB: 'College basketball', NHL: 'NHL', ATP: 'Tennis (ATP)', WTA: 'Tennis (WTA)' };
+const LEAGUE_NAMES: Record<string, string> = { NFL: 'NFL', NBA: 'NBA', NCAAF: 'College football', NCAAMB: 'College basketball', NCAAWB: "Women's college basketball", NHL: 'NHL', ATP: 'Tennis (ATP)', WTA: 'Tennis (WTA)' };
 
 /** Games grouped by league, most traded first within each, leagues in a fixed order. */
 export function groupGames(games: TradedGame[]): Group[] {

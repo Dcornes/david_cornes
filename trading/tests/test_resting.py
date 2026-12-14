@@ -620,3 +620,53 @@ def test_each_done_resting_order_gets_a_log_row_with_why_it_ended() -> None:
                                           "refused: no", "the auto trader stopped", "Polymarket's bid 3.0¢, below the lowest 5¢",
                                           "something new")] == \
         ["moving", "thin_depth", "fast_market", "refused", "trader_stopped", "price_range", "other"]
+
+
+def test_open_live_orders_are_noted_and_forgotten_when_done() -> None:
+    from trading import rest_log
+    log = rest_log.RestLog(enabled=lambda: True, clock=lambda: 1_000.0)
+    log._thread = object()  # no writer thread in a test
+    opened: list = []
+    rester = resting.Rester(lambda q: None, lambda q: None, lambda *a: None, lambda why: None, log.ended, opened.append)
+    quote = resting.Quote("X", "sell", 0.55, 3, 0.51, True)
+    rester.quotes[("X", "sell")] = quote
+    rester.placed(quote, {"status": "resting", "exchange_order_id": "pm-9"})
+    assert opened == [quote]
+    log.opened(quote)
+    log.opened(resting.Quote("Y", "buy", 0.4, 3, 0.5, False, order_id="paper"))  # paper: not noted
+    rester.cancelled(quote, {"status": "cancelled"})
+    assert [(k, v if k == "close" else v[:5]) for k, v in log.take_open_changes()] == \
+        [("open", ("pm-9", "X", "sell", 0.55, 3)), ("close", "pm-9")]
+
+
+def test_the_bots_orders_left_on_polymarket_are_cancelled_and_hand_placed_ones_left(monkeypatch) -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from trading import live_orders, order_sender, polymarket_us, rest_log, resting_orders
+    log = rest_log.RestLog(enabled=lambda: True)
+    log._thread = object()
+    log.load_open = lambda: {"left": ("Nets win", "sell", 0.61, 3, None), "followed": ("49ers win", "buy", 0.5, 3, None),
+                             "gone": ("Rams win", "buy", 0.2, 3, None)}
+    monkeypatch.setattr(rest_log, "LOG", log)
+    monkeypatch.setattr(polymarket_us, "key", lambda: object())
+    open_orders = [{"order_id": "left", "market": "aec-nba-bos-bkn", "filled": 0}, {"order_id": "followed", "market": "m"},
+                   {"order_id": "by-hand", "market": "m"}]
+    cancels: list = []
+
+    async def fake_open(client, signer):
+        return open_orders
+
+    async def fake_cancel(client, signer, order_id, market):
+        cancels.append((order_id, market))
+        return {"status": "cancelled"}
+
+    async def run(job):
+        return await job(None)
+
+    monkeypatch.setattr(live_orders, "polymarket_open_orders", fake_open)
+    monkeypatch.setattr(live_orders, "cancel_resting", fake_cancel)
+    monkeypatch.setattr(order_sender.SENDER, "run", run)
+    source = SimpleNamespace(rester=SimpleNamespace(by_order={"followed": object()}), stopping=False)
+    cancelled = asyncio.run(resting_orders.RestingOrders.sweep_orphans(source))
+    assert cancelled == ["left"] and cancels == [("left", "aec-nba-bos-bkn")]  # never "by-hand" or "followed"
+    assert sorted(log.take_open_changes()) == [("close", "gone"), ("close", "left")]

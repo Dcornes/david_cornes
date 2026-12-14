@@ -162,8 +162,9 @@ class Rester:
 
     def __init__(self, place: Callable[[Quote], None], cancel: Callable[[Quote], None],
                  filled: Callable[[Quote, float, float], None], stop: Callable[[str], None],
-                 ended: Callable[[Quote], None] | None = None) -> None:
+                 ended: Callable[[Quote], None] | None = None, opened: Callable[[Quote], None] | None = None) -> None:
         self.place, self.cancel, self.on_fill, self.stop, self.ended = place, cancel, filled, stop, ended
+        self.opened = opened  # a live order is resting on Polymarket (rest_log.opened: resting_open)
         self.thin: dict[tuple[str, str], float] = {}  # (symbol, action) -> when Kalshi's depth was last too thin (monotonic)
         self.quotes: dict[tuple[str, str], Quote] = {}  # (symbol, action) -> its order not done yet
         self.by_order: dict[str, Quote] = {}  # Polymarket order id -> its quote (done ones too, for late fills)
@@ -335,6 +336,11 @@ class Rester:
         if result.get("status") == "resting":
             quote.order_id, quote.state = result["exchange_order_id"], "resting"
             self.by_order[quote.order_id] = quote
+            if self.opened is not None and quote.live:
+                try:
+                    self.opened(quote)
+                except Exception:
+                    log.exception("Couldn't note a resting order as open")
             for execution in self.early.pop(quote.order_id, []):
                 self.execution(execution)
             if quote.state == "resting" and quote.cancel_wanted:

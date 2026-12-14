@@ -39,11 +39,11 @@ ALIASES = {"JAC": "jax", "LAR": "la", "LA": "lar", "GSW": "gs", "NOP": "no", "NY
 # College leagues: hundreds of teams whose codes mostly differ from Kalshi's ("MTST" is "monst"),
 # so teams are also matched by their display code or school name, and named by school ("Mercer"),
 # as their nicknames repeat ("Bears", "Tigers").
-COLLEGE = {"cfb", "cbb"}
+COLLEGE = {"cfb", "cbb", "wcbb"}
 # Tennis: players, whose Polymarket US codes are made from their names ("marlan" is Martin Landaluce),
 # so they're matched by name, and named in full.
 TENNIS = {"atp", "wta"}
-SOCCER = {"epl", "lal", "ucl", "mls"}  # also matched by display code or name ("Fulham" is "Fulham FC")
+SOCCER = {"epl", "lal", "sea", "bun", "ucl", "mls"}  # also matched by display code or name ("Fulham" is "Fulham FC")
 # Soccer clubs whose Kalshi code and name both differ from Polymarket US's ("Brighton" is "bha",
 # "Brighton & Hove Albion FC"), for soccer leagues only (other sports have their own BRIs).
 SOCCER_ALIASES = {"BRI": "bha"}

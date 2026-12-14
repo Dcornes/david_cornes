@@ -119,14 +119,19 @@ class GameBroadcaster(Listings, RestingOrders, AutoExecution, OrderFlow, QuoteBr
         self.traded_5m = {"Kalshi": trade_volume.RecentVolume(), "Polymarket": trade_volume.RecentVolume()}
         self.options = auto_trader.Options()  # the settings tab: paper latency and the live cushion
         self.symbol_groups: dict[str, str | None] = {}  # each tradeable market's instrument group (pick_auto_markets)
+        self.symbol_subgroups: dict[str, str | None] = {}  # and its league (auto_trader.subgroup)
         self.moves = auto_trader.Moves()  # each contract's recent mids, for the auto trader's fast-market check
+        self.volatility = auto_trader.Volatility()  # each market's mid moves over the last hour
+        self.fast_pauses = auto_trader.FastPauses()  # the markets sitting out a fast market (fast_pause_seconds)
+        self._rechecks: dict[str, asyncio.TimerHandle] = {}  # a market's resting orders looked at again after its pause
         self._auto_waiting: set[str] = set()  # markets whose auto trade is on its way (paper latency)
         self._delayed: set[asyncio.Task] = set()
         self._tick: float | None = None  # when the price being published arrived (perf_counter)
         # The auto trader's resting orders on Polymarket, hedged on Kalshi (the settings tab's order type; trading/resting.py)
         self._history_at = -math.inf  # when they were last worked out (monotonic)
         self.rester = resting.Rester(self.rest_place, self.rest_cancel, self.rest_filled, self.rest_stop,
-                                     rest_log.LOG.ended)  # each done order's row in resting_order_log
+                                     rest_log.LOG.ended,  # each done order's row in resting_order_log
+                                     rest_log.LOG.opened)  # live ones in resting_open while they rest
         self.auto.on_stop = lambda: self.rester.pull_all("the auto trader stopped")
         self.order_stream_up = False  # Polymarket US's private websocket (its order updates) is connected
         self._resting: set[asyncio.Task] = set()  # resting orders' placings, cancels and hedges under way
@@ -144,6 +149,7 @@ class GameBroadcaster(Listings, RestingOrders, AutoExecution, OrderFlow, QuoteBr
         try:
             self.latest[symbol] = snapshot  # what the order code reads (depth, the auto trader's checks)
             self.moves.record(snapshot)  # for the auto trader's fast-market check
+            self.volatility.record(snapshot)  # for its "most volatile" pick
             if paper_trading.enabled() and self.paper.has_open(symbol):
                 self.match(symbol, snapshot)
             if self.auto.on and paper_trading.enabled() and not self.halted:
@@ -187,6 +193,17 @@ class GameBroadcaster(Listings, RestingOrders, AutoExecution, OrderFlow, QuoteBr
             return
         rec.refresh(self)
         self._history_at = time.monotonic()
+        due = rec.due(self)  # the ticked groups' games starting soon (recorded automatically)
+        if due:
+            rec.adding |= {("game", e["kalshi"]) for e in due}
+
+            async def add() -> None:
+                await asyncio.to_thread(rec.add_due, due)
+                self.watch_history()
+            try:
+                asyncio.get_running_loop().create_task(add())
+            except RuntimeError:
+                rec.add_due(due)
         for pair in rec.to_stream:
             if pair.symbol not in self.extras:
                 self.watch(pair)

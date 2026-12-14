@@ -620,3 +620,38 @@ export function polymarketPrice(fill: { legs: readonly { platform: string; price
   }
   return leg.price;
 }
+
+/** Net P/L by instrument group (`groupOf` a fill: 'none' if not known), with its gross, fees, fills and contracts,
+ * in `order` (groups not in it last). */
+export function pnlByGroup(executions: Execution[], groupOf: (f: PaperFill) => string, order: readonly string[] = []):
+  { group: string; net: number; gross: number; fees: number; fills: number; contracts: number }[] {
+  const groups = new Map<string, { net: number; gross: number; fees: number; fills: number; contracts: number }>();
+  for (const e of executions) {
+    const key = groupOf(e.fill);
+    const g = groups.get(key) ?? { net: 0, gross: 0, fees: 0, fills: 0, contracts: 0 };
+    g.net += e.fill.net_pnl;
+    g.gross += e.fill.gross_pnl;
+    g.fees += e.fill.fees;
+    g.fills += 1;
+    g.contracts += e.quantity;
+    groups.set(key, g);
+  }
+  const rank = (g: string) => (order.indexOf(g) < 0 ? order.length : order.indexOf(g));
+  return [...groups.entries()].sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b)).map(([group, g]) => ({ group, ...g }));
+}
+
+/** Each instrument group's running net P/L, fill by fill in time order: group -> [{ at (ms), total, e }]. */
+export function cumulativeByGroup(executions: Execution[], groupOf: (f: PaperFill) => string):
+  Map<string, { at: number; total: number; e: Execution }[]> {
+  const series = new Map<string, { at: number; total: number; e: Execution }[]>();
+  const totals = new Map<string, number>();
+  for (const e of [...executions].sort((a, b) => Date.parse(a.fill.at) - Date.parse(b.fill.at))) {
+    const key = groupOf(e.fill);
+    const total = Math.round(((totals.get(key) ?? 0) + e.fill.net_pnl) * 1e6) / 1e6;
+    totals.set(key, total);
+    const list = series.get(key) ?? [];
+    list.push({ at: Date.parse(e.fill.at), total, e });
+    series.set(key, list);
+  }
+  return series;
+}

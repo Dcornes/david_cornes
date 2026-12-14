@@ -309,6 +309,23 @@ def test_a_fast_market_isnt_traded_with_a_limit_set() -> None:
     assert len(moves.mids[("Pacers win", "Kalshi")]) == 3  # only the changes are kept
 
 
+def test_a_fast_market_is_sat_out_for_its_pause_then_traded_again() -> None:
+    options = auto_trader.Options(fast_move_cents=3, fast_seconds=2, fast_pause_seconds=30)
+    moves, pauses = auto_trader.Moves(), auto_trader.FastPauses()
+    snap = lambda bid: {"symbol": "s", "exchanges": [{"exchange": "Kalshi", "bid": str(bid), "ask": str(bid + 0.01)}]}
+    moves.record(snap(0.67), now=100.0)
+    moves.record(snap(0.59), now=100.5)
+    assert "Kalshi moved 8¢" in auto_trader.too_risky(options, moves, "s", 0.0, now=101.0, pauses=pauses)
+    assert auto_trader.too_risky(options, moves, "s", 0.0, now=110.0) is None  # the move alone has left the window
+    paused = auto_trader.too_risky(options, moves, "s", 0.0, now=110.0, pauses=pauses)
+    assert "Kalshi moved 8¢" in paused and paused.endswith("paused 21 s more") and pauses.left("s", now=110.0) == 21.0
+    assert auto_trader.too_risky(options, moves, "s", 0.0, now=131.0, pauses=pauses) is None  # 30 s after: again
+    assert pauses.until == {} and pauses.left("s", now=131.0) == 0.0
+    with pytest.raises(ValueError):
+        auto_trader.check_options(False, 0, None, fast_pause_seconds=601)
+    assert auto_trader.check_options(False, 0, None, fast_pause_seconds=45).fast_pause_seconds == 45.0
+
+
 def test_a_jump_right_after_a_quiet_spell_is_a_fast_market() -> None:
     options = auto_trader.Options(fast_move_cents=3, fast_seconds=2)
     moves = auto_trader.Moves()
@@ -400,3 +417,26 @@ def test_a_groups_own_quantity_arms_it_even_with_none_for_all_groups() -> None:
     assert not auto.armed("Chiefs win", 0)
     options = auto_trader.check_options(False, 0, None, group_options={"football": {"quantity": 2}})
     assert auto_trader.for_group(options, "football").quantity == 2 and auto_trader.for_group(options, "hockey").quantity is None
+
+
+def test_the_most_volatile_or_hand_ticked_markets_are_picked() -> None:
+    vol = auto_trader.Volatility()
+    snap = lambda symbol, bid: {"symbol": symbol, "exchanges": [{"exchange": "Kalshi", "bid": str(bid), "ask": str(bid + 0.02)}]}
+    for at, bid in ((0, 0.50), (10, 0.53), (20, 0.51), (30, 0.51)):  # 3¢ up, 2¢ down: 5¢ of moves
+        vol.record(snap("a", bid), now=at)
+    vol.record(snap("b", 0.40), now=0)
+    vol.record(snap("b", 0.41), now=10)
+    assert vol.of("a", now=40) == 5.0 and vol.of("b", now=40) == 1.0 and vol.of("c") == 0.0
+    assert vol.of("a", now=3615) == 2.0  # the first move has left the hour
+    assert vol.of("a", now=3700) == 0.0
+    fees = {"Kalshi": 0.07, "Polymarket": 0.0}
+    markets = [{"symbol": "a", "volume": 10, "volatility": 5.0, "fees": fees},
+               {"symbol": "b", "volume": 900, "volatility": 1.0, "fees": fees},
+               {"symbol": "c", "volume": 50, "volatility": 0.0, "fees": {"Kalshi": None}}]
+    trader = auto_trader.AutoTrader(settings=Settings(1, 0.01, top=1, rank_by="volatility"))
+    assert trader.select(markets) == ["a"]
+    trader.settings = auto_trader.check_settings(1, 0.01, 1000, 1, "manual", ["b", "c", "b"])
+    assert trader.settings.manual == ["b", "c"]
+    assert trader.select(markets) == ["b"]  # ticked, whatever its volume; c has no fee rate
+    with pytest.raises(ValueError):
+        auto_trader.check_settings(1, 0.01, 0, 1, "sideways")

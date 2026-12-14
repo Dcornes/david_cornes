@@ -341,7 +341,7 @@ async def keep_orders(source: GameBroadcaster = bc.broadcaster, every: float = C
     balance = asyncio.create_task(polymarket_us.follow_balance(source.polymarket_balance, source.polymarket_balance_lost,
                                                                on_order=source.rest_execution,
                                                                on_connected=source.order_stream_connected))
-    scores = extra = listings = lag = stalls = suggesting = frozen = counting = picking = None
+    scores = extra = listings = lag = stalls = suggesting = frozen = counting = picking = sweeping = None
     try:
         async with rate_limits.public_client(timeout=10, headers={"User-Agent": "davidcornes.com prediction markets"}) as client:
             scores = asyncio.create_task(source.keep_scores(client))  # the games' live scores
@@ -354,6 +354,7 @@ async def keep_orders(source: GameBroadcaster = bc.broadcaster, every: float = C
             counting = asyncio.create_task(trade_volume.keep_counting(  # each market's last 5 minutes' trades
                 source.traded_5m["Kalshi"], source.traded_5m["Polymarket"], source.volume_markets))
             picking = asyncio.create_task(keep_picking(source))  # ranked by 5-minute volume: picked again
+            sweeping = asyncio.create_task(source.keep_orphans_swept())  # the bot's resting orders left by an earlier run
             while True:
                 await source.watch_order_extras(client)
                 await source.cancel_finished_orders(client)
@@ -361,7 +362,7 @@ async def keep_orders(source: GameBroadcaster = bc.broadcaster, every: float = C
                 await asyncio.sleep(every)
     finally:
         await source.cancel_resting_on_exit()
-        tasks = [t for t in (balance, scores, extra, listings, lag, stalls, suggesting, frozen, counting, picking) if t]
+        tasks = [t for t in (balance, scores, extra, listings, lag, stalls, suggesting, frozen, counting, picking, sweeping) if t]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)

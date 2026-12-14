@@ -4,12 +4,12 @@ import { PaperFill, PaperOrder, PositionMark, TradingStrategy } from '../predict
 import { MarketSnapshot } from '../shared/markets/market-stream';
 import {
   busiestMinutes, byFillPrice, fillGroups, polymarketPrice, byWait, cumulative, byMid, dailyPnl, dayKey, execution, fillMid, inDays, midAdvice, rollingAverage, presetDays, Execution, fillByDistance, fillRate, groupBy, smallFills, hedgeOutcomes, hedges, histogram, legsByPlatform, Markout, MARKOUT_MINUTES, markouts,
-  markoutSummary, netByMarket, summarize,
+  markoutSummary, netByMarket, summarize, pnlByGroup, cumulativeByGroup,
 } from './analytics-stats';
 import { markFill, PricePoint } from './trading-stats';
 import { LegendItem, Trend, XYChart, XYPoint } from './xy-chart';
 import { LossCauses } from './loss-causes';
-import { INSTRUMENT_GROUPS } from './settings-view';
+import { groupName, INSTRUMENT_GROUPS } from './settings-view';
 import { GroupPicker, picked } from './group-picker';
 import { SettingsPerformance } from './settings-performance';
 import { bySetting, lossCauses, worseValues } from './settings-stats';
@@ -18,6 +18,12 @@ const WIN = '#2a78d6';
 const LOSS = '#e34948';
 const KALSHI = '#2a78d6';
 const POLYMARKET = '#c27c0e';
+/** Each instrument group's colour, in a fixed order (a group keeps its colour whichever groups have fills);
+ * 'none' (group not known) is grey. */
+const GROUP_COLORS: Record<string, string> = {
+  football: '#257de0', basketball: '#f47230', hockey: '#00b894', tennis: '#f2a600', soccer: '#ee7fac',
+  btc_daily: '#008a17', btc_hourly: '#6a4ce2', btc_15m: '#ec4647', none: '#8a8a8a',
+};
 /** A hedge leg slower than this (ms) is listed as slow. */
 const SLOW_MS = 1000;
 
@@ -190,6 +196,48 @@ const SLOW_MS = 1000;
                 </div>
               }
             </div>
+          </section>
+        </div>
+
+        <div class="row even">
+          <section class="card" aria-label="Net P/L by instrument group over time">
+            <h3>Net P/L by instrument group <span class="muted">running total of each group; each dot a fill</span></h3>
+            <app-xy-chart [points]="groupPoints()" [trends]="groupLines()" [legend]="groupLegend()"
+                          label="Each instrument group's running net P/L over the period, fill by fill"
+                          xLabel="Time" yLabel="Net P/L ($)" [xFormat]="timeTick" [yFormat]="dollarTick"
+                          [crosshair]="true" [crossFormat]="crossTime" empty="No fills in this period." />
+          </section>
+          <section class="card" aria-label="Net P/L by instrument group, totals">
+            <h3>Totals by instrument group <span class="muted">net P/L over the period; fees already taken off</span></h3>
+            <div class="diverge">
+              @for (g of groupTotals(); track g.group) {
+                <div class="drow" [title]="groupTitle(g)">
+                  <span class="dname"><span class="swatch" [style.background]="groupColor(g.group)"></span>{{ g.group === 'none' ? 'Group not known' : groupName(g.group) }}</span>
+                  <span class="dtrack">
+                    <span class="dhalf left">@if (g.net < 0) {<span class="dbar loss" [style.width.%]="(-g.net / maxGroupNet()) * 100"></span>}</span>
+                    <span class="dhalf">@if (g.net > 0) {<span class="dbar win" [style.width.%]="(g.net / maxGroupNet()) * 100"></span>}</span>
+                  </span>
+                  <span class="dvalue" [class]="pnl(g.net)">{{ money(g.net) }}</span>
+                </div>
+              } @empty {
+                <p class="muted">No fills in this period.</p>
+              }
+            </div>
+            @if (groupTotals().length) {
+              <table class="group-table">
+                <thead><tr><th scope="col" class="name">Group</th><th scope="col">Fills</th><th scope="col">Contracts</th><th scope="col">Gross</th><th scope="col">Fees</th><th scope="col">Net</th></tr></thead>
+                <tbody>
+                  @for (g of groupTotals(); track g.group) {
+                    <tr>
+                      <th scope="row" class="name">{{ g.group === 'none' ? 'Not known' : groupName(g.group) }}</th>
+                      <td>{{ g.fills }}</td><td>{{ g.contracts | number: '1.0-0' }}</td>
+                      <td [class]="pnl(g.gross)">{{ money(g.gross) }}</td><td>{{ money(g.fees) }}</td>
+                      <td [class]="pnl(g.net)">{{ money(g.net) }}</td>
+                    </tr>
+                  }
+                </tbody>
+              </table>
+            }
           </section>
         </div>
 
@@ -486,6 +534,11 @@ const SLOW_MS = 1000;
     .card h3 .muted { font-weight: 400; font-size: 0.75rem; }
     .card h3.gap { margin-top: 1rem; }
     .card h4 { margin: 0 0 0.3rem; font-size: 0.8rem; font-weight: 600; }
+    .swatch { display: inline-block; width: 0.6rem; height: 0.6rem; border-radius: 2px; margin-right: 0.35rem; vertical-align: baseline; }
+    table.group-table { width: 100%; margin-top: 0.6rem; border-collapse: collapse; font-size: 0.75rem; font-variant-numeric: tabular-nums; }
+    table.group-table th, table.group-table td { padding: 0.2rem 0.4rem; text-align: right; border-bottom: 1px solid var(--line); }
+    table.group-table thead th { color: var(--muted); font-weight: 600; }
+    table.group-table .name { text-align: left; font-weight: 400; }
     .group-pick { float: right; font-size: 0.75rem; color: var(--muted); }
     .group-pick select { margin-left: 0.35rem; }
     tr.losing th, tr.losing td { background: color-mix(in srgb, #e34948 12%, transparent); }
@@ -669,6 +722,37 @@ export class TradeAnalytics {
   protected readonly maxPrice = computed(() => Math.max(0.01, ...this.prices().flatMap((b) => [Math.abs(b.net), b.fees])));
   protected readonly priceLabel = computed(() =>
     'Net and fees by fill price: ' + this.prices().filter((b) => b.fills).map((b) => `${b.label}¢ net ${this.money(b.net)}, fees ${this.money(b.fees)}`).join('; '));
+  // --- Net P/L by instrument group ---
+  protected readonly groupName = groupName;
+  private readonly groupOrder = [...INSTRUMENT_GROUPS.map((g) => g.id), 'none'];
+  protected groupColor(group: string): string {
+    return GROUP_COLORS[group] ?? GROUP_COLORS['none'];
+  }
+  protected readonly groupTotals = computed(() => pnlByGroup(this.executions(), this.fillGroup(), this.groupOrder));
+  protected readonly maxGroupNet = computed(() => Math.max(0.01, ...this.groupTotals().map((g) => Math.abs(g.net))));
+  private readonly groupSeries = computed(() => cumulativeByGroup(this.executions(), this.fillGroup()));
+  protected readonly groupLegend = computed<LegendItem[]>(() =>
+    this.groupTotals().map((g) => ({ label: g.group === 'none' ? 'Not known' : groupName(g.group), color: this.groupColor(g.group) })));
+  protected readonly groupLines = computed<Trend[]>(() =>
+    [...this.groupSeries().entries()].map(([group, points]) => ({
+      label: group === 'none' ? 'Not known' : groupName(group),
+      color: this.groupColor(group),
+      points: points.map((p) => ({ x: p.at, y: p.total })),
+    })));
+  protected readonly groupPoints = computed<XYPoint[]>(() =>
+    [...this.groupSeries().entries()].flatMap(([group, points]) => points.map((p) => ({
+      x: p.at,
+      y: p.total,
+      color: this.groupColor(group),
+      tip: [
+        `${group === 'none' ? 'Group not known' : groupName(group)} · ${p.e.fill.symbol}`,
+        `${p.e.side === 'buy' ? 'Buy' : 'Sell'} ${p.e.quantity} at ${p.e.price}¢ · net ${this.money(p.e.fill.net_pnl)}`,
+        `Group's running total ${this.money(p.total)}`,
+      ].join('\n'),
+    }))));
+  protected groupTitle(g: { group: string; net: number; gross: number; fees: number; fills: number; contracts: number }): string {
+    return `${g.group === 'none' ? 'Group not known' : groupName(g.group)}: net ${this.money(g.net)} (gross ${this.money(g.gross)}, fees ${this.money(g.fees)}) · ${g.fills} fills, ${g.contracts} contracts`;
+  }
   protected readonly maxMarketNet = computed(() => Math.max(0.01, ...this.marketNets().map((m) => Math.abs(m.net))));
   protected readonly waits = computed(() => byWait(this.executions()));
   protected readonly maxWait = computed(() => Math.max(1, ...this.waits().flatMap((b) => [b.won, b.lost])));

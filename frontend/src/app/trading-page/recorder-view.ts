@@ -16,6 +16,8 @@ export interface Recording {
   /** "recording", "starts <time>", "not found yet", "waiting for its next market", "done" or "stopped". */
   status: string;
   rows: number;
+  /** Added by the recorder for a group recorded automatically, not by a Record button. */
+  auto?: boolean;
   last_at: string | null;
   markets: string[];
 }
@@ -29,12 +31,21 @@ export interface UpcomingEvent {
   polymarket: string | null;
   title: string;
   start: string | null;
-  recording: { id: number; status: string } | null;
+  recording: { id: number; status: string; auto?: boolean } | null;
+}
+
+/** A group of games and whether each of its games is recorded automatically. */
+export interface AutoGroup {
+  group: string;
+  name: string;
+  on: boolean;
 }
 
 export interface RecorderState {
   recordings: Recording[];
   upcoming: UpcomingEvent[];
+  auto?: AutoGroup[];
+  auto_lead_minutes?: number;
 }
 
 const REFRESH_MS = 10_000;
@@ -64,6 +75,16 @@ export function statusText(status: string): string {
       @if (error()) {
         <p class="error" role="alert">{{ error() }}</p>
       }
+      <section aria-labelledby="auto-title">
+        <h3 id="auto-title">Record automatically</h3>
+        <p class="muted">Every game of a ticked group is recorded from {{ state()?.auto_lead_minutes ?? 15 }} minutes before its start until it's over
+          (its markets gone for 5 minutes, or 6 hours past its start). A game stopped by hand isn't started again; after a restart, a game under way is recorded from then on.</p>
+        <div class="auto">
+          @for (a of state()?.auto ?? []; track a.group) {
+            <label><input type="checkbox" [checked]="a.on" [disabled]="busy()" (change)="setAuto(a, $any($event.target).checked)" /> {{ a.name }}</label>
+          }
+        </div>
+      </section>
       <section aria-labelledby="recordings-title">
         <h3 id="recordings-title">Recordings</h3>
         @if (recordings().length) {
@@ -72,7 +93,7 @@ export function statusText(status: string): string {
             <tbody>
               @for (r of recordings(); track r.id) {
                 <tr [class.finished]="!!(r.stopped_at || r.ended_at)">
-                  <td>{{ r.label || r.kalshi_id || r.polymarket_id }}</td>
+                  <td>{{ r.label || r.kalshi_id || r.polymarket_id }}@if (r.auto) { <span class="tag">auto</span> }</td>
                   <td [class.on]="r.status === 'recording'">{{ status(r.status) }}</td>
                   <td [title]="r.markets.join(', ')">{{ r.markets.length }}</td>
                   <td>{{ r.rows | number }}</td>
@@ -132,6 +153,9 @@ export function statusText(status: string): string {
     table.list td.act { white-space: nowrap; width: 14rem; text-align: right; }
     tr.finished td { color: var(--muted); }
     .on { color: var(--accent); font-weight: 600; margin-right: 0.5rem; }
+    .auto { display: flex; flex-wrap: wrap; gap: 0.4rem 1.2rem; font-size: 0.8rem; }
+    .auto label { display: inline-flex; align-items: center; gap: 0.3rem; cursor: pointer; }
+    .tag { font-size: 0.68rem; color: var(--muted); border: 1px solid var(--outline); border-radius: 4px; padding: 0 0.3rem; margin-left: 0.4rem; }
     .muted { color: var(--muted); font-size: 0.78rem; margin: 0.2rem 0; }
     .error { color: var(--warn); }
     button.record, button.stop { font: inherit; font-size: 0.75rem; padding: 0.15rem 0.6rem; cursor: pointer; }
@@ -177,6 +201,10 @@ export class RecorderView {
 
   protected record(e: UpcomingEvent): Promise<void> {
     return this.send(URL, { kind: e.kind, kalshi: e.kalshi, polymarket: e.polymarket });
+  }
+
+  protected setAuto(a: AutoGroup, on: boolean): Promise<void> {
+    return this.send(`${URL}/auto`, { group: a.group, on });
   }
 
   protected stop(r: Recording): Promise<void> {

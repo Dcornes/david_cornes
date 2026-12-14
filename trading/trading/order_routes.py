@@ -11,7 +11,7 @@ import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from trading import auto_trader, book_review, book_tape, recorder, broadcaster as bc, common, kalshi_hedge, latency, live_orders, order_store, paper_trading
+from trading import auto_trader, book_review, book_tape, recorder, broadcaster as bc, common, kalshi_hedge, latency, live_orders, order_store, outright, paper_trading
 from trading.broadcaster import paper_trader
 from trading.common import PLATFORMS
 
@@ -240,6 +240,8 @@ class OptionsRequest(BaseModel):
     quantity: float | None = None
     edge_cents: float | None = None
     rest_min_depth: float | None = None  # resting: the least Kalshi depth to hedge on, times the quantity; None: off
+    fast_pause_seconds: float = 0.0  # a fast market is sat out this long after its last fast move
+    off_subgroups: list[str] | None = None  # the leagues switched off (auto_trader.SUBGROUP_IDS)
 
 
 @router.put("/trading/options")
@@ -259,13 +261,15 @@ async def set_trading_options(request: OptionsRequest) -> dict:
                                             request.min_bid_cents, request.max_ask_cents,
                                             request.skip_mid_from_cents, request.skip_mid_to_cents,
                                             request.skip_mid2_from_cents, request.skip_mid2_to_cents, request.off_types,
-                                            rest_min_depth=request.rest_min_depth)
+                                            rest_min_depth=request.rest_min_depth,
+                                            fast_pause_seconds=request.fast_pause_seconds,
+                                            off_subgroups=request.off_subgroups)
         auto = bc.broadcaster.auto
         settings = auto.settings
         if request.quantity is not None or request.edge_cents is not None:  # the "All groups" column's quantity and edge
             settings = auto_trader.check_settings(settings.quantity if request.quantity is None else request.quantity,
                                                   settings.edge if request.edge_cents is None else request.edge_cents / 100,
-                                                  settings.min_volume, settings.top, settings.rank_by)
+                                                  settings.min_volume, settings.top, settings.rank_by, settings.manual)
     except ValueError as error:
         raise HTTPException(422, str(error)) from error
     if settings != auto.settings:
@@ -625,7 +629,9 @@ class AutoSettingsRequest(BaseModel):
     edge: float | None = None
     min_volume: float = 0  # a market's Kalshi volume, at least
     top: int = 25  # the most traded markets, at most
-    rank_by: str = "total"  # most traded by Kalshi's total volume, or "5m": both platforms' last 5 minutes
+    rank_by: str = "total"  # most traded by Kalshi's total volume, "5m": both platforms' last 5 minutes,
+    # "volatility": the most volatile over the last hour, or "manual": just the markets ticked
+    manual: list[str] | None = None  # the markets ticked (rank_by "manual"); None: as they are
 
 
 @router.put("/trading/auto/settings")
@@ -636,7 +642,8 @@ async def set_auto_settings(request: AutoSettingsRequest) -> dict:
         current = bc.broadcaster.auto.settings
         settings = auto_trader.check_settings(current.quantity if request.quantity is None else request.quantity,
                                                current.edge if request.edge is None else request.edge,
-                                               request.min_volume, request.top, request.rank_by)
+                                               request.min_volume, request.top, request.rank_by,
+                                               current.manual if request.manual is None else request.manual)
     except ValueError as error:
         raise HTTPException(422, str(error)) from error
     try:
@@ -669,7 +676,8 @@ async def recordings_state() -> dict:
     except Exception:
         log.exception("Couldn't count the recordings' rows")
         counts = {}
-    return {"recordings": recorder.RECORDER.state(counts), "upcoming": recorder.RECORDER.upcoming(bc.broadcaster)}
+    return {"recordings": recorder.RECORDER.state(counts), "upcoming": recorder.RECORDER.upcoming(bc.broadcaster),
+            "auto": recorder.RECORDER.auto_groups(), "auto_lead_minutes": recorder.AUTO_LEAD_MINUTES}
 
 
 @router.get("/trading/recordings")
@@ -695,6 +703,27 @@ async def add_recording(request: RecordingRequest) -> dict:
     return await recordings_state()
 
 
+class AutoRecordingRequest(BaseModel):
+    group: str  # an instrument group of games (football, basketball, hockey, tennis, soccer)
+    on: bool
+
+
+@router.post("/trading/recordings/auto")
+async def auto_recording(request: AutoRecordingRequest) -> dict:
+    """Record every game of an instrument group automatically (from a little before its start until
+    it's over), or stop doing so; recordings under way keep going."""
+    paper_trader()
+    try:
+        await asyncio.to_thread(recorder.RECORDER.set_auto, request.group, request.on)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    except Exception as error:
+        log.exception("Couldn't save the automatic recording setting")
+        raise HTTPException(503, "Couldn't save that to the database") from error
+    bc.broadcaster.watch_history()
+    return await recordings_state()
+
+
 @router.post("/trading/recordings/{recording_id}/stop")
 async def stop_recording(recording_id: int) -> dict:
     paper_trader()
@@ -707,3 +736,66 @@ async def stop_recording(recording_id: int) -> dict:
         raise HTTPException(503, "Couldn't save that it stopped") from error
     bc.broadcaster.watch_history()
     return await recordings_state()
+
+
+class OutrightRequest(BaseModel):
+    symbol: str
+    platform: str  # "Kalshi" or "Polymarket"
+    action: str  # "buy" or "sell" the contract (its YES)
+    quantity: float
+    price: float  # dollars, the contract's terms
+    trade_id: str | None = None  # sent from this unhedged trade: its hedge if it matches the short leg
+
+
+@router.get("/trading/outright")
+async def outright_orders() -> dict:
+    """The outright ladder's orders: the last few days', and any still resting."""
+    return {"orders": await asyncio.to_thread(outright.load), "live": bc.broadcaster.live_status()["on"]}
+
+
+@router.post("/trading/outright")
+async def send_outright(request: OutrightRequest) -> dict:
+    """Send a limit order on one platform from the outright ladder (live only; outright.send): a real
+    order. An unhedged trade's hedge has its fills recorded on the trade."""
+    if request.trade_id:
+        async with kalshi_hedge.lock(request.trade_id):
+            return await _send_outright(request)
+    return await _send_outright(request)
+
+
+async def _send_outright(request: OutrightRequest) -> dict:
+    try:
+        order = await outright.send(bc.broadcaster, request.symbol, request.platform, request.action, request.quantity,
+                                    round(request.price, 2), request.trade_id)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    return {"order": order}
+
+
+async def find_outright(order_id: int) -> dict:
+    order = next((o for o in await asyncio.to_thread(outright.load) if o["id"] == order_id), None)
+    if order is None:
+        raise HTTPException(404, "No outright order with that id (or it's too old)")
+    return order
+
+
+@router.post("/trading/outright/{order_id}/check")
+async def check_outright(order_id: int) -> dict:
+    """Read an outright order from its platform now: its fills, and whether it rests."""
+    order = await find_outright(order_id)
+    try:
+        return {"order": await outright.sync(bc.broadcaster, order)}
+    except (httpx.HTTPError, ValueError) as error:
+        raise HTTPException(502, f"Couldn't read it from {order['platform']} ({common.describe(error)})") from error
+
+
+@router.delete("/trading/outright/{order_id}")
+async def cancel_outright(order_id: int) -> dict:
+    """Cancel a resting outright order; what it filled stays."""
+    order = await find_outright(order_id)
+    if order["status"] not in outright.OPEN:
+        raise HTTPException(422, f"It isn't resting (it's {order['status']})")
+    try:
+        return {"order": await outright.cancel(bc.broadcaster, order)}
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error

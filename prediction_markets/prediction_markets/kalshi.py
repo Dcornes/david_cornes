@@ -16,6 +16,7 @@ NFL_GAMES = "KXNFLGAME"
 NBA_GAMES = "KXNBAGAME"
 NCAAF_GAMES = "KXNCAAFGAME"  # college football
 NCAAMB_GAMES = "KXNCAAMBGAME"  # men's college basketball
+NCAAWB_GAMES = "KXNCAAWBGAME"  # women's college basketball
 NHL_GAMES = "KXNHLGAME"
 # Tennis: a match is an event like a game, its two players in the teams' places (KXATPMATCH-26DEC13LANBLA).
 ATP_MATCHES = "KXATPMATCH"

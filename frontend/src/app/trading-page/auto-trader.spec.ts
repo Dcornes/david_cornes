@@ -119,7 +119,7 @@ describe('AutoTraderView', () => {
     await new Promise((r) => setTimeout(r));
     fixture.detectChanges();
     const el = fixture.nativeElement as HTMLElement;
-    expect([...el.querySelectorAll('form.settings label')].map((l) => l.textContent!.trim().split(' ')[0])).toEqual(['Min', 'Most', 'by']);
+    expect([...el.querySelectorAll('form.settings label')].map((l) => l.textContent!.trim().split(' ')[0])).toEqual(['Pick', 'Top', 'Min']);
     expect(el.textContent).toContain("settings tab's edge (7¢)");
     expect(el.textContent).toContain('Poly buy order');
     expect(el.textContent).toContain('0.42 (K 0.50)');
@@ -152,6 +152,41 @@ describe('AutoTraderView', () => {
     const put = fetch.mock.calls.find(([, init]) => init?.method === 'PUT')!;
     expect(JSON.parse(put[1]!.body as string).rank_by).toBe('5m');
   });
+  it('picks markets by hand: ticking one saves it at once, and the table filters by group and league', async () => {
+    const fees = { Kalshi: 0.07, Polymarket: 0 };
+    const markets = [
+      { symbol: 'Bears win', title: '', group: 'KXNFLGAME-26DEC14CHIGB', kind: 'Winner', volume: 10, fees, start: null, volatility: 4.5 },
+      { symbol: 'Duke win', title: '', group: 'KXNCAAFGAME-26DEC14DUKUNC', kind: 'Winner', volume: 5, fees, start: null },
+      { symbol: 'ARS-CHE Arsenal win', title: '', group: 'SOCCER', kind: 'EPL · Arsenal vs Chelsea', volume: 7, fees, start: null },
+    ];
+    const fetch = vi.fn(async (url: string, init?: RequestInit) =>
+      new Response(JSON.stringify(init?.method === 'PUT' ? { selected: [] } : { markets })));
+    vi.stubGlobal('fetch', fetch);
+    const fixture = TestBed.createComponent(AutoTraderView);
+    fixture.componentRef.setInput('state', { on: false, mode: 'paper', reason: null, selected: [], activity: {}, pnl: { paper: {}, live: {} },
+      settings: { quantity: 1, edge: 0.01, min_volume: 0, top: 25, rank_by: 'manual', manual: ['Duke win'] } } as AutoState);
+    fixture.detectChanges();
+    await fixture.whenStable();
+    await new Promise((r) => setTimeout(r));
+    fixture.detectChanges();
+    const el = fixture.nativeElement as HTMLElement;
+    const names = () => [...el.querySelectorAll('tbody th.name .link')].map((b) => b.textContent!.trim());
+    expect(names()).toEqual(['Duke win']); // trading only: the ticked one
+    fixture.componentInstance['onlyTraded'].set(false);
+    fixture.detectChanges();
+    expect(names().sort()).toEqual(['ARS-CHE Arsenal win', 'Bears win', 'Duke win']);
+    expect([...el.querySelectorAll('tbody td.sport')].map((td) => td.textContent!.trim()).sort())
+      .toEqual(['Football · College', 'Football · NFL', 'Soccer · EPL']);
+    fixture.componentInstance['groupFilter'].set('Football');
+    fixture.componentInstance['subgroupFilter'].set('NFL');
+    fixture.detectChanges();
+    expect(names()).toEqual(['Bears win']);
+    (el.querySelector('input[aria-label="Trade Bears win"]') as HTMLInputElement).click();
+    await new Promise((r) => setTimeout(r));
+    const put = fetch.mock.calls.find(([, init]) => init?.method === 'PUT')!;
+    expect(JSON.parse(put[1]!.body as string)).toEqual({ min_volume: 0, top: 25, rank_by: 'manual', manual: ['Duke win', 'Bears win'] });
+  });
+
   it('totals the markets listed apart from every market over all time', async () => {
     const market = { symbol: 'Bears win', title: '', group: 'KXNFLGAME', kind: 'Winner', volume: 10, fees: { Kalshi: 0.07, Polymarket: 0 }, start: null };
     vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ markets: [market] }))));

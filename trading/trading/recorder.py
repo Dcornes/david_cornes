@@ -8,7 +8,12 @@ UPCOMING_HOURS (and those under way) by instrument group, each with a Record but
 - Bitcoin: an instrument group (btc_15m, btc_hourly, btc_daily). Each of its markets still to settle
   is recorded, market after market, until it's stopped.
 
-A recording only finds markets the app lists (the games on show, soccer's, Bitcoin's)."""
+A recording only finds markets the app lists (the games on show, soccer's, Bitcoin's).
+
+Automatic: each game of the instrument groups ticked (recording_auto) is recorded on its own from
+AUTO_LEAD_MINUTES before its start, once, as if its Record button had been pressed. A game the server
+came up during (a restart) is recorded from then on: part of a game still replays. A game stopped by hand
+isn't started again."""
 
 import logging
 import re
@@ -24,14 +29,20 @@ from trading import auto_trader
 log = logging.getLogger(__name__)
 
 KINDS = ("game", "btc")
-LOAD = "SELECT id, kind, kalshi_id, polymarket_id, label, start_at, created_at, stopped_at, ended_at FROM recordings ORDER BY id"
+LOAD = "SELECT id, kind, kalshi_id, polymarket_id, label, start_at, created_at, stopped_at, ended_at, auto FROM recordings ORDER BY id"
 INSERT = """
-    INSERT INTO recordings (kind, kalshi_id, polymarket_id, label, start_at) VALUES (%s, %s, %s, %s, %s)
+    INSERT INTO recordings (kind, kalshi_id, polymarket_id, label, start_at, auto) VALUES (%s, %s, %s, %s, %s, %s)
     RETURNING id, created_at
 """
 STOP = "UPDATE recordings SET stopped_at = now() WHERE id = %s AND stopped_at IS NULL AND ended_at IS NULL"
 END = "UPDATE recordings SET ended_at = %s WHERE id = %s AND ended_at IS NULL"
 COUNTS = "SELECT recording_id, count(*), max(at) FROM book_history WHERE recording_id = ANY(%s) GROUP BY recording_id"
+LOAD_AUTO = "SELECT group_name FROM recording_auto"
+AUTO_ON = "INSERT INTO recording_auto (group_name) VALUES (%s) ON CONFLICT DO NOTHING"
+AUTO_OFF = "DELETE FROM recording_auto WHERE group_name = %s"
+AUTO_LEAD_MINUTES = 15  # an automatic game recording starts this long before the game
+MISSING_MINUTES = 5  # a game whose markets have been gone this long (after its start) is over
+LONGEST_GAME_HOURS = 6  # and one this long past its start is over, listed or not (markets stay until settled)
 SHOWN_DAYS = 7  # finished recordings stay on the list this long
 UPCOMING_HOURS = 48  # the events listed: starting within this long
 UNDER_WAY_HOURS = 4  # and those that started up to this long ago
@@ -49,6 +60,7 @@ class Recording:
     created_at: datetime
     stopped_at: datetime | None = None
     ended_at: datetime | None = None
+    auto: bool = False  # added by the recorder for a ticked group, not by hand
 
     def finished(self) -> bool:
         return self.stopped_at is not None or self.ended_at is not None
@@ -158,15 +170,67 @@ class Recorder:
         self.status: dict[int, str] = {}  # recording id -> what it's doing, as last worked out
         self.markets: dict[str, dict] = {}  # symbol -> market info (with recording_id), recording now
         self.to_stream: list = []  # their Pairs that stream only if watched
+        self.found_at: dict[int, datetime] = {}  # recording id -> when its markets were last listed
+        self.auto: set[str] = set()  # the instrument groups whose games are recorded automatically
+        self.adding: set[tuple[str, str | None]] = set()  # automatic recordings being saved now
 
     def load(self) -> None:
         if not self.enabled():
             return
         with db.pooled_connection() as connection:
             rows = connection.execute(LOAD).fetchall()
+            auto = connection.execute(LOAD_AUTO).fetchall()
         self.recordings = {r[0]: Recording(*r) for r in rows}
+        self.auto = {r[0] for r in auto}
 
-    def add(self, kind: str, kalshi: str | None, polymarket: str | None, start_at=None, source=None) -> Recording:
+    def set_auto(self, group: str, on: bool) -> None:
+        """Record every game of an instrument group automatically, or stop doing so (raises ValueError).
+        Turning it off leaves the recordings under way going."""
+        if group not in auto_trader.INSTRUMENT_GROUPS or group in BTC_GROUPS:
+            raise ValueError(f"{group!r} isn't a group of games")
+        with db.pooled_connection() as connection:
+            connection.execute(AUTO_ON if on else AUTO_OFF, (group,))
+        (self.auto.add if on else self.auto.discard)(group)
+
+    def auto_groups(self) -> list[dict]:
+        """The groups of games, each with whether its games are recorded automatically (the tab's switches)."""
+        return [{"group": g, "name": name, "on": g in self.auto}
+                for g, name in auto_trader.INSTRUMENT_GROUPS.items() if g not in BTC_GROUPS]
+
+    def due(self, source, now: datetime | None = None) -> list[dict]:
+        """The games of the ticked groups to record automatically now: starting within AUTO_LEAD_MINUTES
+        (or under way) and never recorded before (one stopped by hand stays stopped)."""
+        if not self.auto:
+            return []
+        now = now or datetime.now(timezone.utc)
+        had = {(r.kind, r.kalshi_id) for r in list(self.recordings.values())} | {
+            (r.kind, r.polymarket_id) for r in list(self.recordings.values()) if r.polymarket_id}
+        due = []
+        for e in self.upcoming(source, now):
+            start = parse_time(e["start"]) if e["start"] else None
+            key = ("game", e["kalshi"])
+            if (e["kind"] != "game" or e["group"] not in self.auto or start is None
+                    or now < start - timedelta(minutes=AUTO_LEAD_MINUTES) or now - start >= timedelta(hours=LONGEST_GAME_HOURS)
+                    or key in had or key in self.adding or (e["polymarket"] and ("game", e["polymarket"]) in had)):
+                continue
+            due.append(e)
+        return due
+
+    def add_due(self, events: list[dict]) -> None:
+        """Save the automatic recordings due() found (in a thread: it writes to the database)."""
+        for e in events:
+            key = ("game", e["kalshi"])
+            try:
+                start = parse_time(e["start"]) - timedelta(minutes=AUTO_LEAD_MINUTES)
+                self.add("game", e["kalshi"], e["polymarket"], start, label=e["title"], auto=True)
+                log.info("Recording %s automatically from %s", e["title"], start.isoformat())
+            except Exception:
+                log.exception("Couldn't record %s automatically", e.get("title"))
+            finally:
+                self.adding.discard(key)
+
+    def add(self, kind: str, kalshi: str | None, polymarket: str | None, start_at=None, source=None,
+            label: str | None = None, auto: bool = False) -> Recording:
         """Check and save a new recording (raises ValueError)."""
         if kind not in KINDS:
             raise ValueError(f"the kind must be one of {', '.join(KINDS)}")
@@ -176,13 +240,12 @@ class Recorder:
                 raise ValueError(f"a Bitcoin recording is one of {', '.join(BTC_GROUPS)}")
         else:
             event, slug = kalshi_id(kalshi, kind), polymarket_id(polymarket)
-        for recording in self.recordings.values():  # already being recorded: that one
+        for recording in list(self.recordings.values()):  # already being recorded: that one
             if not recording.finished() and recording.kind == kind and recording.kalshi_id == event and (event or recording.polymarket_id == slug):
                 return recording
         if kind == "game" and not (event or slug):
             raise ValueError("give the game's Kalshi event or Polymarket game (or both)")
         start = parse_time(start_at)
-        label = None
         if source is not None and kind == "game":
             probe = Recording(0, kind, event, slug, None, None, datetime.now(timezone.utc))
             found, _, label = find(source, probe, datetime.now(timezone.utc))
@@ -191,8 +254,8 @@ class Recorder:
                     if m.kalshi.event_ticker == event and m.polymarket.slug != slug:
                         raise ValueError(f"the Kalshi game is {m.polymarket.slug} on Polymarket, not {slug}")
         with db.pooled_connection() as connection:
-            new_id, created = connection.execute(INSERT, (kind, event, slug, label, start)).fetchone()
-        recording = Recording(new_id, kind, event, slug, label, start, created)
+            new_id, created = connection.execute(INSERT, (kind, event, slug, label, start, auto)).fetchone()
+        recording = Recording(new_id, kind, event, slug, label, start, created, auto=auto)
         self.recordings[new_id] = recording
         return recording
 
@@ -208,12 +271,13 @@ class Recorder:
 
     def refresh(self, source, now: datetime | None = None) -> None:
         """Work out what each recording records now (markets, to_stream, status). A game whose
-        markets were found and are gone, after its start, is over: it ends."""
+        markets were listed and have been gone MISSING_MINUTES (after its start), or that's
+        LONGEST_GAME_HOURS past its start, is over: it ends (so too after a restart that missed its end)."""
         now = now or datetime.now(timezone.utc)
         markets: dict[str, dict] = {}
         to_stream: list = []
         groups = by_group(source)
-        for recording in self.recordings.values():
+        for recording in list(self.recordings.values()):
             if recording.finished():
                 self.status[recording.id] = "stopped" if recording.stopped_at else "done"
                 continue
@@ -221,11 +285,18 @@ class Recorder:
             if label and not recording.label:
                 recording.label = label
             begins = recording.start_at or (parse_time(start) if start else None) or recording.created_at
+            if found:
+                self.found_at[recording.id] = now
+            gone = (recording.id in self.seen and not found
+                    and now - self.found_at.get(recording.id, now) >= timedelta(minutes=MISSING_MINUTES))
+            if recording.kind == "game" and now >= begins and (gone or now - begins >= timedelta(hours=LONGEST_GAME_HOURS)):
+                recording.ended_at = now
+                self._save_end(recording)
+                self.status[recording.id] = "done"
+                continue
             if not found:
-                if recording.id in self.seen and now >= begins and recording.kind == "game":
-                    recording.ended_at = now
-                    self._save_end(recording)
-                    self.status[recording.id] = "done"
+                if recording.id in self.seen:
+                    self.status[recording.id] = "markets gone for now"
                 else:
                     self.status[recording.id] = "not found yet" if recording.kind == "game" else "waiting for its next market"
                 continue
@@ -259,7 +330,7 @@ class Recorder:
         listed (recorded market after market). Each with the unfinished recording of it, if any."""
         now = now or datetime.now(timezone.utc)
         early, late = now - timedelta(hours=UNDER_WAY_HOURS), now + timedelta(hours=UPCOMING_HOURS)
-        active = {(r.kind, r.kalshi_id): r for r in self.recordings.values() if not r.finished()}
+        active = {(r.kind, r.kalshi_id): r for r in list(self.recordings.values()) if not r.finished()}
         events: dict[tuple[str, str], dict] = {}
 
         def offer(kind: str, group: str | None, event: str, slug: str | None, title: str, start: str | None) -> None:
@@ -270,7 +341,7 @@ class Recorder:
             events.setdefault((kind, event), {
                 "kind": kind, "group": group, "group_name": auto_trader.INSTRUMENT_GROUPS.get(group, group),
                 "kalshi": event, "polymarket": slug, "title": title, "start": start,
-                "recording": None if mine is None else {"id": mine.id, "status": self.status.get(mine.id, "starting")}})
+                "recording": None if mine is None else {"id": mine.id, "status": self.status.get(mine.id, "starting"), "auto": mine.auto}})
 
         for m in list(source.matchups):
             k, p = m.kalshi, m.polymarket
@@ -292,7 +363,7 @@ class Recorder:
         now = now or datetime.now(timezone.utc)
         counts = counts or {}
         shown = []
-        for r in sorted(self.recordings.values(), key=lambda r: r.id, reverse=True):
+        for r in sorted(list(self.recordings.values()), key=lambda r: r.id, reverse=True):
             done = r.stopped_at or r.ended_at
             if done is not None and (now - done).days >= SHOWN_DAYS:
                 continue
@@ -301,13 +372,13 @@ class Recorder:
                           "label": r.label, "start_at": r.start_at.isoformat() if r.start_at else None,
                           "created_at": r.created_at.isoformat(), "stopped_at": r.stopped_at.isoformat() if r.stopped_at else None,
                           "ended_at": r.ended_at.isoformat() if r.ended_at else None,
-                          "status": self.status.get(r.id, "starting"), "rows": rows,
+                          "status": self.status.get(r.id, "starting"), "rows": rows, "auto": r.auto,
                           "last_at": last.isoformat() if last else None,
                           "markets": sorted(m["symbol"] for m in self.markets.values() if m.get("recording_id") == r.id)})
         return shown
 
     def counts(self) -> dict[int, tuple]:
-        ids = [r.id for r in self.recordings.values()]
+        ids = [r.id for r in list(self.recordings.values())]
         if not ids or not self.enabled():
             return {}
         with db.pooled_connection() as connection:
