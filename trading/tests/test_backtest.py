@@ -300,3 +300,22 @@ def test_searches_queue_for_workers_and_start_in_order_as_they_free_up(tmp_path,
     assert backtest_job.read(d)["error"] == "taken off the queue"
     with pytest.raises(ValueError, match="still running or queued"):
         backtest_job.remove(basketball)
+
+
+def test_a_search_file_is_written_again_while_windows_refuses_the_swap(tmp_path, monkeypatch) -> None:
+    from trading import backtest_job
+    real, refused = backtest_job.os.replace, []
+
+    def replace(a, b):
+        if len(refused) < 3:  # the server reading it just then
+            refused.append(b)
+            raise PermissionError(5, "Access is denied")
+        real(a, b)
+    monkeypatch.setattr(backtest_job.os, "replace", replace)
+    monkeypatch.setattr(backtest_job.time, "sleep", lambda s: None)
+    path = tmp_path / "j.json"
+    backtest_job.write(path, {"done": 5})
+    assert json.loads(path.read_text()) == {"done": 5} and len(refused) == 3
+    refused.clear()
+    with pytest.raises(PermissionError):
+        backtest_job.write(path, {"done": 6}, tries=2)

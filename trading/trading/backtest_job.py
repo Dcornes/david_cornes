@@ -33,10 +33,19 @@ def path_of(job_id: str) -> Path:
     return JOBS_DIR / f"{job_id}.json"
 
 
-def write(path: Path, body: dict) -> None:
+def write(path: Path, body: dict, tries: int = 40) -> None:
+    """Write a file whole (readers never see half of it). On Windows the swap is refused while the server
+    happens to be reading the file (the tab asks every 2 s): tried again for a couple of seconds."""
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(body, default=str))
-    os.replace(tmp, path)
+    for attempt in range(tries):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == tries - 1:
+                raise
+            time.sleep(0.05)
 
 
 ACTIVE = ("starting", "loading", "running")
@@ -157,7 +166,14 @@ def read(job_id: str) -> dict:
     path = path_of(job_id)
     if not path.exists():
         raise KeyError(job_id)
-    body = json.loads(path.read_text())
+    for attempt in range(20):  # on Windows, refused while the search swaps in its newer file
+        try:
+            body = json.loads(path.read_text())
+            break
+        except PermissionError:
+            if attempt == 19:
+                raise
+            time.sleep(0.05)
     if body.get("state") in ACTIVE and not alive(job_id):
         body["state"] = "failed"
         body.setdefault("error", "the search stopped before it finished (the server restarted, or it was stopped)")
@@ -183,7 +199,7 @@ def jobs() -> list[dict]:
     for path in sorted(JOBS_DIR.glob("*.json"), reverse=True)[:SHOWN_JOBS]:
         try:
             body = read(path.stem)
-        except (KeyError, ValueError, json.JSONDecodeError):
+        except (KeyError, ValueError, OSError):
             continue
         brief = {k: body.get(k) for k in ("id", "state", "started", "finished", "done", "total", "params", "error", "running_at", "queued_at")}
         brief["groups"] = {family: headline(r) for family, r in (body.get("results") or {}).items()}
@@ -317,7 +333,10 @@ def main(path: Path) -> None:
             body["done"], body["total"] = max(done, body.get("done") or 0), total  # the runner counts batches as they finish
             if time.monotonic() - last[0] >= WRITE_SECONDS:
                 last[0] = time.monotonic()
-                write(path, body)
+                try:
+                    write(path, body)
+                except OSError:  # only the progress shown: written again at the next
+                    log.warning("Couldn't write search %s's progress", path.stem, exc_info=True)
 
         quantity, fill_model = int(body["quantity"]), params.get("fill_model") or "trades"
         units_path = path.with_suffix(".units")
