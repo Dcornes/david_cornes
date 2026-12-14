@@ -58,6 +58,32 @@ def start(params: dict, options, quantity: int) -> dict:
     return read(job_id)
 
 
+def limit_path() -> Path:
+    return JOBS_DIR / "total-workers.setting"  # not .json: that is a search
+
+
+def total_workers() -> int:
+    """The most workers all searches use at once: as set on the Backtest tab, else workers() (all there are)."""
+    try:
+        return workers(json.loads(limit_path().read_text()).get("total"))
+    except (OSError, ValueError, AttributeError):
+        return workers()
+
+
+def set_total_workers(total: int) -> int:
+    """Set the most workers all searches use at once (clamped to 1..workers()); queued ones start if they fit now."""
+    JOBS_DIR.mkdir(parents=True, exist_ok=True)
+    kept = workers(total)
+    write(limit_path(), {"total": kept})
+    pump()
+    return kept
+
+
+def need_of(body: dict) -> int:
+    """The workers a search takes: its own number, or the most, never more than the total allowed."""
+    return min(workers((body.get("params") or {}).get("workers")), total_workers())
+
+
 def used_workers() -> int:
     """The workers the searches going now hold (each its own number, or the most)."""
     used = 0
@@ -67,7 +93,7 @@ def used_workers() -> int:
         except (OSError, ValueError):
             continue
         if body.get("state") in ACTIVE and alive(body["id"]):
-            used += workers((body.get("params") or {}).get("workers"))
+            used += need_of(body)
     return used
 
 
@@ -87,12 +113,12 @@ def queued() -> list[dict]:
 def pump() -> list[str]:
     """Start the queued searches whose workers are free, in the order asked for: one that doesn't fit
     yet waits, and those behind it with it (first come, first served: a big search is never passed over
-    for good). All of them share workers() (the most at once). Returns the ids started."""
+    for good). All of them share total_workers() at once. Returns the ids started."""
     with _pump_lock:
-        free = workers() - used_workers()
+        free = total_workers() - used_workers()
         started = []
         for body in queued():
-            need = workers((body.get("params") or {}).get("workers"))
+            need = need_of(body)
             if need > free:
                 break
             launch(body)
@@ -300,7 +326,7 @@ def main(path: Path) -> None:
         from concurrent.futures import ProcessPoolExecutor, as_completed
 
         try:
-            count_workers = workers(params.get("workers"))
+            count_workers = need_of(body)
             with ProcessPoolExecutor(count_workers, initializer=_start_worker,
                                      initargs=(str(units_path), options, quantity, fill_model, delays)) as pool:
                 def runner(steps: list[tuple]) -> list:

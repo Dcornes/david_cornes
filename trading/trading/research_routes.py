@@ -461,7 +461,7 @@ async def backtests() -> dict:
         keep_pumping()  # after a restart, the queue's waiting with nothing to start it
     return {"recordings": found, "space": backtest.SPACE, "fill_models": backtest.FILL_MODELS,
             "delays": vars(backtest.Delays.measured()), "min_league_units": backtest.MIN_LEAGUE_UNITS,
-            "max_workers": backtest_job.workers(),
+            "max_workers": backtest_job.workers(), "total_workers": await asyncio.to_thread(backtest_job.total_workers),
             "families": [auto_trader.BTC_FAMILY if g in auto_trader.BTC_GROUP_IDS else g for g in auto_trader.INSTRUMENT_GROUPS
                          if g not in auto_trader.BTC_GROUP_IDS[1:]],
             "jobs": await asyncio.to_thread(backtest_job.jobs)}
@@ -507,6 +507,20 @@ async def backtest_result(job_id: str) -> dict:
         return await asyncio.to_thread(backtest_job.read, job_id)
     except (KeyError, ValueError) as error:
         raise HTTPException(404, "No search with that id") from error
+
+
+class TotalWorkers(BaseModel):
+    total: int
+
+
+@router.post("/trading/backtest/workers")
+async def backtest_total_workers(request: TotalWorkers) -> dict:
+    """Set the most workers all searches use at once; a search waits its turn past it."""
+    if not 1 <= request.total <= backtest_job.workers():
+        raise HTTPException(422, f"Total workers is 1 to {backtest_job.workers()}")
+    total = await asyncio.to_thread(backtest_job.set_total_workers, request.total)
+    keep_pumping()
+    return {"total_workers": total}
 
 
 @router.post("/trading/backtest/{job_id}/remove")

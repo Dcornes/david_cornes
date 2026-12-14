@@ -25,7 +25,7 @@ What's simulated, and what isn't:
 
 Each fill also records the market as it was (features), for finding new settings (findings)."""
 
-import hashlib
+import bisect
 import json
 import heapq
 import logging
@@ -163,27 +163,36 @@ class Shared:
 
 
 # Each recording's rows as loaded, kept here (git-ignored) so the next search reads them in seconds, not
-# minutes of database reads and JSON. A file is named by what the recording held (its rows and last row's
-# time): one still recording, or changed, misses and is loaded and kept again (the older file removed).
+# minutes of database reads and JSON. A recording that grew since (one still recording) reads only its new
+# rows: those after the cache's cut, a little before its last row, so a row written late isn't missed; a
+# count of the rows up to the cut checks the cached part is still what the database holds (else it's all
+# loaded again).
 CACHE_DIR = Path(__file__).resolve().parents[2] / ".cache" / "recordings"
+SETTLE_SECONDS = 120.0  # rows this close to the last one may still be coming in: read again next time
+REWRITE_SHARE = 0.05  # a growing recording's file is rewritten once it has this much more
+COUNT_BOOKS = "SELECT count(*) FROM book_history WHERE recording_id = %s AND at <= to_timestamp(%s)"
+COUNT_TRADES = "SELECT count(*) FROM trade_history WHERE recording_id = %s AND at <= to_timestamp(%s)"
+BOOKS_AFTER = ("SELECT kalshi_ticker, extract(epoch from at), kalshi::text, polymarket::text FROM book_history "
+               "WHERE recording_id = %s AND at > to_timestamp(%s) ORDER BY at")
+TRADES_AFTER = ("SELECT kalshi_ticker, extract(epoch from at), platform, price, quantity, taker FROM trade_history "
+                "WHERE recording_id = %s AND at > to_timestamp(%s) ORDER BY at")
 
 
-def cache_path(rid: int, stamp: str) -> Path:
-    return CACHE_DIR / f"{rid}-{hashlib.sha1(stamp.encode()).hexdigest()[:12]}.pickle"
+def cache_path(rid: int) -> Path:
+    return CACHE_DIR / f"{rid}.pickle"
 
 
 def stamp_of(recording: dict) -> str:
-    """What a recording held, as recordings() lists it: its cache file's name."""
+    """What a recording held, as recordings() lists it: when its cache needs no reading of the database."""
     return f"{recording['rows']}|{recording['last']}"
 
 
-def read_cache(rid: int, stamp: str | None) -> tuple[list, list] | None:
-    if stamp is None:
-        return None
-    path = cache_path(rid, stamp)
+def read_cache(rid: int) -> dict | None:
+    """{stamp, cut, rows, prints, books_to_cut, trades_to_cut}, or None."""
     try:
-        with open(path, "rb") as f:
-            return pickle.load(f)  # written by keep_cache only (a local, git-ignored folder)
+        with open(cache_path(rid), "rb") as f:
+            body = pickle.load(f)  # written by keep_cache only (a local, git-ignored folder)
+        return body if isinstance(body, dict) else None
     except FileNotFoundError:
         return None
     except Exception:
@@ -191,21 +200,54 @@ def read_cache(rid: int, stamp: str | None) -> tuple[list, list] | None:
         return None
 
 
-def keep_cache(rid: int, stamp: str | None, rows: list, prints: list) -> None:
-    if stamp is None:
+def keep_cache(rid: int, stamp: str, rows: list, prints: list) -> None:
+    """Keep the rows, with a cut SETTLE_SECONDS before the last: what's up to it is taken as final."""
+    if not rows:
         return
+    cut = rows[-1][1] - SETTLE_SECONDS
+    body = {"stamp": stamp, "cut": cut, "rows": rows, "prints": prints,
+            "books_to_cut": bisect.bisect_right([r[1] for r in rows], cut), "trades_to_cut": bisect.bisect_right([float(t[1]) for t in prints], cut)}
     try:
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        path = cache_path(rid, stamp)
-        for old in CACHE_DIR.glob(f"{rid}-*.pickle"):  # what it held before
-            if old != path:
-                old.unlink(missing_ok=True)
+        for old in CACHE_DIR.glob(f"{rid}-*.pickle"):  # the older kind, one per stamp
+            old.unlink(missing_ok=True)
+        path = cache_path(rid)
         tmp = path.with_suffix(".tmp")
         with open(tmp, "wb") as f:
-            pickle.dump((rows, prints), f, protocol=pickle.HIGHEST_PROTOCOL)
+            pickle.dump(body, f, protocol=pickle.HIGHEST_PROTOCOL)
         os.replace(tmp, path)
     except OSError:
         log.warning("Couldn't keep recording %s's rows for next time", rid, exc_info=True)
+
+
+def read_rows(connection, shared: "Shared", rid: int, stamp: str | None) -> tuple[list, list]:
+    """A recording's book rows and trade rows: from the cache as far as it's sure, the rest from the database."""
+    cached = read_cache(rid) if stamp is not None else None
+    if cached is not None and cached["stamp"] == stamp:
+        return cached["rows"], cached["prints"]
+    rows: list = []
+    prints: list = []
+    after = None
+    if cached is not None:
+        cut = cached["cut"]
+        same = (connection.execute(COUNT_BOOKS, (rid, cut)).fetchone()[0] == cached["books_to_cut"]
+                and connection.execute(COUNT_TRADES, (rid, cut)).fetchone()[0] == cached["trades_to_cut"])
+        if same:
+            rows = cached["rows"][:cached["books_to_cut"]]
+            prints = cached["prints"][:cached["trades_to_cut"]]
+            after = cut
+        else:
+            log.info("Recording %s changed before its cache's cut: loading it all again", rid)
+    cursor = connection.execute(LOAD_BOOKS, (rid,)) if after is None else connection.execute(BOOKS_AFTER, (rid, after))
+    while batch := cursor.fetchmany(20_000):  # a batch at a time, shared as it comes, so a big recording's rows are never all held raw
+        rows.extend((ticker, float(at), shared.book(kalshi), shared.book(polymarket)) for ticker, at, kalshi, polymarket in batch)
+    trades = connection.execute(LOAD_TRADES, (rid,)) if after is None else connection.execute(TRADES_AFTER, (rid, after))
+    prints.extend(tuple(r) for r in trades.fetchall())
+    # rewritten only once it's grown REWRITE_SHARE: rewriting a big recording for a few minutes' rows took
+    # longer than reading those rows again next time (they're after the old cut, so read again then)
+    if stamp is not None and (after is None or len(rows) - cached["books_to_cut"] >= REWRITE_SHARE * cached["books_to_cut"]):
+        keep_cache(rid, stamp, rows, prints)
+    return rows, prints
 
 
 def load(recording_ids: list[int], stamps: dict[int, str] | None = None) -> list[Unit]:
@@ -216,17 +258,8 @@ def load(recording_ids: list[int], stamps: dict[int, str] | None = None) -> list
     with db.pooled_connection() as connection:
         described = connection.execute(LOAD_MARKETS, (recording_ids,)).fetchall()
         books, prints = {}, {}
-        for rid in recording_ids:  # a batch at a time, shared as it comes, so a big recording's rows are never all held raw
-            cached = read_cache(rid, stamps.get(rid))
-            if cached is not None:
-                books[rid], prints[rid] = cached
-                continue
-            cursor = connection.execute(LOAD_BOOKS, (rid,))
-            rows = books[rid] = []
-            while batch := cursor.fetchmany(20_000):
-                rows.extend((ticker, float(at), shared.book(kalshi), shared.book(polymarket)) for ticker, at, kalshi, polymarket in batch)
-            prints[rid] = [tuple(r) for r in connection.execute(LOAD_TRADES, (rid,)).fetchall()]
-            keep_cache(rid, stamps.get(rid), rows, prints[rid])
+        for rid in recording_ids:
+            books[rid], prints[rid] = read_rows(connection, shared, rid, stamps.get(rid))
     markets: dict[tuple[int, str], tuple[Market, str, str | None]] = {}
     for ticker, symbol, group, kind, title, start, rid, rkind, label, kalshi_id in described:
         markets[(rid, ticker)] = (describe(ticker, symbol, group, kind, title, start), rkind, label or kalshi_id)

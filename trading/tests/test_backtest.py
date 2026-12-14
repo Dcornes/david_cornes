@@ -158,14 +158,17 @@ def test_a_small_group_runs_every_setting_on_every_unit() -> None:
     assert [(len(stage), n) for stage, n in backtest.halving_plan(units * 4, 8)] == [(20, 8)]  # too few settings to halve
 
 
-def test_a_recordings_rows_are_cached_and_read_again_until_it_changes(tmp_path, monkeypatch) -> None:
+def test_a_recordings_rows_are_cached_and_only_its_new_rows_read_as_it_grows(tmp_path, monkeypatch) -> None:
     import contextlib
     from app import db
     asked = []
+    book = lambda bid: (json.dumps({"bids": [[bid, 5]], "asks": [[bid + 0.01, 5]]}), json.dumps({"bids": [[0.5, 9]], "asks": []}))
+    books = [("KX-MIA", T0 + i * 10, *book(0.5 + i / 1000)) for i in range(31)]  # every 10 s, 300 s of them
+    trades = [("KX-MIA", T0 + 5 + i * 50, "Polymarket", 0.5, 3, "sell") for i in range(6)]
 
     class Cursor:
         def __init__(self, rows):
-            self.rows = rows
+            self.rows = list(rows)
 
         def fetchmany(self, n):
             rows, self.rows = self.rows, []
@@ -174,26 +177,49 @@ def test_a_recordings_rows_are_cached_and_read_again_until_it_changes(tmp_path, 
         def fetchall(self):
             return self.rows
 
+        def fetchone(self):
+            return self.rows[0]
+
     class Connection:
         def execute(self, sql, args):
-            asked.append(sql.split()[0] + (" books" if "book_history WHERE" in sql else " trades" if "trade_history" in sql else ""))
+            table = books if "book_history WHERE" in sql else trades if "trade_history" in sql else None
             if "DISTINCT" in sql:
+                asked.append("markets")
                 return Cursor([("KX-MIA", "Miami win", "KXNFLGAME", "game", "Miami", None, 7, "game", "Miami game", "g1")])
-            if "trade_history" in sql:
-                return Cursor([("KX-MIA", T0 + 2, "Polymarket", 0.5, 3, "sell")])
-            return Cursor([("KX-MIA", T0 + 1, json.dumps({"bids": [[0.6, 5]], "asks": [[0.61, 5]]}), json.dumps({"bids": [[0.5, 9]], "asks": []}))])
+            name = "books" if table is books else "trades"
+            if "count(*)" in sql:
+                asked.append(f"count {name}")
+                return Cursor([(sum(1 for r in table if r[1] <= args[1]),)])
+            if "at >" in sql:
+                asked.append(f"{name} after")
+                return Cursor([r for r in table if r[1] > args[1]])
+            asked.append(f"all {name}")
+            return Cursor(table)
 
     monkeypatch.setattr(db, "pooled_connection", lambda: contextlib.nullcontext(Connection()))
     monkeypatch.setattr(backtest, "CACHE_DIR", tmp_path)
-    first = backtest.load([7], {7: "1|t1"})
-    assert asked == ["SELECT", "SELECT books", "SELECT trades"] and len(list(tmp_path.glob("7-*.pickle"))) == 1
+    first = backtest.load([7], {7: "31|a"})
+    assert asked == ["markets", "all books", "all trades"] and [p.name for p in tmp_path.glob("*.pickle")] == ["7.pickle"]
     asked.clear()
-    again = backtest.load([7], {7: "1|t1"})
-    assert asked == ["SELECT"]  # only what the markets are: the rows from the cache
-    assert again[0].ticks == first[0].ticks and again[0].trades == first[0].trades == 1
+    again = backtest.load([7], {7: "31|a"})
+    assert asked == ["markets"]  # unchanged: all from the cache
+    assert again[0].ticks == first[0].ticks and again[0].trades == first[0].trades == 6
+    # it recorded on: only the rows after the cut (120 s before the last cached) are read
+    books.extend(("KX-MIA", T0 + i * 10, *book(0.5 + i / 1000)) for i in range(31, 41))
+    trades.append(("KX-MIA", T0 + 390, "Polymarket", 0.52, 2, "buy"))
     asked.clear()
-    backtest.load([7], {7: "2|t2"})  # it recorded more: loaded and kept again, the old file gone
-    assert asked == ["SELECT", "SELECT books", "SELECT trades"] and len(list(tmp_path.glob("7-*.pickle"))) == 1
+    grown = backtest.load([7], {7: "41|b"})
+    assert asked == ["markets", "count books", "count trades", "books after", "trades after"]
+    monkeypatch.setattr(backtest, "CACHE_DIR", tmp_path / "none")
+    whole = backtest.load([7])  # the same as loading it all
+    assert grown[0].ticks == whole[0].ticks and grown[0].trades == whole[0].trades == 7
+    monkeypatch.setattr(backtest, "CACHE_DIR", tmp_path)
+    # a row before the cut gone: the cache is stale, so it's all loaded again
+    del books[3]
+    books.append(("KX-MIA", T0 + 420, *book(0.6)))
+    asked.clear()
+    backtest.load([7], {7: "41|c"})
+    assert asked == ["markets", "count books", "all books", "all trades"]
 
 
 def test_searches_are_listed_with_each_groups_headline_and_a_finished_one_can_be_removed(tmp_path, monkeypatch) -> None:
@@ -256,8 +282,21 @@ def test_searches_queue_for_workers_and_start_in_order_as_they_free_up(tmp_path,
     running.discard(a)
     assert backtest_job.pump() == [b, c]  # 4 + 1 of the 8
     assert states() == {a: "done", b: "running", c: "running"}
+    # a cap of 4 in all: football 2 and basketball 2 run, Bitcoin's 2 waits for one to end
+    for j in (b, c):
+        backtest_job.write(backtest_job.path_of(j), {**backtest_job.read(j), "state": "done"})
+        running.discard(j)
+    assert backtest_job.set_total_workers(4) == 4 and backtest_job.total_workers() == 4
+    football, basketball, btc = ask(2), ask(2), ask(2)
+    assert [states()[j] for j in (football, basketball, btc)] == ["running", "running", "queued"]
+    assert {j["id"] for j in backtest_job.jobs()} == {a, b, c, football, basketball, btc}  # the setting isn't listed as a search
+    backtest_job.write(backtest_job.path_of(football), {**backtest_job.read(football), "state": "done"})
+    running.discard(football)
+    assert backtest_job.pump() == [btc]
+    assert backtest_job.need_of({"params": {"workers": None}}) == 4  # the most, never past the cap
+    backtest_job.set_total_workers(8)
     d = ask(None)  # the most (8): waits for all of them
     backtest_job.stop(d)
     assert backtest_job.read(d)["error"] == "taken off the queue"
     with pytest.raises(ValueError, match="still running or queued"):
-        backtest_job.remove(b)
+        backtest_job.remove(basketball)

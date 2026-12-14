@@ -79,6 +79,8 @@ interface Overview {
   delays: { place: number; cancel: number; hedge: number };
   min_league_units: number;
   max_workers: number;
+  /** The most workers all searches use at once (a search waits its turn past it). */
+  total_workers?: number;
   families: string[];
   jobs: Job[];
 }
@@ -191,7 +193,12 @@ function storedWorkers(): number | null {
           <div class="row">
             <label>Settings tried a group <input type="number" min="1" max="500" [value]="count()" (change)="count.set(+$any($event.target).value)" /></label>
             <label title="Processes the search runs on, each holding every recording (about 2 GB each with Bitcoin's). Fewer: slower, but more CPU and memory left for the auto trader: try 2 or 3 while trading live.">
-              Workers <input type="number" min="1" [max]="ov.max_workers" [value]="workers() ?? ov.max_workers" (change)="setWorkers(+$any($event.target).value, ov.max_workers)" />
+              Workers <input type="number" min="1" [max]="cap()" [value]="workers() ?? cap()" (change)="setWorkers(+$any($event.target).value, cap())" />
+              <span class="muted small">of {{ cap() }}</span>
+            </label>
+            <label title="The most workers all searches use at once: past it, a search waits for others to finish">
+              Total workers, all searches <input type="number" class="total-workers" min="1" [max]="ov.max_workers" [value]="cap()"
+                (change)="setTotal(+$any($event.target).value, ov.max_workers)" />
               <span class="muted small">of {{ ov.max_workers }}</span>
             </label>
             <label title="Leaves out games still being recorded, and Bitcoin markets that haven't closed yet: half-recorded ones would land among the newest, held back, and sway the pick">
@@ -209,7 +216,7 @@ function storedWorkers(): number | null {
             <label title="A cancel reaching Polymarket (the order can fill until then)">Cancel ms <input type="number" min="0" max="10000" [value]="delays().cancel" (change)="setDelay('cancel', $any($event.target).value)" /></label>
             <label title="A fill seen and its hedge reaching Kalshi">Hedge ms <input type="number" min="0" max="10000" [value]="delays().hedge" (change)="setDelay('hedge', $any($event.target).value)" /></label>
             <button type="button" class="start" [disabled]="busy() || !families().size" (click)="start()"
-                    [title]="'Starts once its workers are free (' + freeWorkers() + ' of ' + ov.max_workers + ' free now); until then it waits its turn'">
+                    [title]="'Starts once its workers are free (' + freeWorkers() + ' of ' + cap() + ' free now); until then it waits its turn'">
               {{ startLabel() }}</button>
           </div>
           <p class="muted small">Order times start at the latency tab's medians for live orders where it has them. Trades are recorded from Dec 14 on: older recordings only have books, which find far fewer fills.</p>
@@ -495,10 +502,12 @@ export class BacktestView implements OnInit, OnDestroy {
   /** Searches running or waiting their turn, the oldest first. */
   protected readonly going = computed(() => (this.overview()?.jobs ?? []).filter((j) => this.isGoing(j)).reverse());
   /** Workers not held by a search going now. */
-  protected readonly freeWorkers = computed(() => Math.max(0, (this.overview()?.max_workers ?? 0)
+  /** The most workers all searches use at once. */
+  protected readonly cap = computed(() => this.overview()?.total_workers ?? this.overview()?.max_workers ?? 1);
+  protected readonly freeWorkers = computed(() => Math.max(0, this.cap()
     - this.going().filter((j) => j.state !== 'queued').reduce((n, j) => n + this.workersOf(j), 0)));
   protected readonly startLabel = computed(() => {
-    const want = this.workers() ?? this.overview()?.max_workers ?? 0;
+    const want = Math.min(this.workers() ?? this.cap(), this.cap());
     return this.going().some((j) => j.state === 'queued') || want > this.freeWorkers() ? 'Queue search' : 'Start search';
   });
   /** Recordings by family (games; Bitcoin's recordings), for the group boxes. */
@@ -607,7 +616,7 @@ export class BacktestView implements OnInit, OnDestroy {
   }
 
   protected workersOf(j: Job): number {
-    return j.params.workers ?? this.overview()?.max_workers ?? 1;
+    return Math.min(j.params.workers ?? this.cap(), this.cap());
   }
 
   /** Its place in the queue: "next", or how many wait ahead of it. */
@@ -820,6 +829,18 @@ export class BacktestView implements OnInit, OnDestroy {
 
   protected groupToSubTitle(family: string, id: string): string {
     return `Puts ${this.familyName(family)}'s suggestion on ${this.subName(id)} alone on the settings tab, unsaved (the rest of ${this.familyName(family)} as it is)`;
+  }
+
+  /** Set the most workers all searches use at once (on the server: the queue follows it). */
+  protected async setTotal(value: number, most: number): Promise<void> {
+    const total = Math.max(1, Math.min(most, Math.round(value) || 1));
+    const response = await fetch('/api/predictions/trading/backtest/workers', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ total }),
+    }).catch(() => null);
+    if (!response?.ok) {
+      this.error.set("Couldn't set the total workers");
+    }
+    await this.load();
   }
 
   protected setWorkers(value: number, most: number): void {

@@ -195,4 +195,18 @@ describe('BacktestView', () => {
     expect(el.querySelector('.runs-table tbody tr')!.textContent).toContain('queued, next');
     expect([...el.querySelectorAll('.runs-table tbody tr')][0].querySelector('.actions button')!.textContent!.trim()).toBe('Cancel');
   });
+
+  it('sets the total workers all searches use at once on the server', async () => {
+    const fetchMock = vi.fn((url: string, _init?: RequestInit) => Promise.resolve({ ok: true, status: 200,
+      json: () => Promise.resolve(url.endsWith('/workers') ? { total_workers: 4 } : url.endsWith('/backtest') ? { ...overview, total_workers: 6 } : job) }));
+    vi.stubGlobal('fetch', fetchMock);
+    const fixture = await render();
+    const box = (fixture.nativeElement as HTMLElement).querySelector('.total-workers') as HTMLInputElement;
+    expect(box.value).toBe('6');
+    box.value = '4';
+    box.dispatchEvent(new Event('change'));
+    await fixture.whenStable();
+    const call = fetchMock.mock.calls.find(([url]) => (url as string).endsWith('/backtest/workers'));
+    expect(JSON.parse(call![1]!.body as string)).toEqual({ total: 4 });
+  });
 });
