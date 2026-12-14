@@ -94,3 +94,8 @@ def test_findings_split_fills_by_each_feature() -> None:
     found = backtest.findings(fills)
     assert found[0]["feature"] == "price_cents"
     assert [b["per_fill"] for b in found[0]["buckets"]] == [-1, 1, 1, 1]
+
+
+def test_a_markets_final_price_skips_the_trades_after_its_last_book() -> None:
+    ticks = [(T0, "KX-MIA", book(0.97, 0.99), P), (T0 + 1, "KX-MIA", None, Print(0.98, 2, "buy"))]
+    assert backtest.final_mid(ticks, "KX-MIA") == 1.0  # its last book's mid, 98¢: decided

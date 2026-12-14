@@ -224,7 +224,7 @@ def mid(book: dict) -> float | None:
 
 def final_mid(ticks: list[tuple], ticker: str) -> float | None:
     for at, t, kalshi, _ in reversed(ticks):
-        if t == ticker and (m := mid(kalshi)) is not None:
+        if t == ticker and kalshi is not None and (m := mid(kalshi)) is not None:  # a trade has no books
             return 1.0 if m >= 0.95 else 0.0 if m <= 0.05 else m
     return None
 
