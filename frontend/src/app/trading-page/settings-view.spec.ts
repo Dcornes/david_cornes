@@ -161,6 +161,28 @@ describe('SettingsView', () => {
     expect([body.quantity, body.fast_move_cents, body.fast_pause_seconds]).toEqual([3, null, 30]);
   });
 
+  it('keeps what is typed in a box with a number in it, letter by letter, until it reads "off"', async () => {
+    const fetchMock = saving();
+    const fixture = render({ ...options, order_type: 'rest', max_imbalance: 5, group_options: { btc: { max_imbalance: 8 } } });
+    for (const label of ['Most book lean, BTC', 'Most book lean, all groups']) {
+      for (const text of ['', 'o', 'of', 'off']) {
+        expect(type(fixture, label, text).value, `${label}: ${text}`).toBe(text);
+      }
+    }
+    await submit(fixture);
+    const body = sent(fetchMock);
+    expect(body.max_imbalance).toBeNull();
+    expect(body.group_options.btc).toEqual({ max_imbalance: null });
+  });
+
+  it('shows the value again once a change is discarded', () => {
+    const fixture = render({ ...options, order_type: 'rest', group_options: { btc: { max_imbalance: 8 } } });
+    const box = type(fixture, 'Most book lean, BTC', 'o');
+    [...(fixture.nativeElement as HTMLElement).querySelectorAll('button')].find((b) => b.textContent === 'Discard changes')!.click();
+    fixture.detectChanges();
+    expect(box.value).toBe('8');
+  });
+
   it("sets a group's and a league's own values, each shown over the row above, and saves them", async () => {
     const fetchMock = saving();
     const fixture = render({ ...options, quantity: 1, group_options: { football: { quantity: 2 } } });

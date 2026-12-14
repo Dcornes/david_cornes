@@ -246,7 +246,7 @@ function readFolded(): string[] {
                             <option value="on" [selected]="o.market_hedge">On</option><option value="off" [selected]="!o.market_hedge">Off</option>
                           </select>
                         } @else {
-                          <input type="text" inputmode="decimal" class="num" [value]="baseText(o, c.key)" [placeholder]="nullable(c.key) ? 'off' : ''"
+                          <input type="text" inputmode="decimal" class="num" [value]="typed('*', c.key, baseValue(o, c.key)) ?? baseText(o, c.key)" [placeholder]="nullable(c.key) ? 'off' : ''"
                                  [disabled]="saving()" [attr.aria-label]="c.label + ', all groups'" (input)="editBase(c.key, $any($event.target).value)" />
                         }
                       </td>
@@ -310,7 +310,7 @@ function readFolded(): string[] {
                     <option value="on" [selected]="own === true">On</option><option value="off" [selected]="own === false">Off</option>
                   </select>
                 } @else {
-                  <input type="text" inputmode="decimal" class="num" [value]="own === undefined ? '' : own === null ? 'off' : own"
+                  <input type="text" inputmode="decimal" class="num" [value]="typed(scope, c.key, own) ?? (own === undefined ? '' : own === null ? 'off' : own)"
                          [placeholder]="inherited(o, scope, c.key)" [disabled]="saving()" [attr.aria-label]="c.label + ', ' + name"
                          (input)="editGroup(scope, c.key, $any($event.target).value)" />
                 }
@@ -690,9 +690,33 @@ export class SettingsView {
 
   /** Set the value for all groups: a number, or (empty or "off") off where a setting can be. */
   protected editBase(key: GroupKey, text: string): void {
+    this.drafts.set({ ...this.drafts(), [`*|${key}`]: text });
     const t = text.trim().toLowerCase();
     const value = t === '' || t === 'off' ? (this.nullable(key) ? null : NaN) : Number(t);
     this.edit({ [key]: value } as Partial<TradingOptions>);
+  }
+
+  /** What was typed in each number box (scope|key), so a box being typed in shows the typing, not what it
+   * comes to so far: "o" on the way to "off" isn't a number yet, and the box would show NaN. */
+  private readonly drafts = signal<Record<string, string>>({});
+
+  /** The text typed in a box, while it still comes to the value the box holds (else, after Discard or
+   * Apply from the Backtest tab, null: the value's own text). */
+  protected typed(scope: string, key: GroupKey, value: unknown): string | null {
+    const text = this.drafts()[`${scope}|${key}`];
+    if (text === undefined) {
+      return null;
+    }
+    const t = text.trim().toLowerCase();
+    const meant = scope === '*'
+      ? (t === '' || t === 'off' ? (this.nullable(key) ? null : NaN) : Number(t))
+      : (t === '' ? undefined : t === 'off' ? (this.nullable(key) ? null : NaN) : Number(t));
+    return Object.is(meant, value) ? text : null;
+  }
+
+  /** A setting's value for every group, as held (for typed). */
+  protected baseValue(o: TradingOptions, key: GroupKey): unknown {
+    return (o as unknown as Record<string, unknown>)[key];
   }
 
   /** What a row's empty box stands for: the nearest row above's own value (its subgroup's group, Bitcoin's family), or all groups'. */
@@ -776,6 +800,7 @@ export class SettingsView {
 
   /** Set (or, empty, clear) a group's own value for a setting: a number, 'off' where a setting can be off, or on/off for the market hedge. */
   protected editGroup(group: string, key: GroupKey, text: string): void {
+    this.drafts.set({ ...this.drafts(), [`${group}|${key}`]: text });
     const all = { ...(this.shown()?.group_options ?? {}) };
     const values: Record<string, number | boolean | null> = { ...(all[group] ?? {}) } as Record<string, number | boolean | null>;
     const t = text.trim().toLowerCase();
