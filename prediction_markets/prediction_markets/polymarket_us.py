@@ -13,6 +13,7 @@ gateway is public. Taker fees: 0.0695 x contracts x price x (1 - price) for API 
 (docs.polymarket.us/fees), rounded to the cent.
 """
 
+import asyncio
 import base64
 import json
 import os
@@ -283,3 +284,4 @@ async def stream(key: PolymarketUSKey, markets: list[str], on_book: Callable[[st
                 market = data["marketSlug"]
                 books.setdefault(market, MarketBook()).replace(data)
                 on_book(market, books[market])
+            await asyncio.sleep(0)  # let everything else run between messages (kalshi_ws.stream)

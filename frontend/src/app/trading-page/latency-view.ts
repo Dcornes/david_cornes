@@ -31,7 +31,10 @@ export interface LatencyState {
 /** The steps in the order a price goes through them, with what each measures. */
 export const STEPS: { key: string; name: string; about: string }[] = [
   { key: 'check', name: 'Pre-trade check', about: 'The auto trader deciding whether to trade, and checking both balances' },
-  { key: 'tick', name: 'Handling a price', about: 'All the work on one new price: paper matching and the auto trader' },
+  { key: 'tick', name: 'Trading on a price', about: 'One new price: paper matching and the auto trader' },
+  { key: 'tape', name: 'Keeping its books', about: 'Then keeping its books: the book tape and the recordings' },
+  { key: 'screens', name: 'Updating the screens', about: 'Then sending it to the screens and the price history' },
+  { key: 'update', name: 'Handling a price, in all', about: 'All the work on one new price: trading on it, keeping its books and updating the screens' },
   { key: 'price_to_send', name: 'Price to order', about: 'A new price arriving to its fill made (and, if live, its legs queued to send)' },
   { key: 'queue_wait', name: 'Waiting to send', about: 'Live legs queued to the order sender starting on them' },
   { key: 'sign:Kalshi', name: 'Signing (Kalshi)', about: 'Signing a Kalshi order request' },

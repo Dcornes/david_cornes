@@ -8,6 +8,7 @@ RSA-PSS (SHA-256) or Ed25519 signature of time + "GET" + path. Each market's boo
 side of a no bid: buying yes at 1 - p matches someone bidding p for no.
 """
 
+import asyncio
 import base64
 import json
 import os
@@ -112,3 +113,6 @@ async def stream(key: KalshiKey, tickers: list[str], on_quote: Callable[[str, di
             else:
                 (book.yes if body["side"] == "yes" else book.no).add(body["price_dollars"], body["delta_fp"])
             on_quote(ticker, {**book.quote(), "book": book})
+            # let everything else run between messages: with several waiting, the loop above would
+            # otherwise handle a whole burst in one go, cancels and order replies waiting behind it
+            await asyncio.sleep(0)

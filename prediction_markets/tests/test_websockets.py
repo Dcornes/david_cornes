@@ -76,3 +76,61 @@ def test_polymarket_book_then_price_changes() -> None:
     ]})
     assert changed == ["t1", "t1"]
     assert found["t1"].quote() == {"bid": 0.52, "bid_quantity": 100.0, "ask": 0.54, "ask_quantity": 25.0}
+
+
+class _Waiting:
+    """A websocket with every message already waiting: iterating it never suspends on its own."""
+
+    def __init__(self, messages: list[str]) -> None:
+        self.messages = messages
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def send(self, _text: str) -> None:
+        return None
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self) -> str:
+        if not self.messages:
+            raise StopAsyncIteration
+        return self.messages.pop(0)
+
+
+def test_a_burst_of_waiting_messages_lets_everything_else_run_between_them(monkeypatch) -> None:
+    import asyncio
+    import json
+
+    from prediction_markets import polymarket_us
+
+    def run(stream, messages):
+        monkeypatch.setattr(kalshi_ws.websockets, "connect", lambda *a, **k: _Waiting(list(messages)))  # the one module both use
+        turns, seen = [0], []
+
+        async def other() -> None:  # what waits behind a burst: a cancel, an order's reply, the heartbeat
+            while True:
+                turns[0] += 1
+                await asyncio.sleep(0)
+
+        async def main() -> None:
+            task = asyncio.ensure_future(other())
+            await asyncio.sleep(0)
+            await stream(seen, turns)
+            task.cancel()
+        asyncio.run(main())
+        return seen
+
+    kalshi = [json.dumps({"type": "orderbook_snapshot", "sid": 1, "seq": 1, "msg": {"market_ticker": "KX-A", "yes_dollars_fp": [["0.40", "5"]], "no_dollars_fp": [["0.55", "5"]]}})] + \
+        [json.dumps({"type": "orderbook_delta", "sid": 1, "seq": n, "msg": {"market_ticker": "KX-A", "side": "yes", "price_dollars": "0.40", "delta_fp": "1"}}) for n in range(2, 6)]
+    key = type("Key", (), {"headers": lambda self: {}, "signed": lambda self, *a: {}})()
+    seen = run(lambda out, turns: kalshi_ws.stream(key, ["KX-A"], lambda t, q: out.append(turns[0])), kalshi)
+    assert len(seen) == 5 and all(b > a for a, b in zip(seen, seen[1:]))  # the other task ran between every two
+
+    poly = [json.dumps({"marketData": {"marketSlug": "m", "bids": [], "offers": []}}) for _ in range(4)]
+    seen = run(lambda out, turns: polymarket_us.stream(key, ["m"], lambda m, b: out.append(turns[0])), poly)
+    assert len(seen) == 4 and all(b > a for a, b in zip(seen, seen[1:]))

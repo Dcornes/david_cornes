@@ -466,3 +466,13 @@ def test_a_markets_swing_kept_as_it_goes_matches_going_through_every_mid() -> No
         for seconds in (1.0, 2.0, 10.0):
             later = now + rng.choice([0.0, 0.2, 0.9])
             assert moves.swing("s", "Kalshi", seconds, later) == moves.swing_plain("s", "Kalshi", seconds, later)
+
+
+def test_each_new_price_times_its_trading_its_books_and_the_screens_and_all_of_it(source) -> None:
+    from trading import latency
+    latency.reset()
+    source.auto.on = False
+    source.publish(far())
+    found = latency.snapshot()["metrics"]
+    assert {name: found[name]["count"] for name in ("tick", "tape", "screens", "update")} == {"tick": 1, "tape": 1, "screens": 1, "update": 1}
+    assert found["update"]["worst"] >= max(found[n]["worst"] for n in ("tick", "tape", "screens"))

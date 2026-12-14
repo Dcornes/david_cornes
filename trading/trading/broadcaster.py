@@ -155,10 +155,17 @@ class GameBroadcaster(Listings, RestingOrders, AutoExecution, OrderFlow, QuoteBr
             if self.auto.on and paper_trading.enabled() and not self.halted:
                 self.auto_go(symbol, snapshot)
         finally:
-            latency.record("tick", (time.perf_counter() - self._tick) * 1000)
+            began = self._tick
+            traded = time.perf_counter()
+            latency.record("tick", (traded - began) * 1000)
             self._tick = None
             self.tape(symbol)
+            taped = time.perf_counter()
+            latency.record("tape", (taped - traded) * 1000)
             super().publish(snapshot)
+            done = time.perf_counter()
+            latency.record("screens", (done - taped) * 1000)
+            latency.record("update", (done - began) * 1000)  # all of it: tick, tape and screens
             latency.freeze_if_due()
 
     def tape(self, symbol: str) -> None:

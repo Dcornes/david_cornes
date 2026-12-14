@@ -6,6 +6,9 @@ stalls attributed to the code path that was running, not just counted.
 
 - record(metric, ms): one measurement. Metrics used:
   - "tick": handling one new price (publish: paper matching and the auto trader's decision);
+  - "tape": then keeping its books (the book tape and the recordings' history);
+  - "screens": then sending it to the screens (and the price history);
+  - "update": all three, the whole of one new price's work on the event loop;
   - "check": the auto trader's pre-trade check (its decision and the balance checks);
   - "price_to_send": a new price arriving (publish) to its fill made and, if live, its legs
     queued for the order sender;
