@@ -58,7 +58,7 @@ describe('SettingsView', () => {
 
   it('lists each group as a grey row with its leagues under it, and Bitcoin with its three kinds', () => {
     const el = render().nativeElement as HTMLElement;
-    const rows = [...el.querySelectorAll('table.grid tbody tr')].map((r) => `${r.className.trim()}:${(r.querySelector('th summary') ?? r.querySelector('th'))!.textContent!.trim()}`);
+    const rows = [...el.querySelectorAll('table.grid tbody tr')].map((r) => `${r.className.trim()}:${(r.querySelector('th summary') ?? r.querySelector('th'))!.textContent!.replace(/(Collapse|Expand) all/, '').trim()}`);
     expect(rows).toEqual(['all:All groups', 'family:Football', 'sub:NFL', 'sub:College', 'family:Basketball', 'family:Hockey', 'family:Tennis',
       'family:Soccer', 'sub:Premier League', 'family:BTC', 'sub:Daily (5PM ET)', 'sub:Hourly', 'sub:15 minute']);
   });
@@ -74,6 +74,24 @@ describe('SettingsView', () => {
     expect(el.querySelector('[aria-label="Show Football’s leagues"]')!.getAttribute('aria-expanded')).toBe('false');
     const again = render().nativeElement as HTMLElement;
     expect(again.querySelector('[aria-label="Show Football’s leagues"]')).toBeTruthy();
+    localStorage.removeItem('settings-folded-groups');
+  });
+
+  it('collapses every group\'s leagues at once, and expands them again', () => {
+    localStorage.removeItem('settings-folded-groups');
+    const fixture = render();
+    const el = fixture.nativeElement as HTMLElement;
+    const subs = () => el.querySelectorAll('table.grid tr.sub').length;
+    const button = () => el.querySelector('.fold-all') as HTMLButtonElement;
+    expect(button().textContent!.trim()).toBe('Collapse all');
+    button().click();
+    fixture.detectChanges();
+    expect(subs()).toBe(0);
+    expect(button().textContent!.trim()).toBe('Expand all');
+    expect(JSON.parse(localStorage.getItem('settings-folded-groups')!)).toEqual(['football', 'soccer', 'btc']);
+    button().click();
+    fixture.detectChanges();
+    expect(subs()).toBe(6); // NFL, College, Premier League and Bitcoin's three
     localStorage.removeItem('settings-folded-groups');
   });
 

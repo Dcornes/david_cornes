@@ -191,7 +191,9 @@ function readFolded(): string[] {
                 </thead>
                 <tbody>
                   <tr class="all">
-                    <th scope="row" class="inst">All groups</th>
+                    <th scope="row" class="inst">All groups
+                      <button type="button" class="fold-all link" (click)="foldAll(!allFolded())">{{ allFolded() ? 'Expand all' : 'Collapse all' }}</button>
+                    </th>
                     <td class="on-col"></td>
                     @for (c of columnsOf(o); track c.key) {
                       <td [class.cell-changed]="isChanged(c.key)">
@@ -341,6 +343,7 @@ function readFolded(): string[] {
     .fold { border: 0; background: none; padding: 0 0.3rem 0 0; cursor: pointer; color: var(--muted); font: inherit; vertical-align: baseline; }
     .fold::before { content: '▾'; display: inline-block; transition: transform 0.15s; }
     .fold.folded::before { transform: rotate(-90deg); }
+    .fold-all { margin-left: 0.5rem; font-size: 0.75rem; font-weight: 400; white-space: nowrap; }
     table.grid th.inst details.kinds { display: inline-block; }
     table.grid tr.family > * { background: color-mix(in srgb, var(--muted) 28%, var(--bg)); }
     table.grid tr.sub .sub-name { font-weight: 400; padding-left: 1.4rem; }
@@ -417,11 +420,23 @@ export class SettingsView {
   /** The groups whose leagues (Bitcoin: kinds) are folded away, kept on this computer. */
   protected readonly folded = signal<Set<string>>(new Set(readFolded()));
 
+  /** Every group with leagues (Bitcoin: kinds) folded away. */
+  protected readonly allFolded = computed(() => this.families.every((f) => !f.subs.length || this.folded().has(f.id)));
+
   protected fold(id: string): void {
     const next = new Set(this.folded());
     if (!next.delete(id)) {
       next.add(id);
     }
+    this.saveFolded(next);
+  }
+
+  /** Fold every group's leagues away (or show them all). */
+  protected foldAll(fold: boolean): void {
+    this.saveFolded(new Set(fold ? this.families.filter((f) => f.subs.length).map((f) => f.id) : []));
+  }
+
+  private saveFolded(next: Set<string>): void {
     this.folded.set(next);
     try {
       localStorage.setItem(FOLDED_KEY, JSON.stringify([...next]));
