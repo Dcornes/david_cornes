@@ -70,6 +70,7 @@ class Market:
     title: str | None
     settles: float | None  # Bitcoin's close (epoch seconds), for settle_stop_seconds
     final: float | None = None  # its last Kalshi mid (0 or 1 once decided)
+    begins: float | None = None  # a game's start (epoch seconds): in play after it
 
 
 @dataclass
@@ -104,13 +105,14 @@ def describe(ticker: str, symbol: str, market_group: str | None, kind: str | Non
     m = {"group": market_group, "kind": kind}
     group = auto_trader.instrument_group(m)
     sub = group if group in auto_trader.BTC_GROUP_IDS else auto_trader.subgroup(m)
-    settles = None
-    if group in auto_trader.BTC_GROUP_IDS and start:
+    at = None
+    if start:
         try:
-            settles = datetime.fromisoformat(start.replace("Z", "+00:00")).timestamp()
+            at = datetime.fromisoformat(start.replace("Z", "+00:00")).timestamp()
         except ValueError:
             pass
-    return Market(ticker, symbol, group, sub, title, settles)
+    btc = group in auto_trader.BTC_GROUP_IDS  # its "start" is its close; a game's, its start
+    return Market(ticker, symbol, group, sub, title, at if btc else None, begins=None if btc else at)
 
 
 def recordings() -> list[dict]:
@@ -386,6 +388,7 @@ def simulate(unit: Unit, options: auto_trader.Options, quantity: float, fill_mod
         rester.pull_all(reason)
 
     rester = resting.Rester(place, cancel, filled, stop)
+    rester.clock = lambda: clock[0]  # its cooldown, in replay time
 
     def placed(quote):
         market = by_symbol[quote.symbol]
@@ -425,6 +428,7 @@ def simulate(unit: Unit, options: auto_trader.Options, quantity: float, fill_mod
         result.max_drawdown = max(result.max_drawdown, running[1] - running[0])
         if want_trades:
             fills.append(Fill(clock[0], quote.symbol, quote.action, price, shares, got, avg if got else None, fee, pnl, open_pnl, feats))
+        rester.book(quote.symbol, pnl)  # the loss limits
         rester.hedged(quote, shares, got, options.unhedged_cap)
 
     def blocked(market: Market, snap: dict, now: float) -> str | None:
@@ -446,8 +450,11 @@ def simulate(unit: Unit, options: auto_trader.Options, quantity: float, fill_mod
         fill(market.symbol, quotes)
         if stopped:
             return
+        move = moves.swing(market.symbol, "Kalshi", options.fast_seconds, now) if options.edge_per_move else 0.0
         rester.update(market.symbol, quotes, KALSHI_RATE, options, quantity, True, blocked(market, snap, now), now=now,
-                      kalshi_depth=kalshi if options.rest_min_depth else None)
+                      kalshi_depth=kalshi if options.rest_min_depth or options.depth_share else None,
+                      in_play=market.begins is not None and now >= market.begins,
+                      settles_in=None if market.settles is None else market.settles - now, kalshi_move=move)
 
     def fill(symbol: str, quotes: dict) -> None:
         """Polymarket's book trading through a resting order (or one being cancelled: still there) fills it."""
@@ -552,6 +559,16 @@ SPACE: dict[str, list] = {
     "rest_min_depth": [None, 1, 2, 5, 10],
     "min_bid_cents": [None, 3, 5, 10],
     "max_ask_cents": [None, 90, 95, 97],
+    "inplay_edge_cents": [None, 2, 3, 5, 8],
+    "inplay_quantity": [None, 0, 1, 2],
+    "edge_per_move": [None, 0.25, 0.5, 1],
+    "edge_per_spread": [None, 0.25, 0.5, 1],
+    "late_edge_cents": [None, 1, 2, 4],
+    "late_seconds": [60, 120, 300, 600],
+    "depth_share": [None, 0.1, 0.25, 0.5],
+    "max_imbalance": [None, 3, 5, 10],
+    "fill_cooldown_seconds": [None, 5, 15, 30, 60],
+    "market_loss_limit": [None, 1, 3, 10],
 }
 
 

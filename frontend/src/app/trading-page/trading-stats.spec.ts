@@ -1,6 +1,6 @@
 import { MarketSnapshot } from '../shared/markets/market-stream';
 import { PaperFill } from '../predictions-page/paper';
-import { candles, exchangePnl, isToday, legQuantity, lockedPnl, markFill, mid, rangePrices, reserved, unsettled, withSettlements, working } from './trading-stats';
+import { candles, exchangePnl, feeGuard, isToday, legQuantity, lockedPnl, markFill, mid, rangePrices, reserved, unsettled, withSettlements, working } from './trading-stats';
 
 function snapshot(kalshi: [string, string], polymarket: [string, string]): MarketSnapshot {
   const side = (exchange: string, [bid, ask]: [string, string]) => ({ exchange, bid, ask, bid_quantity: '100', ask_quantity: '100', timestamp: '' });
@@ -214,5 +214,16 @@ describe('markFill: a trade\'s open position in its P/L', () => {
     const results = new Map([['Cowboys win', 1]]);
     expect(markFill({ ...oneSided, live: false }, prices, undefined, results).open_pnl).toBeCloseTo(-1.32);
     expect(markFill(oneSided, prices, undefined, results).open_marks![0].source).toBe('ask');
+  });
+
+  it('warns when a limit is between the breakeven lines widened by the guard', () => {
+    // breakeven ±3¢ after fees, a 1¢ guard: a buy wants −4¢ or below, a sell +4¢ or above
+    expect(feeGuard(-5, 0.03, 1)).toBeNull();
+    expect(feeGuard(-4, 0.03, 1)).toBeNull();
+    expect(feeGuard(4.5, 0.03, 1)).toBeNull();
+    expect(feeGuard(-3.5, 0.03, 1)).toBe('At -3.5¢ neither a buy nor a sell clears fees by 1¢ (breakeven ±3.0¢): buy at -4.0¢ or below, sell at 4.0¢ or above.');
+    expect(feeGuard(0, 0.03, 1)).toMatch(/^At 0\.0¢ neither/);
+    expect(feeGuard(null, 0.03, 1)).toBeNull();
+    expect(feeGuard(-3.5, null, 1)).toBeNull();
   });
 });

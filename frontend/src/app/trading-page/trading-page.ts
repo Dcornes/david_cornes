@@ -32,7 +32,7 @@ import { CandleSeries, ChartLevel, ChartOrder, LineSeries, TimeChart } from './t
 import {
   ColumnLayout, Layout, loadLayout, movePanel, PanelId, PANELS, resizeColumns, resizePanel, saveLayout, defaultLayout, toggleCollapsed,
 } from './trading-layout';
-import { asKalshiFirst, breakevenFee, estimate, exchangePnl, legQuantity, lockedPnl, markFill, working, mid, PricePoint, quoteOf, rangePrices, reserved, settledResults, unsettled, withSettlements } from './trading-stats';
+import { asKalshiFirst, breakevenFee, estimate, feeGuard, exchangePnl, legQuantity, lockedPnl, markFill, working, mid, PricePoint, quoteOf, rangePrices, reserved, settledResults, unsettled, withSettlements } from './trading-stats';
 
 const PLATFORMS = ['Kalshi', 'Polymarket'];
 const LEVELS = 50; // each platform's levels asked for: enough to fill the ladder's 40 cents
@@ -120,12 +120,16 @@ interface Ticket {
   clip: number | null;
 }
 
+/** The order form warns when a limit is within this many cents of breakeven after fees (the gold lines). */
+const FEE_GUARD_CENTS = 1;
+
 /**
  * A trading screen for paper orders on the spread between Kalshi and Polymarket (local server
  * only): one contract at a time, with its prices, candlesticks of both spread books (the past day,
  * then live), both books 20 levels deep, order entry, working and filled orders, and each
  * platform's paper account. Nothing is sent to either platform.
  */
+
 @Component({
   imports: [AutoTraderView, BacktestView, DatePipe, DecimalPipe, DepthLadder, FormsModule, LatencyView, MarketPicker, RecorderView, OrdersSent, OutrightLadder, ExchangeOrdersView, TradesView, PositionsView, RouterLink, SettingsView, GroupPicker, SiteNav, SprayTable, TimeChart, TimeZonePipe, TradeAnalytics, XYChart],
   providers: [MarketStream],
@@ -1044,6 +1048,12 @@ export class TradingPage implements OnInit, OnDestroy {
   protected pnlClass(value: number | null | undefined): string {
     const cents = Math.round((value ?? 0) * 100);
     return cents > 0 ? 'profit' : cents < 0 ? 'loss' : '';
+  }
+
+  /** A warning for the ticket's limit when a buy or sell there would make under FEE_GUARD_CENTS past breakeven
+   * after both platforms' fees (the gold lines): fills that close net little or lose to fees. Null: fine, or not known. */
+  protected feeGuard(): string | null {
+    return feeGuard(this.ticket.limitCents, this.breakeven(), FEE_GUARD_CENTS);
   }
 
   protected async place(side: 'buy' | 'sell'): Promise<void> {

@@ -56,6 +56,9 @@ describe('BacktestView', () => {
     expect([...el.querySelectorAll('.family > p .pill')].map((p) => p.textContent!.trim())).toEqual(['Edge ¢ 2', 'Fast move ¢ off', 'Edge ¢ 3']);
     expect(text).toContain("only 1 recorded (needs 4): uses the group's");
     expect(el.querySelector('.finding caption')!.textContent).toBe('Kalshi spread ¢');
+    expect([...el.querySelectorAll('.guide dt')].map((d) => d.textContent)).toContain('Suggested, held back');
+    expect(el.querySelector('.compare thead th[title^="Net $, less half"]')!.textContent).toBe('Score');
+    expect(el.querySelector('.compare tbody tr.best th')!.getAttribute('title')).toContain('Current, held back');
   });
 
   it("starts with the recorded groups ticked and the measured order times, and sends what's set", async () => {

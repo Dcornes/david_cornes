@@ -34,12 +34,28 @@ worst_hedge_cents worse. A hedge that doesn't fill in full leaves contracts unhe
 gets no more resting orders, and once more than unhedged_cap contracts are unhedged the auto
 trader stops (which pulls every order).
 
+Dynamic settings (each off while unset; trading/auto_trader.py's Options):
+- in play (a game past its start): its own edge (inplay_edge_cents) and quantity (inplay_quantity; 0: no
+  resting orders in play);
+- the edge grows with the market: edge_per_move cents for each cent Kalshi's mid moved within
+  fast_seconds, edge_per_spread for each cent of Kalshi's spread past 1¢, and late_edge_cents within
+  late_seconds of settlement (a market whose settlement is known: Bitcoin's);
+- the size follows Kalshi's depth: at most depth_share of what Kalshi has from its best price to the
+  hedge's worst (whole contracts; under one, no order);
+- a side is skipped while Polymarket's book leans against it: more than max_imbalance times as much at
+  the top on the other side (a buy: offered against bid) as on its own;
+- a market cools down for fill_cooldown_seconds after each fill (both its orders pulled: fills come in
+  runs, from someone who knows more);
+- loss limits for the day (local midnight): a market with net P/L at or under −market_loss_limit
+  dollars, or all markets together at or under −day_loss_limit, gets no more resting orders.
+
 The class holds the state and decides; the caller (GameBroadcaster, in trading/resting_orders.py) does the sending
 through the callbacks given to it.
 """
 
 import logging
 import math
+from datetime import date
 import os
 import time
 from collections import deque
@@ -152,6 +168,56 @@ def worse(quote: Quote, wanted: float) -> bool:
     return quote.price > wanted + 1e-9 if quote.action == "buy" else quote.price < wanted - 1e-9
 
 
+def setting(options, name: str):
+    """A dynamic setting's value (None: off), on Options or anything like it."""
+    return getattr(options, name, None)
+
+
+def edge_for(options, quotes: dict, in_play: bool, settles_in: float | None, kalshi_move: float) -> float:
+    """The edge (cents) a resting order is priced for now: in play's own, or the edge, plus what the
+    market adds (see the module's docstring)."""
+    own = setting(options, "inplay_edge_cents")
+    edge = own if in_play and own is not None else options.rest_edge_cents
+    if per := setting(options, "edge_per_move"):
+        edge += per * kalshi_move * 100
+    if per := setting(options, "edge_per_spread"):
+        k = quotes.get("Kalshi") or {}
+        if k.get("bid") is not None and k.get("ask") is not None:
+            edge += per * max(0.0, (k["ask"] - k["bid"]) * 100 - 1)
+    late, late_seconds = setting(options, "late_edge_cents"), setting(options, "late_seconds")
+    if late and late_seconds and settles_in is not None and settles_in < late_seconds:
+        edge += late
+    return round(edge, 2)
+
+
+def sized(action: str, quotes: dict, options, quantity: float, kalshi_depth: dict | None) -> float:
+    """Contracts to rest: the quantity, or with depth_share, at most that share of Kalshi's depth from
+    its best price to the hedge's worst (whole contracts)."""
+    share = setting(options, "depth_share")
+    if not share or not kalshi_depth:
+        return quantity
+    k = quotes.get("Kalshi") or {}
+    best = k.get("bid") if action == "buy" else k.get("ask")
+    if best is None:
+        return quantity  # quote_price says why not
+    worst = (options.worst_hedge_cents + (setting(options, "rest_hold_cents") or 0)) / 100
+    limit = round(best + worst if action == "sell" else best - worst, 2)
+    depth = depth_within(kalshi_depth, action, limit) or 0.0
+    return min(quantity, math.floor(depth * share + 1e-9))
+
+
+def leaning(action: str, quotes: dict, most: float | None) -> str | None:
+    """Why not to rest this side now, with Polymarket's book leaning against it (more than `most` times as
+    much at the top on the other side as on its own), or None."""
+    if not most:
+        return None
+    p = quotes.get("Polymarket") or {}
+    own, other = (p.get("bid_quantity"), p.get("ask_quantity")) if action == "buy" else (p.get("ask_quantity"), p.get("bid_quantity"))
+    if not own or not other or other / own <= most + 1e-9:
+        return None
+    return f"Polymarket's book leans against a {action}: {other / own:.1f}× as much {'offered' if action == 'buy' else 'bid'}"
+
+
 class Rester:
     """Resting orders' state and decisions. The callbacks:
     - place(quote): send it (live: answer with placed; paper: it rests at once);
@@ -176,24 +242,45 @@ class Rester:
         self.notes: dict[str, str] = {}  # symbol -> what it's doing there, for the screen
         self.places: deque = deque()  # when live orders were placed (monotonic), for the runaway check
         self._paper_ids = 0
+        self.clock: Callable[[], float] = time.monotonic  # the backtest's replay sets its own
+        self.last_fill: dict[str, float] = {}  # symbol -> its last fill (clock), for the cooldown
+        self.pnl: dict[str, float] = {}  # symbol -> its resting fills' net P/L today (book)
+        self.day_pnl = 0.0
+        self.pnl_day: date | None = None
 
     # --- deciding, on every price change ---
 
     def update(self, symbol: str, quotes: dict, kalshi_rate: float | None, options, quantity: float, live: bool,
-               blocked: str | None = None, now: float | None = None, kalshi_depth: dict | None = None) -> str | None:
+               blocked: str | None = None, now: float | None = None, kalshi_depth: dict | None = None,
+               in_play: bool = False, settles_in: float | None = None, kalshi_move: float = 0.0) -> str | None:
         """Keep the market's resting orders fair for these prices (see the module's docstring).
         `blocked`: why it can't have resting orders now (pulls them), or None. `kalshi_depth`: Kalshi's
-        levels, for the least depth (options.rest_min_depth). Returns what it's doing."""
+        levels, for the least depth (options.rest_min_depth) and the size by depth (depth_share).
+        `in_play`: a game under way; `settles_in`: seconds to its settlement, if known; `kalshi_move`:
+        how far Kalshi's mid moved within fast_seconds (dollars). Returns what it's doing."""
         now = time.monotonic() if now is None else now
-        why = blocked or self.stopped.get(symbol)
+        inplay_quantity = setting(options, "inplay_quantity")
+        if in_play and inplay_quantity is not None:
+            quantity = inplay_quantity
+        why = blocked or self.stopped.get(symbol) or self.limits(symbol, options, now) or (
+            "not resting in play (in-play quantity 0)" if quantity < 1 else None)
+        edge = edge_for(options, quotes, in_play, settles_in, kalshi_move)
         notes = []
         for action in ACTIONS:
             quote = self.quotes.get((symbol, action))
             if quote is not None and quote.live != live:
                 why = why or "switched between paper and live"
-            wanted, against = (None, why) if why else quote_price(action, quotes, kalshi_rate, options.rest_edge_cents / 100, quantity)
+            size = quantity if why else sized(action, quotes, options, quantity, kalshi_depth)
+            if why:
+                wanted, against = None, why
+            elif size < 1:
+                wanted, against = None, f"thin Kalshi depth: under 1 contract at {setting(options, 'depth_share'):g} of it"
+            else:
+                wanted, against = quote_price(action, quotes, kalshi_rate, edge / 100, size)
             if wanted is not None:
-                wanted, against = self._depth_check(symbol, action, wanted, against, options, quantity, now, kalshi_depth, quote)
+                wanted, against = self._depth_check(symbol, action, wanted, against, options, size, now, kalshi_depth, quote)
+            if wanted is not None and (lean := leaning(action, quotes, setting(options, "max_imbalance"))):
+                wanted, against = None, lean
             if quote is not None and not why and wanted is None and str(against).startswith(DEPTH_GAPS):
                 quote.gap_since = now if quote.gap_since is None else quote.gap_since
                 if now - quote.gap_since < DEPTH_GRACE_SECONDS and quote.state in ("placing", "resting"):
@@ -213,9 +300,37 @@ class Rester:
                 continue
             if live and self._runaway(now):
                 return self.notes.get(symbol)
-            notes.append(self._place(symbol, action, wanted, against, quantity, live, now))
+            notes.append(self._place(symbol, action, wanted, against, size, live, now))
+        if edge != options.rest_edge_cents:
+            notes.append(f"edge {edge:g}¢")
         self.notes[symbol] = "; ".join(notes)
         return self.notes[symbol]
+
+    def limits(self, symbol: str, options, now: float) -> str | None:
+        """Why the market rests nothing now for its own results, or None: cooling down after a fill, or
+        past a loss limit for the day."""
+        cooldown, last = setting(options, "fill_cooldown_seconds"), self.last_fill.get(symbol)
+        if cooldown and last is not None and self.clock() - last < cooldown:
+            return f"cooling down after a fill: {cooldown - (self.clock() - last):.0f} s more"
+        self._new_day()
+        market_limit, day_limit = setting(options, "market_loss_limit"), setting(options, "day_loss_limit")
+        lost = self.pnl.get(symbol, 0.0)
+        if market_limit and lost <= -market_limit + 1e-9:
+            return f"lost ${-lost:.2f} in this market today (limit ${market_limit:g})"
+        if day_limit and self.day_pnl <= -day_limit + 1e-9:
+            return f"lost ${-self.day_pnl:.2f} today in all (limit ${day_limit:g})"
+        return None
+
+    def _new_day(self) -> None:
+        today = date.today()
+        if self.pnl_day != today:
+            self.pnl_day, self.pnl, self.day_pnl = today, {}, 0.0
+
+    def book(self, symbol: str, pnl: float) -> None:
+        """A resting fill's net P/L (once its hedge is answered), for the loss limits."""
+        self._new_day()
+        self.pnl[symbol] = round(self.pnl.get(symbol, 0.0) + pnl, 6)
+        self.day_pnl = round(self.day_pnl + pnl, 6)
 
     def _depth_check(self, symbol: str, action: str, wanted: float, against: float, options, quantity: float,
                      now: float, kalshi_depth: dict | None, quote: Quote | None) -> tuple[float | None, float | str]:
@@ -431,6 +546,7 @@ class Rester:
         return more
 
     def _fill(self, quote: Quote, shares: float, price: float) -> None:
+        self.last_fill[quote.symbol] = self.clock()
         self.hedging = round(self.hedging + shares, 6)
         self.on_fill(quote, shares, price)
 

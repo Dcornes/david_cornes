@@ -40,7 +40,7 @@ COUNTS = "SELECT recording_id, count(*), max(at) FROM book_history WHERE recordi
 LOAD_AUTO = "SELECT group_name FROM recording_auto"
 AUTO_ON = "INSERT INTO recording_auto (group_name) VALUES (%s) ON CONFLICT DO NOTHING"
 AUTO_OFF = "DELETE FROM recording_auto WHERE group_name = %s"
-AUTO_LEAD_MINUTES = 15  # an automatic game recording starts this long before the game
+AUTO_LEAD_MINUTES = 60  # an automatic game recording starts this long before the game (its pregame book too)
 MISSING_MINUTES = 5  # a game whose markets have been gone this long (after its start) is over
 LONGEST_GAME_HOURS = 6  # and one this long past its start is over, listed or not (markets stay until settled)
 SHOWN_DAYS = 7  # finished recordings stay on the list this long

@@ -86,6 +86,15 @@ class AutoExecution:
         if decision is None:
             return
         side, price = decision
+        least = self.options_for(symbol).min_fill_contracts
+        if least and details.get("available", 0.0) < least - 1e-9:
+            activity = auto.note(symbol)
+            note = f"Skipped: only {details.get('available', 0.0):g} contracts at the price (least fill {least:g})"
+            if activity.note != note:
+                activity.note = note
+                activity.skipped += 1
+                self.publish_paper()
+            return None
         outside = auto_trader.outside_range(self.options_for(symbol), snapshot)
         if outside:
             activity = auto.note(symbol)

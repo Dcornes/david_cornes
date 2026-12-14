@@ -47,13 +47,29 @@ class RestingOrders:
             return
         options = self.options_for(symbol)
         with latency.Timer("rest_check", auto.mode):
-            kalshi_depth = self.depth(symbol, DEPTH_LEVELS).get("Kalshi") if options.rest_min_depth else None
+            kalshi_depth = self.depth(symbol, DEPTH_LEVELS).get("Kalshi") if options.rest_min_depth or options.depth_share else None
+            in_play, settles_in = self.rest_timing(symbol)
+            move = self.moves.swing(symbol, "Kalshi", options.fast_seconds) if options.edge_per_move else 0.0
             note = self.rester.update(symbol, quotes, self.fee_rates(symbol).get("Kalshi"), options, quantity, live,
-                                      self.rest_blocked(symbol, live, quantity), kalshi_depth=kalshi_depth)
+                                      self.rest_blocked(symbol, live, quantity), kalshi_depth=kalshi_depth,
+                                      in_play=in_play, settles_in=settles_in, kalshi_move=move)
         activity = auto.note(symbol)
         if note and activity.note != note:
             activity.note, activity.last_at = note, auto_trader.now()
             self.publish_paper_soon()
+
+    def rest_timing(self, symbol: str) -> tuple[bool, float | None]:
+        """(a game under way: past its start, seconds to settlement if known: a Bitcoin market's close)."""
+        pair = self.known_pairs.get(symbol)
+        if pair is None or not pair.start:
+            return False, None
+        try:
+            left = (datetime.fromisoformat(pair.start.replace("Z", "+00:00")) - datetime.now(timezone.utc)).total_seconds()
+        except ValueError:
+            return False, None
+        if pair.group == extras.BTC_GROUP:  # its "start" is when it closes
+            return False, left
+        return left <= 0, None
 
     def rest_blocked(self, symbol: str, live: bool, quantity: float) -> str | None:
         """Why a market can't have resting orders now, or None: a fast market (the settings tab's
@@ -239,6 +255,7 @@ class RestingOrders:
                                None if hedged else f"Kalshi's best price was past {limit:.2f}")
             if fill:
                 self.auto.tally(paper_trading.actual(fill))
+                self.rester.book(symbol, paper_trading.actual(fill).get("net_pnl") or 0.0)  # the loss limits
         self.publish_paper_soon()
 
     async def _rest_hedged(self, quote: resting.Quote, shares: float, fill: dict | None,
@@ -253,6 +270,7 @@ class RestingOrders:
             fill["legs"][0].update(result)
             order_store.save([], [fill], self.instruments())
             self.auto.tally(paper_trading.actual(fill))
+            self.rester.book(quote.symbol, paper_trading.actual(fill).get("net_pnl") or 0.0)  # the loss limits
         activity = self.auto.note(quote.symbol)
         hedged = result.get("quantity") or 0.0
         activity.note = (f"Hedged on Kalshi: {hedged:g} at {result['price']:.2f}" if hedged >= shares - 1e-9 and result.get("price")

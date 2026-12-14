@@ -75,6 +75,9 @@ export const SETTING_NAMES: Record<string, string> = {
   rest_edge_cents: 'Edge ¢', worst_hedge_cents: 'Worst hedge ¢', rest_hold_cents: 'Hold ¢', min_rest_ms: 'Least rest ms',
   fast_move_cents: 'Fast move ¢', fast_seconds: 'Fast window s', fast_pause_seconds: 'Fast pause s', rest_min_depth: 'Least Kalshi depth ×',
   min_bid_cents: 'Lowest bid ¢', max_ask_cents: 'Highest ask ¢',
+  inplay_edge_cents: 'In-play edge ¢', inplay_quantity: 'In-play quantity', edge_per_move: 'Edge per ¢ moved', edge_per_spread: 'Edge per ¢ of spread',
+  late_edge_cents: 'Near-settlement edge ¢', late_seconds: 'Near settlement within s', depth_share: "Share of Kalshi's depth",
+  max_imbalance: 'Most book lean ×', fill_cooldown_seconds: 'Cooldown after a fill s', market_loss_limit: 'Market loss limit $',
 };
 const FAMILY_NAMES: Record<string, string> = { football: 'Football', basketball: 'Basketball', hockey: 'Hockey', tennis: 'Tennis', soccer: 'Soccer', btc: 'BTC' };
 const FEATURE_NAMES: Record<string, string> = {
@@ -161,19 +164,37 @@ export type Suggestion = Record<string, Record<string, number | null>>;
             @if (j.total) { · {{ j.done }} of {{ j.total }} runs <progress [value]="j.done" [max]="j.total"></progress> }
           </div>
         }
+        @if (results().length) {
+          <details class="guide">
+            <summary>How to read these tables</summary>
+            <p>Each group's recordings are split in two. <strong>Searched on</strong>: its older recordings (about 70%), where every set of settings is tried and
+              the top 5 become finalists. <strong>Held back</strong>: its newest recordings (about 30%), which the search never picks on alone; they only choose
+              among the finalists, so they're a fairer test (settings that did well on the older games by luck tend to slip here). A suggestion also needs
+              at least 10 fills where searched; without one that qualifies and beats them, the current settings stay.</p>
+            <dl>
+              @for (row of rowGuide; track row.name) { <dt>{{ row.name }}</dt><dd>{{ row.what }}</dd> }
+            </dl>
+            <dl>
+              @for (c of columns; track c.name) { <dt>{{ c.name }}</dt><dd>{{ c.what }}</dd> }
+            </dl>
+            <p>Above each table: how many recordings were searched on and held back, and how many Polymarket trades were recorded. With none,
+              fills can only be read from the order book, so the numbers are thin.</p>
+          </details>
+        }
         @for (r of results(); track r.family) {
           @let res = r.result;
           <section class="family" [attr.aria-label]="familyName(r.family) + ' results'">
             <h3>{{ familyName(r.family) }} <span class="muted">{{ res.units }} recorded ({{ res.train_units }} searched on, {{ res.test_units }} held back) · {{ res.trade_prints }} Polymarket trades recorded</span></h3>
             <table class="sheet compare">
               <thead>
-                <tr><th scope="col" class="name"></th><th scope="col">Score</th><th scope="col">Net $</th><th scope="col">Fills</th><th scope="col">Contracts</th>
-                  <th scope="col">Unhedged</th><th scope="col">Drawdown $</th><th scope="col">Orders placed</th></tr>
+                <tr><th scope="col" class="name"></th>
+                  @for (c of columns; track c.name) { <th scope="col" [title]="c.what">{{ c.name }}</th> }
+                </tr>
               </thead>
               <tbody>
                 @for (row of compareRows(res); track row.name) {
                   <tr [class.best]="row.best">
-                    <th scope="row" class="name">{{ row.name }}</th>
+                    <th scope="row" class="name" [title]="row.what">{{ row.name }}</th>
                     <td>{{ row.score == null ? '–' : (row.score | number: '1.2-2') }}</td>
                     @if (row.s; as s) {
                       <td [class]="tone(s.net)">{{ s.net | number: '1.2-2' }}</td><td>{{ s.fills }}</td><td>{{ s.contracts | number: '1.0-0' }}</td>
@@ -245,6 +266,12 @@ export type Suggestion = Record<string, Record<string, number | null>>;
     .league { margin: 0.2rem 0; }
     .apply { font-weight: 700; margin-right: 0.5rem; }
     .findings { margin-top: 0.5rem; }
+    .guide { border: 1px solid var(--line, var(--border)); border-radius: 6px; padding: 0.4rem 0.8rem; }
+    .guide summary { cursor: pointer; font-weight: 600; }
+    .guide p { max-width: 70rem; }
+    .guide dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.2rem 0.8rem; margin: 0.5rem 0; max-width: 70rem; }
+    .guide dt { font-weight: 600; }
+    .guide dd { margin: 0; }
     .finding { margin: 0.4rem 0; width: auto; }
     .finding caption { text-align: left; font-weight: 600; }
     .small { font-size: 0.78rem; }
@@ -380,12 +407,32 @@ export class BacktestView implements OnInit, OnDestroy {
     return Object.keys(ov.space);
   }
 
-  protected compareRows(r: ScopeResult): { name: string; score: number | null; s: Summary | null; best: boolean }[] {
+  /** What each row of a group's table is (its tooltip, and the guide above the tables). */
+  protected readonly rowGuide = [
+    { name: 'Current, searched on', what: 'Your saved settings, replayed on the older recordings.' },
+    { name: 'Suggested, searched on', what: 'The suggested settings on the same older recordings. Usually better here, partly because they were picked here.' },
+    { name: 'Current, held back', what: 'Your saved settings on the newest recordings.' },
+    { name: 'Suggested, held back', what: "The suggested settings on the newest recordings: the row to compare with \"Current, held back\". A suggestion that wins only on the older recordings is one to doubt." },
+  ];
+
+  /** What each column means. */
+  protected readonly columns = [
+    { name: 'Score', what: 'Net $, less half the drawdown, less 10¢ for each contract left unhedged. Higher is better: what the search ranks by.' },
+    { name: 'Net $', what: "Profit or loss after fees. Hedged fills earn the gap between Polymarket's and Kalshi's prices; contracts left unhedged are valued at selling or buying them back on Kalshi then, not at how the game ended." },
+    { name: 'Fills', what: 'How many times a resting Polymarket order filled, in whole or in part.' },
+    { name: 'Contracts', what: 'The contracts those fills came to.' },
+    { name: 'Unhedged', what: "Contracts the Kalshi hedge couldn't cover within the worst-hedge limit, after the hedge's delay: the risk." },
+    { name: 'Drawdown $', what: "The biggest fall in running P/L within one recording (the worst recording's)." },
+    { name: 'Orders placed', what: 'Resting orders sent to Polymarket, each re-place after a cancel included: how busy the settings are, and with the order delays, how much time orders spend in flight.' },
+  ];
+
+  protected compareRows(r: ScopeResult): { name: string; what: string; score: number | null; s: Summary | null; best: boolean }[] {
+    const [a, b, c, d] = this.rowGuide;
     return [
-      { name: 'Current, searched on', score: r.current.train_score, s: r.current.train, best: false },
-      { name: 'Suggested, searched on', score: r.best.train_score, s: r.best.train, best: false },
-      { name: 'Current, held back', score: r.current.test_score, s: r.current.test, best: false },
-      { name: 'Suggested, held back', score: r.best.test_score, s: r.best.test, best: true },
+      { ...a, score: r.current.train_score, s: r.current.train, best: false },
+      { ...b, score: r.best.train_score, s: r.best.train, best: false },
+      { ...c, score: r.current.test_score, s: r.current.test, best: false },
+      { ...d, score: r.best.test_score, s: r.best.test, best: true },
     ];
   }
 

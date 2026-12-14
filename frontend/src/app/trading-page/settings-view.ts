@@ -20,10 +20,15 @@ export const MAX_SETTLE_STOP_SECONDS = 3600;
 export type GroupKey = 'rest_edge_cents' | 'worst_hedge_cents' | 'hedge_step_cents' | 'rest_hold_cents' | 'min_rest_ms'
   | 'settle_stop_seconds' | 'market_hedge' | 'market_hedge_cents' | 'fast_move_cents' | 'fast_seconds' | 'max_past_cents'
   | 'min_bid_cents' | 'max_ask_cents' | 'skip_mid_from_cents' | 'skip_mid_to_cents' | 'skip_mid2_from_cents' | 'skip_mid2_to_cents'
-  | 'quantity' | 'edge_cents' | 'rest_min_depth' | 'fast_pause_seconds';
+  | 'quantity' | 'edge_cents' | 'rest_min_depth' | 'fast_pause_seconds'
+  | 'inplay_edge_cents' | 'inplay_quantity' | 'edge_per_move' | 'edge_per_spread' | 'late_edge_cents' | 'late_seconds'
+  | 'depth_share' | 'max_imbalance' | 'fill_cooldown_seconds' | 'market_loss_limit' | 'min_fill_contracts';
+/** Resting orders' dynamic settings (the backend's auto_trader.DYNAMIC_KEYS): each off (null) unless set. */
+const DYNAMIC_KEYS = ['inplay_edge_cents', 'inplay_quantity', 'edge_per_move', 'edge_per_spread', 'late_edge_cents', 'late_seconds',
+  'depth_share', 'max_imbalance', 'fill_cooldown_seconds', 'market_loss_limit', 'day_loss_limit', 'min_fill_contracts'] as const;
 /** Those that can be off (null). */
 const NULLABLE: string[] = ['rest_hold_cents', 'rest_min_depth', 'market_hedge_cents', 'fast_move_cents', 'max_past_cents', 'min_bid_cents', 'max_ask_cents',
-  'skip_mid_from_cents', 'skip_mid_to_cents', 'skip_mid2_from_cents', 'skip_mid2_to_cents'];
+  'skip_mid_from_cents', 'skip_mid_to_cents', 'skip_mid2_from_cents', 'skip_mid2_to_cents', ...DYNAMIC_KEYS];
 
 /** Where the window's top is covered at `x` by a bar that stays put (the trading page's sticky
  * accounts bar): the bottom of it, or 0. */
@@ -84,6 +89,7 @@ interface GridColumn {
 const GRID_COLUMNS: GridColumn[] = [
   { key: 'quantity', label: 'Quantity', unit: '', section: 'Size', title: "Contracts a trade (a resting order's size). 0: not traded." },
   { key: 'edge_cents', label: 'Edge', unit: ' ¢', section: 'Size', only: 'ioc', title: 'Wanted past the adjusted breakeven before both legs go.' },
+  { key: 'min_fill_contracts', label: 'Least fill', unit: '', section: 'Size', only: 'ioc', title: 'Trades only with at least this many contracts at or better than its price (both exchanges together): no part-contract fills whose fees eat the edge. Off: any.' },
   { key: 'rest_edge_cents', label: 'Edge', unit: ' ¢', section: 'Resting orders', only: 'rest', title: "Beyond Kalshi's taker fee." },
   { key: 'worst_hedge_cents', label: 'Worst hedge', unit: ' ¢', section: 'Resting orders', only: 'rest', title: "How far past Kalshi's price the first hedge try may fill." },
   { key: 'hedge_step_cents', label: 'Hedge step', unit: ' ¢', section: 'Resting orders', only: 'rest', title: 'Each hedge try after the first, this much worse.' },
@@ -103,6 +109,16 @@ const GRID_COLUMNS: GridColumn[] = [
   { key: 'skip_mid_to_cents', label: 'to', unit: ' ¢', section: 'Which prices it quotes', title: 'The end of the band of mids skipped.' },
   { key: 'skip_mid2_from_cents', label: 'Also skip from', unit: ' ¢', section: 'Which prices it quotes', title: 'A second band of mids to skip (set both ends).' },
   { key: 'skip_mid2_to_cents', label: 'to', unit: ' ¢', section: 'Which prices it quotes', title: 'The end of the second band.' },
+  { key: 'inplay_edge_cents', label: 'In-play edge', unit: ' ¢', section: 'In play', only: 'rest', title: "The resting edge once a game is under way (past its start). Off: the same edge as pregame." },
+  { key: 'inplay_quantity', label: 'In-play quantity', unit: '', section: 'In play', only: 'rest', title: 'Contracts a resting order once a game is under way. 0: no resting orders in play. Off: the same quantity as pregame.' },
+  { key: 'edge_per_move', label: 'Per ¢ Kalshi moved', unit: ' ¢', section: 'Edge grows with', only: 'rest', title: "Edge added for each cent Kalshi's mid moved within the fast-market window: jumpy markets ask for more. Off: none." },
+  { key: 'edge_per_spread', label: "Per ¢ of Kalshi's spread", unit: ' ¢', section: 'Edge grows with', only: 'rest', title: "Edge added for each cent of Kalshi's spread past 1¢ (a wide spread: a thin hedge, a stale mid). Off: none." },
+  { key: 'late_edge_cents', label: 'Near settlement', unit: ' ¢', section: 'Edge grows with', only: 'rest', title: 'Edge added within the window below of settlement (markets whose settlement is known: Bitcoin). Off: none.' },
+  { key: 'late_seconds', label: 'Within', unit: ' s', section: 'Edge grows with', only: 'rest', title: 'How close to settlement the extra edge starts.' },
+  { key: 'depth_share', label: "Share of Kalshi's depth", unit: '', section: 'Size and book', only: 'rest', title: "An order is at most this share (0 to 1) of what Kalshi has from its best price to the hedge's worst: smaller in thin markets instead of none (under 1 contract: none). Off: the full quantity." },
+  { key: 'max_imbalance', label: 'Most book lean', unit: ' ×', section: 'Size and book', only: 'rest', title: "A side is skipped while Polymarket has more than this many times as much at the top against it (a buy: offered against bid). Off: no check." },
+  { key: 'fill_cooldown_seconds', label: 'Cooldown after a fill', unit: ' s', section: 'After fills', only: 'rest', title: 'After a fill, the market gets no resting orders (both pulled) for this long: fills come in runs from someone who knows more. Off: none.' },
+  { key: 'market_loss_limit', label: 'Market loss limit', unit: ' $', section: 'After fills', only: 'rest', title: "A market whose resting fills have lost this much today (to local midnight) gets no more resting orders. Off: no limit." },
 ];
 
 const FOLDED_KEY = 'settings-folded-groups';
@@ -156,6 +172,11 @@ function readFolded(): string[] {
                   <th scope="row"><label for="s-cap">Most unhedged</label></th>
                   <td><input id="s-cap" #capBox type="number" class="num" min="0" [max]="maxUnhedged" step="1" [value]="o.unhedged_cap ?? 0" [disabled]="saving()" (input)="edit({ unhedged_cap: need(capBox) })" /> contracts</td>
                   <td class="muted">{{ (o.unhedged_cap ?? 0) === 0 ? 'The first unhedged contract stops the auto trader.' : 'Stops past ' + o.unhedged_cap + ' unhedged contracts.' }}</td>
+                </tr>
+                <tr [class.changed]="isChanged('day_loss_limit')">
+                  <th scope="row"><label for="s-day-loss">Day loss limit</label></th>
+                  <td>$ <input id="s-day-loss" #dayLossBox type="number" class="num" min="0" step="1" placeholder="off" [value]="o.day_loss_limit ?? ''" [disabled]="saving()" (input)="edit({ day_loss_limit: optional(dayLossBox) })" /></td>
+                  <td class="muted">{{ o.day_loss_limit ? 'No more resting orders today once all markets together have lost $' + o.day_loss_limit + ' (to local midnight).' : 'Off: no limit for the day.' }}</td>
                 </tr>
                 <tr [class.changed]="isChanged('rest_markets')">
                   <th scope="row"><label for="s-markets">Markets at once</label></th>
@@ -821,6 +842,7 @@ export class SettingsView {
           off_types: next.off_types ?? {}, quantity: next.quantity ?? null, edge_cents: next.edge_cents ?? null,
           rest_min_depth: next.rest_min_depth ?? null, fast_pause_seconds: next.fast_pause_seconds ?? 0,
           off_subgroups: next.off_subgroups ?? [],
+          ...Object.fromEntries(DYNAMIC_KEYS.map((k) => [k, next[k] ?? null])),
         }),
       });
       if (response.ok) {

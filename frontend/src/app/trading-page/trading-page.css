@@ -940,3 +940,11 @@
   overflow: auto;
   resize: vertical;
 }
+
+.fee-guard {
+  margin: 0.3rem 0 0;
+  padding: 0.25rem 0.5rem;
+  border-left: 3px solid #d4a017; /* the gold of the breakeven lines */
+  background: color-mix(in srgb, #d4a017 12%, transparent);
+  font-size: 0.8rem;
+}

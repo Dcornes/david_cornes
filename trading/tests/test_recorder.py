@@ -84,7 +84,8 @@ def test_the_ticked_groups_games_are_recorded_from_a_little_before_their_start_o
     rec.auto = {"football"}
     src = source()
     assert rec.due(src, NOW) == []  # Browns at Giants is tomorrow
-    soon = datetime(2026, 12, 14, 17, 50, tzinfo=timezone.utc)  # 10 minutes before
+    assert rec.due(src, datetime(2026, 12, 14, 16, 55, tzinfo=timezone.utc)) == []  # 65 minutes before: not yet
+    soon = datetime(2026, 12, 14, 17, 10, tzinfo=timezone.utc)  # 50 minutes before
     assert [e["kalshi"] for e in rec.due(src, soon)] == ["KXNFLGAME-26DEC14CLENYG"]
     rec.auto = {"football", "soccer"}  # soccer's game is under way (a restart): the rest of it
     assert {e["kalshi"] for e in rec.due(src, NOW)} == {"KXEPLGAME-26DEC13CRYMUN"}
@@ -93,7 +94,7 @@ def test_the_ticked_groups_games_are_recorded_from_a_little_before_their_start_o
     rec.add_due(rec.due(src, soon))
     (args, kw), = saved
     assert args[:3] == ("game", "KXNFLGAME-26DEC14CLENYG", "nfl-cle-nyg-2026-12-14") and kw == {"label": "Browns at Giants", "auto": True}
-    assert args[3] == datetime(2026, 12, 14, 17, 45, tzinfo=timezone.utc)
+    assert args[3] == datetime(2026, 12, 14, 17, 0, tzinfo=timezone.utc)  # an hour before its start
     stopped = recording("game", "KXNFLGAME-26DEC14CLENYG", id=3)
     stopped.stopped_at = NOW
     rec.recordings = {3: stopped}  # stopped by hand: not started again

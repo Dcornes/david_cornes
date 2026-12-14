@@ -423,3 +423,21 @@ export function rangePrices(from: number | null, to: number | null, step: number
   const count = Math.floor(Math.abs(b - a) / s) + 1;
   return Array.from({ length: count }, (_, i) => (a + direction * i * s) / 10);
 }
+
+
+/** A warning for an order's limit (cents, on Kalshi − Polymarket) between the gold lines (breakeven after both platforms'
+ * fees, ±`fee` dollars) widened by `guard` cents: there neither a buy nor a sell clears fees by `guard` (fills that net
+ * little or lose to fees). Null: outside them, or the limit or fee isn't known. */
+export function feeGuard(limitCents: number | null | undefined, fee: number | null | undefined, guard: number): string | null {
+  const limit = Number(limitCents);
+  if (limitCents == null || fee == null || !Number.isFinite(limit)) {
+    return null;
+  }
+  const buyAt = -fee * 100 - guard;  // a buy clears fees by `guard` at this limit or below
+  const sellAt = fee * 100 + guard;  // a sell at this or above
+  if (limit <= buyAt + 1e-9 || limit >= sellAt - 1e-9) {
+    return null;
+  }
+  return `At ${limit.toFixed(1)}¢ neither a buy nor a sell clears fees by ${guard}¢ (breakeven ±${(fee * 100).toFixed(1)}¢): `
+    + `buy at ${buyAt.toFixed(1)}¢ or below, sell at ${sellAt.toFixed(1)}¢ or above.`;
+}

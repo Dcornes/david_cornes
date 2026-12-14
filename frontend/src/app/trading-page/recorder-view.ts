@@ -77,7 +77,7 @@ export function statusText(status: string): string {
       }
       <section aria-labelledby="auto-title">
         <h3 id="auto-title">Record automatically</h3>
-        <p class="muted">Every game of a ticked group is recorded from {{ state()?.auto_lead_minutes ?? 15 }} minutes before its start until it's over
+        <p class="muted">Every game of a ticked group is recorded from {{ state()?.auto_lead_minutes ?? 60 }} minutes before its start until it's over
           (its markets gone for 5 minutes, or 6 hours past its start). A game stopped by hand isn't started again; after a restart, a game under way is recorded from then on.</p>
         <div class="auto">
           @for (a of state()?.auto ?? []; track a.group) {

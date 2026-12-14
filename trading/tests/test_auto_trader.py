@@ -162,6 +162,17 @@ def test_paper_trades_paper_orders_and_keeps_their_pnl(source, monkeypatch) -> N
     assert tally.net == pytest.approx(tally.gross - tally.fees) and source.auto.tallies["live"] == {}
 
 
+def test_a_trade_with_less_than_the_least_fill_at_its_price_is_skipped(source, monkeypatch) -> None:
+    source.auto.mode = "paper"
+    monkeypatch.setattr(source, "live_status", lambda: {"on": False, "available": True, "reasons": []})
+    source.exchange_balances = {}
+    source.options = auto_trader.Options(min_fill_contracts=500)
+    asyncio.run(asyncio.sleep(0, source.publish(far())))
+    assert source.paper.orders == []
+    note = source.auto.note("Cowboys win").note
+    assert note.startswith("Skipped: only ") and note.endswith("contracts at the price (least fill 500)")
+
+
 def test_paper_latency_holds_an_auto_trade_back_then_tries_the_prices_then(source, monkeypatch) -> None:
     source.auto.mode = "paper"
     source.options = auto_trader.Options(True, 50)
@@ -355,6 +366,7 @@ def test_decide_says_how_far_past_the_threshold_the_book_is() -> None:
     depth = {"Kalshi": {"bids": [(0.50, 10)], "asks": [(0.51, 10)]}, "Polymarket": {"bids": [(0.40, 10)], "asks": [(0.41, 10)]}}
     decision = auto_trader.decide(auto_trader.Settings(quantity=1, edge=0.01), snapshot, depth, {"Kalshi": 0.07, "Polymarket": 0.0}, details)
     assert decision and decision[0] == "sell" and details["past"] == round(0.09 - decision[1], 4)
+    assert details["available"] == 10  # contracts at or better than its price, both platforms together
 
 
 def test_its_pnl_by_market_is_rebuilt_from_what_the_legs_really_filled_at() -> None:

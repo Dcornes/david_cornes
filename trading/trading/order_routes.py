@@ -242,6 +242,19 @@ class OptionsRequest(BaseModel):
     rest_min_depth: float | None = None  # resting: the least Kalshi depth to hedge on, times the quantity; None: off
     fast_pause_seconds: float = 0.0  # a fast market is sat out this long after its last fast move
     off_subgroups: list[str] | None = None  # the leagues switched off (auto_trader.SUBGROUP_IDS)
+    # resting orders' dynamic settings (auto_trader.DYNAMIC_KEYS; trading/resting.py); None: off
+    inplay_edge_cents: float | None = None
+    inplay_quantity: float | None = None
+    edge_per_move: float | None = None
+    edge_per_spread: float | None = None
+    late_edge_cents: float | None = None
+    late_seconds: float | None = None
+    depth_share: float | None = None
+    max_imbalance: float | None = None
+    fill_cooldown_seconds: float | None = None
+    market_loss_limit: float | None = None
+    day_loss_limit: float | None = None
+    min_fill_contracts: float | None = None  # an IOC trade only with this many contracts at its price
 
 
 @router.put("/trading/options")
@@ -263,7 +276,8 @@ async def set_trading_options(request: OptionsRequest) -> dict:
                                             request.skip_mid2_from_cents, request.skip_mid2_to_cents, request.off_types,
                                             rest_min_depth=request.rest_min_depth,
                                             fast_pause_seconds=request.fast_pause_seconds,
-                                            off_subgroups=request.off_subgroups)
+                                            off_subgroups=request.off_subgroups,
+                                            **{k: getattr(request, k) for k in auto_trader.DYNAMIC_KEYS})
         auto = bc.broadcaster.auto
         settings = auto.settings
         if request.quantity is not None or request.edge_cents is not None:  # the "All groups" column's quantity and edge

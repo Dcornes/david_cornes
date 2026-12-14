@@ -400,10 +400,12 @@ def decide(settings: Settings, snapshot: dict, depth: dict, rates: dict[str, flo
     if ask is not None and ask <= -threshold + 1e-9:
         if details is not None:
             details["past"] = round(-threshold - ask, 4)
+            details["available"] = round(sum(q for p, q, *_ in steps["ask"] if p <= -threshold + 1e-9), 6)
         return "buy", -threshold
     if bid is not None and bid >= threshold - 1e-9:
         if details is not None:
             details["past"] = round(bid - threshold, 4)
+            details["available"] = round(sum(q for p, q, *_ in steps["bid"] if p >= threshold - 1e-9), 6)
         return "sell", threshold
     return None
 
@@ -481,7 +483,15 @@ REST_COLUMNS = ("order_type", "rest_edge_cents", "worst_hedge_cents", "unhedged_
                 "settle_stop_seconds", "market_hedge", "market_hedge_cents", "instrument_groups", "rest_hold_cents",
                 "hedge_step_cents", "group_options", "min_bid_cents", "max_ask_cents",
                 "skip_mid_from_cents", "skip_mid_to_cents", "skip_mid2_from_cents", "skip_mid2_to_cents", "off_types",
-                "rest_min_depth", "fast_pause_seconds", "off_subgroups")
+                "rest_min_depth", "fast_pause_seconds", "off_subgroups", "dynamic_options")
+# resting orders' dynamic settings, saved together in dynamic_options (json)
+DYNAMIC_KEYS = ("inplay_edge_cents", "inplay_quantity", "edge_per_move", "edge_per_spread", "late_edge_cents", "late_seconds",
+                "depth_share", "max_imbalance", "fill_cooldown_seconds", "market_loss_limit", "day_loss_limit",
+                "min_fill_contracts")
+MAX_EDGE_PER = 5.0  # edge cents per cent moved (or of spread), at most
+MAX_IMBALANCE = 100.0
+MAX_COOLDOWN_SECONDS = 3600
+MAX_LOSS_LIMIT = 100_000.0
 LOAD_OPTIONS = f"""
     SELECT paper_delay_on, paper_delay_ms, live_cushion_cents, fast_move_cents, fast_seconds, max_past_cents,
            {", ".join(REST_COLUMNS)}
@@ -711,6 +721,20 @@ class Options:
     fast_pause_seconds: float = 0.0
     # the subgroups (leagues, SUBGROUP_IDS) switched off: their markets aren't traded though their group is on
     off_subgroups: list[str] = field(default_factory=list)
+    # resting orders' dynamic settings (trading/resting.py's docstring), each None: off
+    inplay_edge_cents: float | None = None  # the edge while a game is under way
+    inplay_quantity: int | None = None  # contracts while a game is under way (0: none)
+    edge_per_move: float | None = None  # edge cents added per cent Kalshi's mid moved within fast_seconds
+    edge_per_spread: float | None = None  # edge cents added per cent of Kalshi's spread past 1¢
+    late_edge_cents: float | None = None  # edge cents added within late_seconds of settlement (known: Bitcoin's)
+    late_seconds: int | None = None
+    depth_share: float | None = None  # an order at most this share of Kalshi's depth to the hedge's worst
+    max_imbalance: float | None = None  # skip a side with this many times more at the top against it on Polymarket
+    fill_cooldown_seconds: float | None = None  # no resting orders in a market this long after its fill
+    market_loss_limit: float | None = None  # dollars: a market losing this much today rests no more
+    day_loss_limit: float | None = None  # dollars: all markets together losing this much today: no more resting (all groups')
+    # an IOC trade only with at least this many contracts at or better than its price, both platforms together (None: any)
+    min_fill_contracts: float | None = None
 
     def delay(self, live: bool) -> int:
         """Milliseconds to hold a new order back: none for a live one, or with paper latency off."""
@@ -723,7 +747,10 @@ def check_options(paper_delay_on: bool, paper_delay_ms, cushion_cents, fast_move
                   market_hedge_cents=None, instrument_groups=None, rest_hold_cents=None, hedge_step_cents=2.0,
                   group_options=None, min_bid_cents=None, max_ask_cents=None, skip_mid_from_cents=None,
                   skip_mid_to_cents=None, skip_mid2_from_cents=None, skip_mid2_to_cents=None, off_types=None, quantity=None, edge_cents=None,
-                  rest_min_depth=None, fast_pause_seconds=0.0, off_subgroups=None) -> Options:
+                  rest_min_depth=None, fast_pause_seconds=0.0, off_subgroups=None, inplay_edge_cents=None, inplay_quantity=None,
+                  edge_per_move=None, edge_per_spread=None, late_edge_cents=None, late_seconds=None, depth_share=None,
+                  max_imbalance=None, fill_cooldown_seconds=None, market_loss_limit=None, day_loss_limit=None,
+                  min_fill_contracts=None) -> Options:
     """Options, checked (raises ValueError). `group_options`: each group's own values (see for_group),
     each checked as the settings that group's markets would trade under."""
     from trading import live_orders
@@ -777,6 +804,28 @@ def check_options(paper_delay_on: bool, paper_delay_ms, cushion_cents, fast_move
         raise ValueError(f"the least Kalshi depth must be above 0 and at most {MAX_MIN_DEPTH} times the quantity")
     if fast_pause_seconds is None or not 0 <= fast_pause_seconds <= MAX_FAST_PAUSE_SECONDS:
         raise ValueError(f"the fast-market pause must be 0 to {MAX_FAST_PAUSE_SECONDS} seconds")
+    if inplay_edge_cents is not None and not 0 <= inplay_edge_cents <= MAX_GUARD_CENTS:
+        raise ValueError(f"the in-play edge must be 0 to {MAX_GUARD_CENTS:g} cents")
+    if inplay_quantity is not None and (inplay_quantity != int(inplay_quantity) or not 0 <= inplay_quantity <= MAX_QUANTITY):
+        raise ValueError(f"the in-play quantity must be a whole number of contracts, 0 to {MAX_QUANTITY}")
+    for name, value in (("edge per cent moved", edge_per_move), ("edge per cent of spread", edge_per_spread)):
+        if value is not None and not 0 <= value <= MAX_EDGE_PER:
+            raise ValueError(f"the {name} must be 0 to {MAX_EDGE_PER:g} cents")
+    if late_edge_cents is not None and not 0 <= late_edge_cents <= MAX_GUARD_CENTS:
+        raise ValueError(f"the late edge must be 0 to {MAX_GUARD_CENTS:g} cents")
+    if late_seconds is not None and (late_seconds != int(late_seconds) or not 0 <= late_seconds <= MAX_SETTLE_STOP_SECONDS):
+        raise ValueError(f"the late window must be a whole number of seconds, 0 to {MAX_SETTLE_STOP_SECONDS}")
+    if depth_share is not None and not 0 < depth_share <= 1:
+        raise ValueError("the share of Kalshi's depth must be above 0 and at most 1")
+    if max_imbalance is not None and not 1 <= max_imbalance <= MAX_IMBALANCE:
+        raise ValueError(f"the most book imbalance must be 1 to {MAX_IMBALANCE:g} times")
+    if fill_cooldown_seconds is not None and not 0 <= fill_cooldown_seconds <= MAX_COOLDOWN_SECONDS:
+        raise ValueError(f"the cooldown after a fill must be 0 to {MAX_COOLDOWN_SECONDS} seconds")
+    for name, value in (("market loss limit", market_loss_limit), ("day loss limit", day_loss_limit)):
+        if value is not None and not 0 < value <= MAX_LOSS_LIMIT:
+            raise ValueError(f"the {name} must be above $0 and at most ${MAX_LOSS_LIMIT:,.0f}")
+    if min_fill_contracts is not None and not 0 < min_fill_contracts <= MAX_QUANTITY:
+        raise ValueError(f"the least fill must be above 0 and at most {MAX_QUANTITY} contracts")
     if unknown := [s for s in (off_subgroups or []) if s not in SUBGROUP_IDS]:
         raise ValueError(f"unknown subgroups: {', '.join(map(str, unknown))}")
     groups = list(INSTRUMENT_GROUPS) if instrument_groups is None else list(instrument_groups)
@@ -793,7 +842,13 @@ def check_options(paper_delay_on: bool, paper_delay_ms, cushion_cents, fast_move
                       skip_mid2_from_cents=cents(skip_mid2_from_cents), skip_mid2_to_cents=cents(skip_mid2_to_cents),
                       quantity=None if quantity is None else int(quantity), edge_cents=cents(edge_cents),
                       rest_min_depth=cents(rest_min_depth), fast_pause_seconds=round(float(fast_pause_seconds), 1),
-                      off_subgroups=[s for s in SUBGROUP_IDS if s in (off_subgroups or [])])
+                      off_subgroups=[s for s in SUBGROUP_IDS if s in (off_subgroups or [])],
+                      inplay_edge_cents=cents(inplay_edge_cents), inplay_quantity=None if inplay_quantity is None else int(inplay_quantity),
+                      edge_per_move=cents(edge_per_move), edge_per_spread=cents(edge_per_spread), late_edge_cents=cents(late_edge_cents),
+                      late_seconds=None if late_seconds is None else int(late_seconds), depth_share=cents(depth_share),
+                      max_imbalance=cents(max_imbalance), fill_cooldown_seconds=None if fill_cooldown_seconds is None else round(float(fill_cooldown_seconds), 1),
+                      market_loss_limit=cents(market_loss_limit), day_loss_limit=cents(day_loss_limit),
+                      min_fill_contracts=cents(min_fill_contracts))
     off: dict[str, list[str]] = {}
     for group, keys in (off_types or {}).items():
         if group not in MARKET_TYPES:
@@ -838,7 +893,9 @@ GROUP_KEYS = ("rest_edge_cents", "worst_hedge_cents", "hedge_step_cents", "rest_
               "settle_stop_seconds", "market_hedge", "market_hedge_cents", "fast_move_cents", "fast_seconds",
               "max_past_cents", "min_bid_cents", "max_ask_cents",
               "skip_mid_from_cents", "skip_mid_to_cents", "skip_mid2_from_cents", "skip_mid2_to_cents",
-              "quantity", "edge_cents", "rest_min_depth", "fast_pause_seconds")
+              "quantity", "edge_cents", "rest_min_depth", "fast_pause_seconds",
+              "inplay_edge_cents", "inplay_quantity", "edge_per_move", "edge_per_spread", "late_edge_cents", "late_seconds",
+              "depth_share", "max_imbalance", "fill_cooldown_seconds", "market_loss_limit", "min_fill_contracts")
 
 
 def for_group(options: Options, group: str | None, sub: str | None = None) -> Options:
@@ -874,7 +931,9 @@ def load_options() -> Options:
                    {g: [k for k, _ in MARKET_TYPES[g] if k in keys] for g, keys in (row[25] or {}).items()
                     if g in MARKET_TYPES and isinstance(keys, list)},
                    rest_min_depth=number(row[26]), fast_pause_seconds=float(row[27] or 0),
-                   off_subgroups=[s for s in SUBGROUP_IDS if s in (row[28] or [])])
+                   off_subgroups=[s for s in SUBGROUP_IDS if s in (row[28] or [])],
+                   # the dynamic settings, as saved (checked when saved); a key no longer known is left out
+                   **{k: v for k, v in (row[29] or {}).items() if k in DYNAMIC_KEYS})
 
 
 def save_options(options: Options) -> None:
@@ -882,6 +941,7 @@ def save_options(options: Options) -> None:
         with db.pooled_connection() as connection:
             from psycopg.types.json import Jsonb
             connection.execute(SAVE_OPTIONS, asdict(options) | {"group_options": Jsonb(options.group_options),
+                                                                "dynamic_options": Jsonb({k: getattr(options, k) for k in DYNAMIC_KEYS}),
                                                                 "off_types": Jsonb(options.off_types)})
 
 

@@ -149,6 +149,21 @@ export interface TradingOptions {
   subgroups?: Record<string, [string, string][]>;
   /** The subgroups switched off: their markets aren't traded though their group is on. */
   off_subgroups?: string[];
+  /** Resting orders' dynamic settings (trading/trading/resting.py's docstring); null: off. */
+  inplay_edge_cents?: number | null;
+  inplay_quantity?: number | null;
+  edge_per_move?: number | null;
+  edge_per_spread?: number | null;
+  late_edge_cents?: number | null;
+  late_seconds?: number | null;
+  depth_share?: number | null;
+  max_imbalance?: number | null;
+  fill_cooldown_seconds?: number | null;
+  market_loss_limit?: number | null;
+  /** All groups only: no more resting orders today once all markets together have lost this many dollars. */
+  day_loss_limit?: number | null;
+  /** IOC: trade only with at least this many contracts at or better than the price (null: any). */
+  min_fill_contracts?: number | null;
 }
 
 /** A resting order on Polymarket (the shown team's terms) and the Kalshi price it was priced against. */

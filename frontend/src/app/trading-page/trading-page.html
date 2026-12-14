@@ -401,6 +401,9 @@
                       <button type="button" class="sell" [disabled]="busy() || !paper() || isExpired()" (click)="place('sell')">Sell</button>
                     </div>
                     }
+                    @if (feeGuard(); as guard) {
+                      <p class="fee-guard" role="status">{{ guard }}</p>
+                    }
                     @if (error()) {
                       <p class="error" role="alert">{{ error() }}</p>
                     }

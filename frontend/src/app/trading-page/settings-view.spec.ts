@@ -77,6 +77,28 @@ describe('SettingsView', () => {
     localStorage.removeItem('settings-folded-groups');
   });
 
+  it("sets resting orders' dynamic settings per group, and the day loss limit for all", async () => {
+    const fetchMock = saving();
+    const fixture = render({ ...options, order_type: 'rest' });
+    const el = fixture.nativeElement as HTMLElement;
+    const sections = [...el.querySelectorAll('table.grid thead tr.sections th.sec')].map((th) => th.textContent!.trim());
+    expect(sections).toEqual(expect.arrayContaining(['In play', 'Edge grows with', 'Size and book', 'After fills']));
+    const box = (label: string) => el.querySelector(`[aria-label="${label}"]`) as HTMLInputElement;
+    box('Cooldown after a fill, Football').value = '30';
+    box('Cooldown after a fill, Football').dispatchEvent(new Event('input'));
+    box('Quantity, Football · NFL').value = '1';
+    box('Quantity, Football · NFL').dispatchEvent(new Event('input'));
+    box('In-play quantity, Basketball').value = '0';
+    box('In-play quantity, Basketball').dispatchEvent(new Event('input'));
+    const day = el.querySelector('#s-day-loss') as HTMLInputElement;
+    day.value = '25';
+    day.dispatchEvent(new Event('input'));
+    await submit(fixture);
+    const body = sent(fetchMock);
+    expect(body.day_loss_limit).toBe(25);
+    expect(body.group_options).toEqual({ football: { fill_cooldown_seconds: 30 }, 'football.nfl': { quantity: 1 }, basketball: { inplay_quantity: 0 } });
+  });
+
   it('collapses every group\'s leagues at once, and expands them again', () => {
     localStorage.removeItem('settings-folded-groups');
     const fixture = render();
@@ -110,7 +132,8 @@ describe('SettingsView', () => {
       instrument_groups: null, rest_hold_cents: null, hedge_step_cents: 2, group_options: {},
       min_bid_cents: null, max_ask_cents: null, skip_mid_from_cents: null, skip_mid_to_cents: null,
       skip_mid2_from_cents: null, skip_mid2_to_cents: null, off_types: {}, quantity: null, edge_cents: null, rest_min_depth: null, fast_pause_seconds: 0,
-      off_subgroups: [] });
+      off_subgroups: [], inplay_edge_cents: null, inplay_quantity: null, edge_per_move: null, edge_per_spread: null, late_edge_cents: null,
+      late_seconds: null, depth_share: null, max_imbalance: null, fill_cooldown_seconds: null, market_loss_limit: null, day_loss_limit: null, min_fill_contracts: null });
     expect(emitted).toEqual([{ orders: [], fills: [] }]);
   });
 
