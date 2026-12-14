@@ -56,7 +56,7 @@ async def stream(tokens: list[str], on_quote: Callable[[str, dict], None], url: 
     TokenBook, for the levels beyond the best ones. Returns or raises when the
     connection ends (the caller reconnects)."""
     books: dict[str, TokenBook] = {}
-    async with websockets.connect(url, ssl=tls.context()) as ws:
+    async with websockets.connect(url, ssl=tls.context(), compression=None) as ws:  # uncompressed (kalshi_ws.stream)
         await ws.send(json.dumps({"assets_ids": tokens, "type": "market"}))
 
         async def ping() -> None:

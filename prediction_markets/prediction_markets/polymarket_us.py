@@ -272,7 +272,8 @@ async def stream(key: PolymarketUSKey, markets: list[str], on_book: Callable[[st
     """Call on_book(market slug, book) whenever a market's book changes. Returns or raises when
     the connection ends (the caller reconnects)."""
     books: dict[str, MarketBook] = {}
-    async with websockets.connect(url, additional_headers=key.signed("GET", MARKETS_PATH), ssl=tls.context()) as ws:
+    # uncompressed (kalshi_ws.stream)
+    async with websockets.connect(url, additional_headers=key.signed("GET", MARKETS_PATH), ssl=tls.context(), compression=None) as ws:
         await ws.send(json.dumps({"subscribe": {"requestId": "books", "subscriptionType": "SUBSCRIPTION_TYPE_MARKET_DATA",
                                                 "marketSlugs": markets}}))
         async for raw in ws:

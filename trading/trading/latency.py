@@ -296,6 +296,13 @@ def freeze_if_due() -> None:
 if _gc_callback not in gc.callbacks:
     gc.callbacks.append(_gc_callback)
 
+# Full collections less often. Python's defaults (700, 10, 10) ran one about every 70,000 objects
+# kept, some 22 a minute with the price streams going, each stopping everything for ~20 ms and up
+# to 150 ms. These keep the young collections small (a middle one looks through ~20,000 objects, a
+# few ms; 50,000 young made those ~150 ms stalls of their own) and run a full one ten times rarer.
+GC_THRESHOLDS = (2_000, 10, 100)
+gc.set_threshold(*GC_THRESHOLDS)
+
 
 def snapshot(mode: str | None = None) -> dict:
     """Everything measured. mode: the whole server's metrics plus that mode's order steps (named

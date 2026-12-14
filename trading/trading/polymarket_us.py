@@ -139,7 +139,7 @@ async def stream_balance(key: PolymarketUSKey, on_balance: Callable[[dict], None
                          on_connected: Callable[[], None] | None = None) -> None:
     """Follow the balance (and, with on_order, the account's orders) until the connection drops."""
     async with websockets.connect(PRIVATE_WS, additional_headers=key.signed("GET", PRIVATE_PATH), ssl=tls.context(),
-                                  ping_interval=PING_SECONDS, ping_timeout=PING_SECONDS) as ws:
+                                  ping_interval=PING_SECONDS, ping_timeout=PING_SECONDS, compression=None) as ws:
         await ws.send(json.dumps(SUBSCRIBE))
         if on_order:
             await ws.send(json.dumps(SUBSCRIBE_ORDERS))

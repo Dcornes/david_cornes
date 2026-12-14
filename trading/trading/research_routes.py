@@ -565,7 +565,8 @@ async def remove_backtest(job_id: str) -> dict:
 @router.delete("/trading/backtest/{job_id}")
 async def stop_backtest(job_id: str) -> dict:
     try:
-        backtest_job.stop(job_id)
+        # in a thread: stopping waits for the search's process to end, which held up the server (380 ms)
+        await asyncio.to_thread(backtest_job.stop, job_id)
     except ValueError as error:
         raise HTTPException(404, "No search with that id") from error
     return {"stopped": job_id}

@@ -74,7 +74,7 @@ async def kalshi_trades(key: kalshi_ws.KalshiKey, on_trade: Callable[[str, float
                         url: str = kalshi_ws.URL, on_print: Print | None = None) -> None:
     """Call on_trade(market ticker, contracts) for every trade on Kalshi. Returns or raises when the
     connection ends (the caller reconnects)."""
-    async with websockets.connect(url, additional_headers=key.headers(), ssl=tls.context()) as ws:
+    async with websockets.connect(url, additional_headers=key.headers(), ssl=tls.context(), compression=None) as ws:
         await ws.send(json.dumps({"id": 1, "cmd": "subscribe", "params": {"channels": ["trade"]}}))
         async for raw in ws:
             message = json.loads(raw)
@@ -93,7 +93,7 @@ async def polymarket_trades(key: pm_us.PolymarketUSKey, markets: list[str], on_t
                             url: str = pm_us.MARKETS_WS, on_print: Print | None = None) -> None:
     """Call on_trade(market slug, contracts) for every trade in `markets` on Polymarket US. Returns
     or raises when the connection ends (the caller reconnects)."""
-    async with websockets.connect(url, additional_headers=key.signed("GET", pm_us.MARKETS_PATH), ssl=tls.context()) as ws:
+    async with websockets.connect(url, additional_headers=key.signed("GET", pm_us.MARKETS_PATH), ssl=tls.context(), compression=None) as ws:
         for start in range(0, len(markets), POLYMARKET_BATCH):
             await ws.send(json.dumps({"subscribe": {
                 "requestId": f"trades-{start // POLYMARKET_BATCH}", "subscriptionType": "SUBSCRIPTION_TYPE_TRADE",

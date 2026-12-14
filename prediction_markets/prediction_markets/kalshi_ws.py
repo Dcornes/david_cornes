@@ -91,7 +91,8 @@ async def stream(key: KalshiKey, tickers: list[str], on_quote: Callable[[str, di
     can't be trusted after a gap."""
     books: dict[str, YesBook] = {}
     last_seq: dict[int, int] = {}
-    async with websockets.connect(url, additional_headers=key.headers(), ssl=tls.context()) as ws:
+    # uncompressed: decompressing every message on the event loop was the biggest of its stalls (2026-12-14)
+    async with websockets.connect(url, additional_headers=key.headers(), ssl=tls.context(), compression=None) as ws:
         await ws.send(json.dumps({"id": 1, "cmd": "subscribe",
                                   "params": {"channels": ["orderbook_delta"], "market_tickers": tickers}}))
         async for raw in ws:

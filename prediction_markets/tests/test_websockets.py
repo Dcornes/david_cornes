@@ -134,3 +134,23 @@ def test_a_burst_of_waiting_messages_lets_everything_else_run_between_them(monke
     poly = [json.dumps({"marketData": {"marketSlug": "m", "bids": [], "offers": []}}) for _ in range(4)]
     seen = run(lambda out, turns: polymarket_us.stream(key, ["m"], lambda m, b: out.append(turns[0])), poly)
     assert len(seen) == 4 and all(b > a for a, b in zip(seen, seen[1:]))
+
+
+def test_the_price_streams_ask_for_uncompressed_messages(monkeypatch) -> None:
+    """Decompressing every message on the event loop was the server's biggest stall (2026-12-14)."""
+    import asyncio
+
+    from prediction_markets import polymarket_us, polymarket_ws
+
+    asked = []
+
+    def connect(*a, **k):
+        asked.append(k.get("compression", "default"))
+        return _Waiting([])
+
+    monkeypatch.setattr(kalshi_ws.websockets, "connect", connect)
+    key = type("Key", (), {"headers": lambda self: {}, "signed": lambda self, *a: {}})()
+    asyncio.run(kalshi_ws.stream(key, ["KX-A"], lambda t, q: None))
+    asyncio.run(polymarket_us.stream(key, ["m"], lambda m, b: None))
+    asyncio.run(polymarket_ws.stream(["t"], lambda t, q: None))
+    assert asked == [None, None, None]
