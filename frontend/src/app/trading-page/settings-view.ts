@@ -121,6 +121,9 @@ const GRID_COLUMNS: GridColumn[] = [
   { key: 'market_loss_limit', label: 'Market loss limit', unit: ' $', section: 'After fills', only: 'rest', title: "A market whose resting fills have lost this much today (to local midnight) gets no more resting orders. Off: no limit." },
 ];
 
+/** Each setting's section on this tab (the Backtest tab groups the settings it searches the same way). */
+export const SETTING_SECTIONS: Record<string, string> = Object.fromEntries(GRID_COLUMNS.map((c) => [c.key, c.section]));
+
 const FOLDED_KEY = 'settings-folded-groups';
 
 function readFolded(): string[] {

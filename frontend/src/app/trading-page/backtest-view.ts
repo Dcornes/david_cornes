@@ -1,5 +1,6 @@
 import { DatePipe, DecimalPipe } from '@angular/common';
 import { Component, computed, effect, OnDestroy, OnInit, output, signal, untracked } from '@angular/core';
+import { SETTING_SECTIONS } from './settings-view';
 
 export interface Summary {
   net: number;
@@ -62,6 +63,8 @@ export interface Job {
   running_at?: number; // when its runs began (seconds since 1970)
   /** Each group's result in brief (the list of searches). */
   groups?: Record<string, Headline>;
+  /** Its description, as written here. */
+  note?: string;
 }
 
 /** A group's result in brief: the current settings' and the suggestion's net and fills where searched. */
@@ -184,10 +187,18 @@ function storedWorkers(): number | null {
                 {{ familyName(f) }} <span class="muted">({{ recorded()[f] ?? 0 }})</span></label>
             }
           </div>
-          <div class="row">
-            <span class="label">Settings to search</span>
-            @for (k of keys(ov); track k) {
-              <label [title]="'Tries: ' + valuesText(ov.space[k])"><input type="checkbox" [checked]="searched().has(k)" (change)="toggle(searched, k)" /> {{ settingName(k) }}</label>
+          <div class="sections">
+            <span class="label">Settings to search <span class="muted small">(the rest stay as you have them)</span></span>
+            @for (sec of sections(ov); track sec.name) {
+              @let on = sectionOn(sec.keys);
+              <div class="row section">
+                <label class="section-box" [title]="'Search every ' + sec.name + ' setting, or none of them'">
+                  <input type="checkbox" [checked]="on === 'all'" [indeterminate]="on === 'some'" (change)="setSection(sec.keys, $any($event.target).checked)" />
+                  <strong>{{ sec.name }}</strong></label>
+                @for (k of sec.keys; track k) {
+                  <label [title]="'Tries: ' + valuesText(ov.space[k])"><input type="checkbox" [checked]="searched().has(k)" (change)="toggle(searched, k)" /> {{ settingName(k) }}</label>
+                }
+              </div>
             }
           </div>
           <div class="row">
@@ -215,6 +226,8 @@ function storedWorkers(): number | null {
             <label title="A resting order's placing reaching Polymarket">Place ms <input type="number" min="0" max="10000" [value]="delays().place" (change)="setDelay('place', $any($event.target).value)" /></label>
             <label title="A cancel reaching Polymarket (the order can fill until then)">Cancel ms <input type="number" min="0" max="10000" [value]="delays().cancel" (change)="setDelay('cancel', $any($event.target).value)" /></label>
             <label title="A fill seen and its hedge reaching Kalshi">Hedge ms <input type="number" min="0" max="10000" [value]="delays().hedge" (change)="setDelay('hedge', $any($event.target).value)" /></label>
+            <label class="note-box">Description <input type="text" class="new-note" maxlength="300" placeholder="optional: what this search is for"
+              [value]="note()" (input)="note.set($any($event.target).value)" /></label>
             <button type="button" class="start" [disabled]="busy() || !families().size" (click)="start()"
                     [title]="'Starts once its workers are free (' + freeWorkers() + ' of ' + cap() + ' free now); until then it waits its turn'">
               {{ startLabel() }}</button>
@@ -227,7 +240,7 @@ function storedWorkers(): number | null {
             <h3 id="bt-runs">Searches run</h3>
             <table class="sheet runs-table">
               <thead>
-                <tr><th scope="col">Started</th><th scope="col">Groups</th><th scope="col" title="Settings tried a group, besides yours">Tried</th>
+                <tr><th scope="col">Started</th><th scope="col">Description</th><th scope="col">Groups</th><th scope="col" title="Settings tried a group, besides yours">Tried</th>
                   <th scope="col">Workers</th><th scope="col">Took</th><th scope="col">State</th>
                   <th scope="col" title="Net $ where searched: your settings → the suggestion (its fills)">Results</th><th scope="col"></th></tr>
               </thead>
@@ -235,6 +248,15 @@ function storedWorkers(): number | null {
                 @for (j of ov.jobs; track j.id) {
                   <tr [class.on]="isShown(j.id)">
                     <td>{{ j.started * 1000 | date: 'MMM d, h:mm a' }}</td>
+                    <td class="note">
+                      @if (editing() === j.id) {
+                        <input type="text" class="edit-note" maxlength="300" [value]="j.note ?? ''" [attr.aria-label]="'Description of the search of ' + (j.started * 1000 | date: 'MMM d, h:mm a')"
+                          (keydown.enter)="saveNote(j, $any($event.target).value)" (keydown.escape)="editing.set(null)" (blur)="saveNote(j, $any($event.target).value)" />
+                      } @else {
+                        <span>{{ j.note }}</span>
+                        <button type="button" class="link describe" [title]="j.note ? 'Change the description' : 'Describe this search'" (click)="editNote(j.id)">{{ j.note ? 'Edit' : 'Add' }}</button>
+                      }
+                    </td>
                     <td>{{ groupsOf(j) }}</td>
                     <td>{{ j.params.count }}</td>
                     <td>{{ j.params.workers ?? ov.max_workers }}</td>
@@ -303,7 +325,7 @@ function storedWorkers(): number | null {
               <label>Search
                 <select [attr.aria-label]="familyName(r.family) + ': the search shown'" (change)="pick(r.family, $any($event.target).value)">
                   @for (o of r.options; track o.id) {
-                    <option [value]="o.id" [selected]="o.id === r.id">{{ o.started * 1000 | date: 'MMM d, h:mm a' }} · {{ o.params.count }} tried</option>
+                    <option [value]="o.id" [selected]="o.id === r.id">{{ o.started * 1000 | date: 'MMM d, h:mm a' }} · {{ o.note || o.params.count + ' tried' }}</option>
                   }
                 </select>
               </label>
@@ -446,7 +468,14 @@ function storedWorkers(): number | null {
     .runs-table tr.on td { font-weight: 600; }
     .runs-table .heads .head { display: inline-block; margin-right: 0.8rem; white-space: nowrap; }
     .runs-table .actions { white-space: nowrap; }
+    .runs-table .note { min-width: 10rem; max-width: 22rem; }
+    .runs-table .note span { margin-right: 0.4rem; }
+    .runs-table .note input { width: 100%; }
+    .note-box input { width: 18rem; }
+    .link { background: none; border: none; padding: 0; color: var(--accent, #3b82f6); cursor: pointer; text-decoration: underline; font-size: 0.85em; }
     .runs-table .actions button { margin-right: 0.3rem; }
+    .sections .section { margin: 0.15rem 0 0.15rem 0.6rem; }
+    .sections .section-box { min-width: 11rem; }
     .card-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.4rem 1rem; }
     .card-head h3 { margin: 0; }
     .verdict { margin: 0.3rem 0; padding: 0.3rem 0.5rem; border-left: 3px solid #d4a017; background: color-mix(in srgb, #d4a017 10%, transparent); max-width: 70rem; }
@@ -493,6 +522,10 @@ export class BacktestView implements OnInit, OnDestroy {
   protected readonly workers = signal<number | null>(storedWorkers());
   protected readonly fillModel = signal('trades');
   protected readonly skipInProgress = signal(true);
+  /** The description for the next search started. */
+  protected readonly note = signal('');
+  /** The search whose description is being written in the table. */
+  protected readonly editing = signal<string | null>(null);
   /** Recordings still being recorded, of the groups picked. */
   protected readonly inProgress = computed(() => (this.overview()?.recordings ?? [])
     .filter((r) => r.in_progress && this.families().has(r.kind === 'btc' ? 'btc' : familyOf(r.kalshi_id) ?? '')).length);
@@ -636,6 +669,7 @@ export class BacktestView implements OnInit, OnDestroy {
         body: JSON.stringify({ families: [...this.families()], keys: [...this.searched()], count: this.count(), fill_model: this.fillModel(),
           workers: this.workers() == null ? null : Math.min(this.workers()!, this.overview()?.max_workers ?? this.workers()!),
           skip_in_progress: this.skipInProgress(),
+          note: this.note().trim(),
           delays: { place: d.place / 1000, cancel: d.cancel / 1000, hedge: d.hedge / 1000 } }),
       });
       const body = await response.json().catch(() => ({}));
@@ -643,10 +677,34 @@ export class BacktestView implements OnInit, OnDestroy {
         this.error.set(typeof body.detail === 'string' ? body.detail : `Not started (HTTP ${response.status})`);
         return;
       }
+      this.note.set('');
       await this.load();
     } finally {
       this.busy.set(false);
     }
+  }
+
+  protected editNote(id: string): void {
+    this.editing.set(id);
+    setTimeout(() => (document.querySelector('app-backtest-view .edit-note') as HTMLInputElement | null)?.focus());
+  }
+
+  /** Keep a search's description (empty: none). */
+  protected async saveNote(j: Job, value: string): Promise<void> {
+    if (this.editing() !== j.id) {
+      return; // already saved (Enter, then the blur that follows)
+    }
+    this.editing.set(null);
+    if (value.trim() === (j.note ?? '')) {
+      return;
+    }
+    const response = await fetch(`/api/predictions/trading/backtest/${encodeURIComponent(j.id)}/note`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ note: value }),
+    }).catch(() => null);
+    if (!response?.ok) {
+      this.error.set("Couldn't keep the description");
+    }
+    await this.load();
   }
 
   /** A finished search's results on every card of its groups. */
@@ -771,6 +829,39 @@ export class BacktestView implements OnInit, OnDestroy {
 
   protected keys(ov: Overview): string[] {
     return Object.keys(ov.space);
+  }
+
+  /** The settings searched, in the Settings tab's sections and order. */
+  protected sections(ov: Overview): { name: string; keys: string[] }[] {
+    const out: { name: string; keys: string[] }[] = [];
+    for (const k of this.keys(ov)) {
+      const name = SETTING_SECTIONS[k] ?? 'Other';
+      let sec = out.find((x) => x.name === name);
+      if (!sec) {
+        sec = { name, keys: [] };
+        out.push(sec);
+      }
+      sec.keys.push(k);
+    }
+    const order = [...new Set(Object.values(SETTING_SECTIONS))];
+    return out.sort((a, b) => (order.indexOf(a.name) + 1 || 99) - (order.indexOf(b.name) + 1 || 99));
+  }
+
+  protected sectionOn(keys: string[]): 'all' | 'some' | 'none' {
+    const n = keys.filter((k) => this.searched().has(k)).length;
+    return n === keys.length ? 'all' : n ? 'some' : 'none';
+  }
+
+  protected setSection(keys: string[], on: boolean): void {
+    const next = new Set(this.searched());
+    for (const k of keys) {
+      if (on) {
+        next.add(k);
+      } else {
+        next.delete(k);
+      }
+    }
+    this.searched.set(next);
   }
 
   /** What each row of a group's table is (its tooltip, and the guide above the tables). */

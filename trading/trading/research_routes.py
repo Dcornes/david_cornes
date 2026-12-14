@@ -446,6 +446,7 @@ class BacktestRequest(BaseModel):
     delays: dict[str, float] | None = None  # {place, cancel, hedge} seconds; None: measured, else defaults
     workers: int | None = None  # processes to run it on (backtest_job.workers); None: the most
     skip_in_progress: bool = True  # leave out games still being recorded, and Bitcoin markets not closed yet
+    note: str = ""  # a description, shown in the list of searches
 
 
 @router.get("/trading/backtest")
@@ -477,10 +478,10 @@ async def start_backtest(request: BacktestRequest) -> dict:
         raise HTTPException(422, "each order time must be 0 to 10 seconds")
     if request.workers is not None and not 1 <= request.workers <= backtest_job.workers():
         raise HTTPException(422, f"the workers must be 1 to {backtest_job.workers()}")
-    params = request.model_dump() | {"delays": {k: float(delays[k]) for k in ("place", "cancel", "hedge") if k in delays},
+    params = request.model_dump(exclude={"note"}) | {"delays": {k: float(delays[k]) for k in ("place", "cancel", "hedge") if k in delays},
                                      "count": max(1, min(request.count, 500))}
     trader = bc.broadcaster
-    body = await asyncio.to_thread(backtest_job.start, params, trader.options, trader.auto.settings.quantity)
+    body = await asyncio.to_thread(backtest_job.start, params, trader.options, trader.auto.settings.quantity, request.note)
     keep_pumping()
     return body
 
@@ -507,6 +508,19 @@ async def backtest_result(job_id: str) -> dict:
         return await asyncio.to_thread(backtest_job.read, job_id)
     except (KeyError, ValueError) as error:
         raise HTTPException(404, "No search with that id") from error
+
+
+class Note(BaseModel):
+    note: str
+
+
+@router.post("/trading/backtest/{job_id}/note")
+async def backtest_note(job_id: str, request: Note) -> dict:
+    """Describe a search (empty: none), shown in the list of searches."""
+    try:
+        return {"note": await asyncio.to_thread(backtest_job.set_note, job_id, request.note)}
+    except (KeyError, ValueError):
+        raise HTTPException(404, "No such search") from None
 
 
 class TotalWorkers(BaseModel):

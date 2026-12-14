@@ -319,3 +319,21 @@ def test_a_search_file_is_written_again_while_windows_refuses_the_swap(tmp_path,
     refused.clear()
     with pytest.raises(PermissionError):
         backtest_job.write(path, {"done": 6}, tries=2)
+
+
+def test_a_search_can_be_described_and_the_description_goes_with_it(tmp_path, monkeypatch) -> None:
+    from trading import auto_trader, backtest_job
+    monkeypatch.setattr(backtest_job, "JOBS_DIR", tmp_path)
+    monkeypatch.setattr(backtest_job, "_running", {})
+    monkeypatch.setattr(backtest_job, "alive", lambda job_id: False)
+    monkeypatch.setattr(backtest_job, "launch", lambda body: backtest_job.write(backtest_job.path_of(body["id"]), body | {"state": "done"}))
+    job = backtest_job.start({"families": ["btc"], "workers": 1}, auto_trader.Options(), 3, note="  Bitcoin,\n edge only ")
+    assert job["note"] == "Bitcoin, edge only"
+    assert backtest_job.jobs()[0]["note"] == "Bitcoin, edge only"
+    assert backtest_job.set_note(job["id"], "x" * 400) == "x" * backtest_job.NOTE_LENGTH
+    assert backtest_job.set_note(job["id"], "") == "" and backtest_job.jobs()[0]["note"] == ""
+    with pytest.raises(KeyError):
+        backtest_job.set_note("20990101-000000-abcdef", "none such")
+    backtest_job.set_note(job["id"], "kept till removed")
+    backtest_job.remove(job["id"])
+    assert list(tmp_path.iterdir()) == []

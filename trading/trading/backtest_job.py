@@ -52,7 +52,7 @@ ACTIVE = ("starting", "loading", "running")
 _pump_lock = threading.Lock()
 
 
-def start(params: dict, options, quantity: int) -> dict:
+def start(params: dict, options, quantity: int, note: str = "") -> dict:
     """Ask for a search: `params` {recordings (ids, or None: all), families (or None), keys, count,
     fill_model, delays {place, cancel, hedge}, workers}, with the settings and quantity as they are now.
     It starts at once if its workers are free; else it's queued (state "queued") and pump starts it once
@@ -63,8 +63,10 @@ def start(params: dict, options, quantity: int) -> dict:
     body = {"id": job_id, "state": "queued", "params": params, "options": dataclasses.asdict(options), "quantity": quantity,
             "queued_at": now, "started": now, "done": 0, "total": None}
     write(path_of(job_id), body)
+    if note:
+        set_note(job_id, note)
     pump()
-    return read(job_id)
+    return read(job_id) | {"note": note_of(job_id)}
 
 
 def limit_path() -> Path:
@@ -91,6 +93,31 @@ def set_total_workers(total: int) -> int:
 def need_of(body: dict) -> int:
     """The workers a search takes: its own number, or the most, never more than the total allowed."""
     return min(workers((body.get("params") or {}).get("workers")), total_workers())
+
+
+NOTE_LENGTH = 300
+
+
+def note_of(job_id: str) -> str:
+    """A search's description, as written on the Backtest tab ("" if none). Its own file: the search
+    rewrites its .json as it runs, which would lose one kept there."""
+    try:
+        return path_of(job_id).with_suffix(".note").read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+
+def set_note(job_id: str, note: str) -> str:
+    """Describe a search (empty: no description). KeyError if there's no such search."""
+    if not path_of(job_id).exists():
+        raise KeyError(job_id)
+    note = " ".join(note.split())[:NOTE_LENGTH]
+    path = path_of(job_id).with_suffix(".note")
+    if note:
+        path.write_text(note, encoding="utf-8")
+    else:
+        path.unlink(missing_ok=True)
+    return note
 
 
 def used_workers() -> int:
@@ -203,6 +230,7 @@ def jobs() -> list[dict]:
             continue
         brief = {k: body.get(k) for k in ("id", "state", "started", "finished", "done", "total", "params", "error", "running_at", "queued_at")}
         brief["groups"] = {family: headline(r) for family, r in (body.get("results") or {}).items()}
+        brief["note"] = note_of(path.stem)
         found.append(brief)
     return found
 
@@ -215,7 +243,7 @@ def remove(job_id: str) -> None:
         raise KeyError(job_id)
     if read(job_id).get("state") in ACTIVE + ("queued",):
         raise ValueError("It's still running or queued: stop it first")
-    for suffix in (".json", ".beat", ".pid", ".units", ".tmp"):
+    for suffix in (".json", ".beat", ".pid", ".units", ".tmp", ".note"):
         path.with_suffix(suffix).unlink(missing_ok=True)
     _running.pop(job_id, None)
 

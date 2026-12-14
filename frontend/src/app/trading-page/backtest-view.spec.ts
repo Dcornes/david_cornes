@@ -67,13 +67,13 @@ describe('BacktestView', () => {
     const fetchMock = serve();
     const fixture = await render();
     const el = fixture.nativeElement as HTMLElement;
-    const boxes = [...el.querySelectorAll<HTMLInputElement>('.setup .row:first-of-type input[type=checkbox]')].map((b) => b.checked);
+    const boxes = [...el.querySelector('.setup .row')!.querySelectorAll<HTMLInputElement>('input[type=checkbox]')].map((b) => b.checked);
     expect(boxes).toEqual([true, false, true]); // football and Bitcoin recorded, basketball not
     (el.querySelector('.start') as HTMLButtonElement).click();
     await fixture.whenStable();
     const post = fetchMock.mock.calls.find(([, init]) => init?.method === 'POST')!;
     expect(JSON.parse(post[1]!.body as string)).toEqual({ families: ['football', 'btc'], keys: ['rest_edge_cents', 'fast_move_cents'], count: 60,
-      fill_model: 'trades', delays: { place: 0.15, cancel: 0.11, hedge: 0.3 }, workers: null, skip_in_progress: true }); // null: the most
+      fill_model: 'trades', delays: { place: 0.15, cancel: 0.11, hedge: 0.3 }, workers: null, skip_in_progress: true, note: '' }); // null: the most
   });
 
   it('runs a search on the workers picked, and remembers them', async () => {
@@ -208,5 +208,55 @@ describe('BacktestView', () => {
     await fixture.whenStable();
     const call = fetchMock.mock.calls.find(([url]) => (url as string).endsWith('/backtest/workers'));
     expect(JSON.parse(call![1]!.body as string)).toEqual({ total: 4 });
+  });
+
+  it('groups the settings searched by the Settings tab\'s sections, a box each to search them all or none', async () => {
+    const wide = { ...overview, space: { rest_edge_cents: [1, 2], worst_hedge_cents: [0, 1], fast_move_cents: [null, 3] } };
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => Promise.resolve({ ok: true, status: 200,
+      json: () => Promise.resolve(init?.method === 'POST' ? { ...job, id: 'j2', state: 'running' } : url.endsWith('/backtest') ? wide : job) }));
+    vi.stubGlobal('fetch', fetchMock);
+    const fixture = await render();
+    const el = fixture.nativeElement as HTMLElement;
+    const sections = [...el.querySelectorAll('.sections .section')];
+    expect(sections.map((x) => x.querySelector('.section-box')!.textContent!.trim())).toEqual(['Resting orders', 'Skip risky prices']);
+    const box = (i: number) => sections[i].querySelector('.section-box input') as HTMLInputElement;
+    expect(box(0).checked).toBe(true);
+    box(1).checked = false;
+    box(1).dispatchEvent(new Event('change')); // Skip risky prices: none of them
+    fixture.detectChanges();
+    expect(box(1).checked).toBe(false);
+    (sections[0].querySelectorAll('label')[1].querySelector('input') as HTMLInputElement).click(); // one Resting orders setting off
+    fixture.detectChanges();
+    expect(box(0).indeterminate).toBe(true);
+    (el.querySelector('.start') as HTMLButtonElement).click();
+    await fixture.whenStable();
+    const sent = fetchMock.mock.calls.find(([, init]) => init?.method === 'POST');
+    expect(JSON.parse(sent![1]!.body as string).keys).toEqual(['worst_hedge_cents']);
+  });
+
+  it('describes a search: when started, and in the table after', async () => {
+    const described = { ...job, note: 'Football, edge only' };
+    const fetchMock = vi.fn((url: string, _init?: RequestInit) => Promise.resolve({ ok: true, status: 200,
+      json: () => Promise.resolve(url.endsWith('/note') ? { note: 'New' } : url.endsWith('/backtest') ? { ...overview, jobs: [described] } : described) }));
+    vi.stubGlobal('fetch', fetchMock);
+    const fixture = await render();
+    const el = fixture.nativeElement as HTMLElement;
+    expect(el.querySelector('.runs-table .note span')!.textContent).toBe('Football, edge only');
+    expect((el.querySelector('.family select option') as HTMLOptionElement).textContent).toContain('Football, edge only');
+    (el.querySelector('.runs-table .describe') as HTMLButtonElement).click();
+    fixture.detectChanges();
+    const input = el.querySelector('.runs-table .edit-note') as HTMLInputElement;
+    input.value = 'New';
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+    await fixture.whenStable();
+    const call = fetchMock.mock.calls.find(([url]) => url.endsWith('/backtest/j1/note'));
+    expect(JSON.parse(call![1]!.body as string)).toEqual({ note: 'New' });
+    const box = el.querySelector('.new-note') as HTMLInputElement;
+    box.value = 'Bitcoin, wider hedge';
+    box.dispatchEvent(new Event('input'));
+    (el.querySelector('.start') as HTMLButtonElement).click();
+    await fixture.whenStable();
+    const sent = fetchMock.mock.calls.find(([, init]) => init?.method === 'POST' && !(init.body as string).includes('"note":"New"'));
+    expect(JSON.parse(sent![1]!.body as string).note).toBe('Bitcoin, wider hedge');
   });
 });
