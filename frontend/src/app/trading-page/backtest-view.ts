@@ -441,81 +441,97 @@ function storedWorkers(): number | null {
             @if (r.result; as res) {
             <p class="muted small">{{ res.units }} recorded ({{ res.train_units }} searched on, {{ res.test_units }} held back) · {{ res.trade_prints }} Polymarket trades recorded
               @if (res.dropped_early) { · {{ res.dropped_early }} settings dropped early (worse half after each third) }</p>
-            @let v = verdict(res);
-            <p class="verdict" [class.good]="v.good">{{ v.text }}</p>
-            <table class="sheet headline">
-              <thead>
-                <tr><th scope="col" class="name"></th><th scope="col" title="After fees, where searched (the older recordings)">Net $</th><th scope="col">Fills</th><th scope="col">Contracts</th>
-                  <th scope="col" title="Contracts the hedge couldn't cover: the risk">Left unhedged</th><th scope="col">Fees $</th><th scope="col">Worst drawdown $</th>
-                  <th scope="col" title="Net $ on the newest recordings, held back: the fairer test">Held back net $</th></tr>
-              </thead>
-              <tbody>
-                @for (row of headlineRows(res); track row.name) {
-                  <tr [class.best]="row.best">
-                    <th scope="row" class="name">{{ row.name }}</th>
-                    <td [class]="tone(row.t.train.net)">{{ row.t.train.net | number: '1.2-2' }}</td><td>{{ row.t.train.fills }}</td><td>{{ row.t.train.contracts | number: '1.0-0' }}</td>
-                    <td>{{ row.t.train.unhedged | number: '1.0-0' }}</td><td>{{ row.t.train.fees | number: '1.2-2' }}</td><td>{{ row.t.train.max_drawdown | number: '1.2-2' }}</td>
-                    <td [class]="tone(row.t.test?.net)">{{ row.t.test ? (row.t.test.net | number: '1.2-2') : '–' }}</td>
-                  </tr>
-                }
-              </tbody>
-            </table>
             @let changes = changed(res.best.values);
-            @if (changes.length) {
-              <p><strong>Suggested for {{ familyName(r.family) }}:</strong>
-                @for (c of changes; track c.key) { <span class="pill">{{ settingName(c.key) }} {{ shown(c.value) }}</span> }
-              </p>
+            @let plan = planOf(r.family, res);
+            <table class="sheet results">
+              <caption>Results by market</caption>
+              <thead>
+                <tr><th scope="col">Market</th><th scope="col">Settings</th>
+                  <th scope="col" title="After fees, where searched (the older recordings)">Net $</th><th scope="col">Fills</th><th scope="col">Contracts</th>
+                  <th scope="col" title="Contracts the hedge couldn't cover: the risk">Left unhedged</th><th scope="col">Fees $</th><th scope="col">Worst drawdown $</th>
+                  <th scope="col" title="Net $ on the newest recordings, held back: the fairer test">Held back net $</th>
+                  <th scope="col" title="Recordings searched on and held back">Recordings</th></tr>
+              </thead>
+              @for (m of resultRows(r.family, res); track m.id) {
+                <tbody [class.market]="true" [attr.data-market]="m.id">
+                  @for (row of m.rows; track row.name; let first = $first) {
+                    <tr [class.best]="row.best">
+                      @if (first) { <th scope="rowgroup" class="market-name" [attr.rowspan]="m.rows.length">{{ m.name }}</th> }
+                      <th scope="row" class="name">{{ row.name }}</th>
+                      @if (row.t; as t) {
+                        <td [class]="tone(t.train.net)">{{ t.train.net | number: '1.2-2' }}</td><td>{{ t.train.fills }}</td><td>{{ t.train.contracts | number: '1.0-0' }}</td>
+                        <td>{{ t.train.unhedged | number: '1.0-0' }}</td><td>{{ t.train.fees | number: '1.2-2' }}</td><td>{{ t.train.max_drawdown | number: '1.2-2' }}</td>
+                        <td [class]="tone(t.test?.net)">{{ t.test ? (t.test.net | number: '1.2-2') : '–' }}</td>
+                      } @else { <td colspan="7" class="muted">not tried on its own</td> }
+                      @if (first) { <td class="muted" [attr.rowspan]="m.rows.length">{{ m.recordings }}</td> }
+                    </tr>
+                  }
+                </tbody>
+              }
+            </table>
+            <ul class="verdicts">
+              @for (m of resultRows(r.family, res); track m.id) {
+                <li class="verdict" [class.good]="m.verdict.good" [attr.data-market]="m.id"><strong>{{ m.name }}:</strong> {{ m.verdict.text }}</li>
+              }
+            </ul>
+            @if (plan.rows.length) {
+              <table class="sheet plan">
+                <caption>Suggested changes: what each market would be set to</caption>
+                <thead>
+                  <tr><th scope="col">Setting</th>
+                    @for (c of plan.columns; track c.id) { <th scope="col" [attr.data-market]="c.id">{{ c.name }}</th> }
+                  </tr>
+                </thead>
+                <tbody>
+                  @for (row of plan.rows; track row.key) {
+                    <tr>
+                      <th scope="row">{{ settingName(row.key) }}</th>
+                      @for (cell of row.cells; track $index) {
+                        <td [class.inherited]="cell.from === 'group'" [class.own]="cell.from === 'own'" [title]="cell.title">
+                          {{ cell.from ? shown(cell.value) : '–' }}</td>
+                      }
+                    </tr>
+                  }
+                </tbody>
+                <tfoot>
+                  <tr><th scope="row">Apply</th>
+                    @for (c of plan.columns; track c.id) {
+                      <td>
+                        @if (c.sub === null) {
+                          @if (changes.length) {
+                            <button type="button" class="apply-group" (click)="applyGroup(r.family, res.best.values)"
+                                    [title]="'Puts these on ' + plan.groupName + ' (every ' + familyName(r.family) + ' market without its own value), unsaved'">Apply to {{ plan.groupName }}</button>
+                          }
+                        } @else if (c.count) {
+                          <button type="button" class="apply-sub" (click)="applySub(c.sub, c.values)"
+                                  [title]="'Puts this column on ' + c.name + ' alone on the settings tab, unsaved; the other markets as they are'">Apply to {{ c.name }} only</button>
+                        }
+                      </td>
+                    }
+                  </tr>
+                  <tr><th scope="row">Check</th>
+                    @for (c of plan.columns; track c.id) {
+                      <td>
+                        @if (c.sub === null) {
+                          <button type="button" class="robust" [disabled]="busy()" [title]="checkHelp"
+                                  (click)="startCheck({ family: r.family, sub: null, values: res.best.values, source: r.id })">Robustness check</button>
+                        } @else if (c.own) {
+                          <button type="button" class="robust-sub" [disabled]="busy()" [title]="checkHelp"
+                                  (click)="startCheck({ family: r.family, sub: c.sub, values: c.ownValues, source: r.id })">Robustness check</button>
+                        }
+                      </td>
+                    }
+                  </tr>
+                </tfoot>
+              </table>
+              <p class="muted small"><span class="key own">Bold</span>: the market's own suggestion. <span class="key inherited">Italic</span>: {{ plan.groupName }}'s, which it takes unless it has its own. –: unchanged.</p>
+              <button type="button" class="apply" (click)="applyFamily(r.family, res)">Apply the whole table</button>
+              <span class="muted small">Puts every column on the settings tab, unsaved, to look over and Submit.</span>
             } @else {
               <p class="muted">Nothing tried beat the current settings on the units held back, among those with {{ res.min_fills }} or more fills where searched (fewer is too little to go on, and trading nothing would otherwise win whenever trading loses).</p>
+              <button type="button" class="robust" [disabled]="busy()" (click)="startCheck({ family: r.family, sub: null, values: res.best.values, source: r.id })"
+                      [title]="checkHelp">Robustness check of your settings</button>
             }
-            @for (l of leagues(res); track l.id) {
-              @let own = l.r.own && l.r.best ? changed(l.r.best.values) : [];
-              <section class="sub league" [attr.aria-label]="subName(l.id) + ' results'">
-                <h4>{{ subName(l.id) }}
-                  @if (l.r.units != null && l.r.train_units != null) { <span class="muted small">{{ l.r.units }} recorded ({{ l.r.train_units }} searched on, {{ l.r.test_units }} held back)</span> }
-                  @else if (l.r.units != null) { <span class="muted small">{{ l.r.units }} recorded</span> }
-                </h4>
-                @let sv = subVerdict(r.family, res, l.r);
-                <p class="verdict" [class.good]="sv.good">{{ sv.text }}</p>
-                @if (l.r.current && l.r.best) {
-                  <table class="sheet headline">
-                    <thead>
-                      <tr><th scope="col" class="name"></th><th scope="col">Net $</th><th scope="col">Fills</th><th scope="col">Contracts</th>
-                        <th scope="col">Left unhedged</th><th scope="col">Fees $</th><th scope="col">Worst drawdown $</th><th scope="col">Held back net $</th></tr>
-                    </thead>
-                    <tbody>
-                      @for (row of subRows(l.r); track row.name) {
-                        <tr [class.best]="row.best">
-                          <th scope="row" class="name">{{ row.name }}</th>
-                          <td [class]="tone(row.t.train.net)">{{ row.t.train.net | number: '1.2-2' }}</td><td>{{ row.t.train.fills }}</td><td>{{ row.t.train.contracts | number: '1.0-0' }}</td>
-                          <td>{{ row.t.train.unhedged | number: '1.0-0' }}</td><td>{{ row.t.train.fees | number: '1.2-2' }}</td><td>{{ row.t.train.max_drawdown | number: '1.2-2' }}</td>
-                          <td [class]="tone(row.t.test?.net)">{{ row.t.test ? (row.t.test.net | number: '1.2-2') : '–' }}</td>
-                        </tr>
-                      }
-                    </tbody>
-                  </table>
-                }
-                <p>
-                  @for (c of own; track c.key) { <span class="pill">{{ settingName(c.key) }} {{ shown(c.value) }}</span> }
-                  @if (own.length) {
-                    <button type="button" class="apply-sub" (click)="applySub(l.id, l.r.best!.values)"
-                            [title]="'Puts these on ' + subName(l.id) + ' alone on the settings tab, unsaved'">Apply to {{ subName(l.id) }}</button>
-                    <button type="button" class="robust-sub" [disabled]="busy()" [title]="checkHelp"
-                            (click)="startCheck({ family: r.family, sub: l.id, values: l.r.best!.values, source: r.id })">Robustness check on {{ subName(l.id) }}</button>
-                  } @else if (changes.length && l.r.best) {
-                    <button type="button" class="apply-sub" (click)="applySub(l.id, res.best.values)"
-                            [title]="groupToSubTitle(r.family, l.id)">
-                      Apply {{ familyName(r.family) }}'s to {{ subName(l.id) }} only</button>
-                  }
-                </p>
-              </section>
-            }
-            @if (changes.length || ownLeagues(res).length) {
-              <button type="button" class="apply" (click)="applyFamily(r.family, res)">Apply to the settings tab</button>
-              <span class="muted small">Puts these on the settings tab, unsaved, to look over and Submit.</span>
-            }
-            <button type="button" class="robust" [disabled]="busy()" (click)="startCheck({ family: r.family, sub: null, values: res.best.values, source: r.id })"
-                    [title]="checkHelp">{{ changes.length ? 'Robustness check of the suggestion' : 'Robustness check of your settings' }}</button>
             <details class="more">
               <summary>Details: searched on and held back, with the score</summary>
               <table class="sheet compare">
@@ -593,6 +609,19 @@ function storedWorkers(): number | null {
     .verdict { margin: 0.3rem 0; padding: 0.3rem 0.5rem; border-left: 3px solid #d4a017; background: color-mix(in srgb, #d4a017 10%, transparent); max-width: 70rem; }
     .verdict.good { border-left-color: #00a36c; background: color-mix(in srgb, #00a36c 10%, transparent); }
     .headline { width: auto; margin: 0.3rem 0; }
+    table.sheet.results, table.sheet.plan { width: auto; margin: 0.4rem 0; }
+    table.sheet.results th[scope=row], table.sheet.results .market-name, table.sheet.plan th[scope=row] { text-align: left; }
+    table.sheet.plan th[scope=col] { padding: 0 0.8rem; }
+    .results caption, .plan caption { text-align: left; font-weight: 600; padding-bottom: 0.2rem; }
+    .results tbody.market { border-top: 2px solid var(--line, var(--border)); }
+    .results .market-name { vertical-align: top; white-space: nowrap; }
+    .results tr.best th.name, .results tr.best td { font-weight: 700; }
+    .verdicts { list-style: none; padding: 0; margin: 0.3rem 0; display: grid; gap: 0.25rem; }
+    table.sheet.plan td { text-align: center; padding: 0 0.8rem; }
+    .plan td.own, .key.own { font-weight: 700; }
+    .plan td.inherited, .key.inherited { font-style: italic; color: var(--muted, #888); }
+    .plan tfoot td { padding-top: 0.3rem; }
+    .plan tfoot button { font-size: 0.8rem; white-space: nowrap; }
     .headline tr.best th, .headline tr.best td { font-weight: 700; }
     .more { margin: 0.4rem 0; }
     .sub { margin: 0.5rem 0 0.5rem 1rem; padding: 0.4rem 0.7rem; border: 1px solid var(--line, var(--border)); border-radius: 6px; }
@@ -1114,6 +1143,76 @@ export class BacktestView implements OnInit, OnDestroy {
 
   protected ownLeagues(r: FamilyResult): string[] {
     return Object.entries(r.leagues).filter(([, l]) => l.own).map(([id]) => id);
+  }
+
+  /** A card's results table: per market (the group, then each sub group), your settings and the suggestion. */
+  protected resultRows(family: string, res: FamilyResult): {
+    id: string; name: string; recordings: string; verdict: { text: string; good: boolean };
+    rows: { name: string; t: Tried | null; best: boolean }[];
+  }[] {
+    const recorded = (u?: number, a?: number, b?: number) =>
+      u == null ? '' : a != null ? `${u} (${a} searched, ${b} held back)` : String(u);
+    const out = [{
+      id: family, name: this.groupName(family), recordings: recorded(res.units, res.train_units, res.test_units),
+      verdict: verdictOf(res), rows: this.headlineRows(res) as { name: string; t: Tried | null; best: boolean }[],
+    }];
+    for (const { id, r: l } of this.leagues(res)) {
+      out.push({
+        id, name: this.subName(id), recordings: recorded(l.units, l.train_units, l.test_units),
+        verdict: this.subVerdict(family, res, l),
+        rows: l.current ? this.subRows(l) : [{ name: 'Your settings', t: null, best: false }],
+      });
+    }
+    return out;
+  }
+
+  /** "All BTC", "All Football": the group as a whole, every market in it. */
+  protected groupName(family: string): string {
+    return `All ${this.familyName(family)}`;
+  }
+
+  /**
+   * The suggested changes as a table: a column per market (the group, then each sub group) and a row per
+   * setting changed, each cell what that market would be set to by "Apply the whole table": a sub group's
+   * own suggestion where it has one, else the group's (which it takes), else unchanged.
+   */
+  protected planOf(family: string, res: FamilyResult): {
+    groupName: string;
+    columns: { id: string; name: string; sub: string | null; own: boolean; count: number;
+      values: Record<string, number | null>; ownValues: Record<string, number | null> }[];
+    rows: { key: string; cells: { value: number | null; from: 'own' | 'group' | null; title: string }[] }[];
+  } {
+    const groupName = this.groupName(family);
+    const group = res.best.values;
+    const subs = this.leagues(res).map(({ id, r: l }) => ({ id, own: !!(l.own && l.best), ownValues: l.own && l.best ? l.best.values : {} }));
+    const keys = [...new Set([...Object.keys(group), ...subs.flatMap((x) => Object.keys(x.ownValues))])];
+    const columns = [
+      { id: family, name: groupName, sub: null as string | null, own: true, count: Object.keys(group).length, values: { ...group }, ownValues: { ...group } },
+      ...subs.map((x) => {
+        const values = { ...group, ...x.ownValues };
+        return { id: x.id, name: this.subName(x.id), sub: x.id as string | null, own: x.own, count: Object.keys(values).length, values, ownValues: x.ownValues };
+      }),
+    ];
+    const rows = keys.map((key) => ({
+      key,
+      cells: columns.map((c, i) => {
+        if (i > 0 && key in subs[i - 1].ownValues) {
+          return { value: subs[i - 1].ownValues[key], from: 'own' as const, title: `${c.name}'s own suggestion` };
+        }
+        if (key in group) {
+          return i === 0
+            ? { value: group[key], from: 'own' as const, title: `${groupName}'s suggestion` }
+            : { value: group[key], from: 'group' as const, title: `From ${groupName}'s suggestion` };
+        }
+        return { value: null, from: null, title: 'Unchanged' };
+      }),
+    }));
+    return { groupName, columns, rows };
+  }
+
+  /** Only the group's own suggestion, its sub groups as they are (they take it unless they have their own). */
+  protected applyGroup(family: string, values: Record<string, number | null>): void {
+    this.apply.emit({ [family]: { ...values } });
   }
 
   protected applyFamily(family: string, r: FamilyResult): void {

@@ -54,8 +54,14 @@ describe('BacktestView', () => {
     const el = (await render()).nativeElement as HTMLElement;
     const text = el.textContent ?? '';
     expect(text).toContain('6 recorded (4 searched on, 2 held back) · 812 Polymarket trades recorded');
-    expect(text).toContain('Suggested for Football:');
-    expect([...el.querySelectorAll('.family p .pill')].map((p) => p.textContent!.trim())).toEqual(['Edge ¢ 2', 'Fast move ¢ off', 'Edge ¢ 3']);
+    // the changes as a table: a column per market, each cell what that market would be set to
+    const plan = el.querySelector('.family table.plan')!;
+    expect([...plan.querySelectorAll('thead th')].map((t) => t.textContent!.trim())).toEqual(['Setting', 'All Football', 'NFL', 'College']);
+    const cells = (row: number) => [...plan.querySelectorAll('tbody tr')[row].children].map((c) => c.textContent!.trim());
+    expect(cells(0)).toEqual(['Edge ¢', '2', '3', '2']);
+    expect(cells(1)).toEqual(['Fast move ¢', 'off', 'off', 'off']);
+    expect(plan.querySelectorAll('tbody tr')[0].children[2].className).toContain('own'); // NFL's own
+    expect(plan.querySelectorAll('tbody tr')[0].children[3].className).toContain('inherited'); // college takes the group's
     expect(text).toContain("only 1 recorded (needs 4): uses the group's");
     expect(el.querySelector('.finding caption')!.textContent).toBe('Kalshi spread ¢');
     expect([...el.querySelectorAll('.guide dt')].map((d) => d.textContent)).toContain('Suggested, held back');
@@ -108,9 +114,12 @@ describe('BacktestView', () => {
     const applied: Suggestion[] = [];
     fixture.componentInstance.apply.subscribe((s) => applied.push(s));
     const buttons = [...(fixture.nativeElement as HTMLElement).querySelectorAll('.apply-sub')] as HTMLButtonElement[];
-    expect(buttons.map((b) => b.textContent!.trim())).toEqual(['Apply to NFL']); // college: too few recorded, no button
-    buttons[0].click();
-    expect(applied).toEqual([{ 'football.nfl': { rest_edge_cents: 3 } }]);
+    expect(buttons.map((b) => b.textContent!.trim())).toEqual(['Apply to NFL only', 'Apply to College only']);
+    buttons[0].click(); // its column: its own edge, the group's fast move
+    buttons[1].click(); // college: the group's
+    expect(applied).toEqual([{ 'football.nfl': { rest_edge_cents: 3, fast_move_cents: null } }, { 'football.college': { rest_edge_cents: 2, fast_move_cents: null } }]);
+    ((fixture.nativeElement as HTMLElement).querySelector('.apply-group') as HTMLButtonElement).click();
+    expect(applied[2]).toEqual({ football: { rest_edge_cents: 2, fast_move_cents: null } }); // the group alone
   });
 
   it('estimates the time left at the pace so far', () => {
@@ -173,12 +182,15 @@ describe('BacktestView', () => {
     vi.stubGlobal('fetch', vi.fn((url: string) => Promise.resolve({ ok: true, status: 200,
       json: () => Promise.resolve(url.endsWith('/backtest') ? { ...overview, jobs: [withBtc] } : withBtc) })));
     const el = (await render()).nativeElement as HTMLElement;
-    const subs = [...el.querySelectorAll('.family .sub')];
-    expect(subs.map((x) => x.querySelector('h4')!.childNodes[0].textContent!.trim())).toEqual(['BTC 15 minute', 'BTC hourly']);
-    expect(subs[0].querySelector('.verdict')!.textContent).toContain("Follows BTC's settings: the group's did as well");
-    expect(subs[0].querySelector('.apply-sub')!.textContent!.trim()).toBe("Apply BTC's to BTC 15 minute only");
-    expect([...subs[1].querySelectorAll('.headline tbody th')].map((t) => t.textContent)).toEqual(['Your settings', 'Its suggestion']);
-    expect(subs[1].querySelector('.apply-sub')!.textContent!.trim()).toBe('Apply to BTC hourly');
+    const markets = [...el.querySelectorAll('.family table.results tbody.market')];
+    expect(markets.map((m) => m.querySelector('.market-name')!.textContent!.trim())).toEqual(['All BTC', 'BTC 15 minute', 'BTC hourly']);
+    expect([...markets[1].querySelectorAll('th.name')].map((t) => t.textContent)).toEqual(['Your settings', 'Its own best (not suggested)']);
+    expect([...markets[2].querySelectorAll('th.name')].map((t) => t.textContent)).toEqual(['Your settings', 'Its suggestion']);
+    expect(el.querySelector('.verdicts [data-market=btc_15m]')!.textContent).toContain("BTC 15 minute: Follows BTC's settings: the group's did as well");
+    const heads = [...el.querySelectorAll('.family table.plan thead th')].map((t) => t.textContent!.trim());
+    expect(heads).toEqual(['Setting', 'All BTC', 'BTC 15 minute', 'BTC hourly']);
+    expect([...el.querySelectorAll('.apply-sub')].map((b) => b.textContent!.trim())).toEqual(['Apply to BTC 15 minute only', 'Apply to BTC hourly only']);
+    expect(el.querySelectorAll('.robust-sub').length).toBe(1); // only BTC hourly has its own to check
   });
 
   it('shows each search going: one running, one queued for its workers, and queues the next', async () => {
