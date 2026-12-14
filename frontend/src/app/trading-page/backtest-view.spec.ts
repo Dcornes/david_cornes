@@ -1,6 +1,6 @@
 import { TestBed } from '@angular/core/testing';
 import { vi } from 'vitest';
-import { BacktestView, FamilyResult, Job, Suggestion } from './backtest-view';
+import { BacktestView, estimateLeft, FamilyResult, Job, Suggestion, verdictOf } from './backtest-view';
 
 describe('BacktestView', () => {
   const summary = (net: number) => ({ net, fees: 0.1, fills: 4, contracts: 12, unhedged: 0, unhedged_pnl: 0, max_drawdown: 0.2, placed: 300, pulled: 296 });
@@ -23,7 +23,7 @@ describe('BacktestView', () => {
     recordings: [{ id: 1, kind: 'game', kalshi_id: 'KXNFLGAME-26DEC13BUFGB', label: 'Bills at Packers', first: '', last: '', rows: 5000 },
       { id: 2, kind: 'btc', kalshi_id: 'btc_15m', label: null, first: '', last: '', rows: 9000 }],
     space: { rest_edge_cents: [1, 2, 3], fast_move_cents: [null, 3] }, fill_models: ['trades', 'touch', 'through'],
-    delays: { place: 0.15, cancel: 0.11, hedge: 0.3 }, min_league_units: 4, families: ['football', 'basketball', 'btc'], jobs: [job],
+    delays: { place: 0.15, cancel: 0.11, hedge: 0.3 }, min_league_units: 4, max_workers: 8, families: ['football', 'basketball', 'btc'], jobs: [job],
   };
 
   function serve() {
@@ -38,9 +38,11 @@ describe('BacktestView', () => {
 
   async function render() {
     const fixture = TestBed.createComponent(BacktestView);
-    fixture.detectChanges();
-    await fixture.whenStable();
-    await new Promise((r) => setTimeout(r));
+    for (let i = 0; i < 3; i++) { // the list of searches, then each card's search
+      fixture.detectChanges();
+      await fixture.whenStable();
+      await new Promise((r) => setTimeout(r));
+    }
     fixture.detectChanges();
     return fixture;
   }
@@ -53,7 +55,7 @@ describe('BacktestView', () => {
     const text = el.textContent ?? '';
     expect(text).toContain('6 recorded (4 searched on, 2 held back) · 812 Polymarket trades recorded');
     expect(text).toContain('Suggested for Football:');
-    expect([...el.querySelectorAll('.family > p .pill')].map((p) => p.textContent!.trim())).toEqual(['Edge ¢ 2', 'Fast move ¢ off', 'Edge ¢ 3']);
+    expect([...el.querySelectorAll('.family p .pill')].map((p) => p.textContent!.trim())).toEqual(['Edge ¢ 2', 'Fast move ¢ off', 'Edge ¢ 3']);
     expect(text).toContain("only 1 recorded (needs 4): uses the group's");
     expect(el.querySelector('.finding caption')!.textContent).toBe('Kalshi spread ¢');
     expect([...el.querySelectorAll('.guide dt')].map((d) => d.textContent)).toContain('Suggested, held back');
@@ -71,7 +73,24 @@ describe('BacktestView', () => {
     await fixture.whenStable();
     const post = fetchMock.mock.calls.find(([, init]) => init?.method === 'POST')!;
     expect(JSON.parse(post[1]!.body as string)).toEqual({ families: ['football', 'btc'], keys: ['rest_edge_cents', 'fast_move_cents'], count: 60,
-      fill_model: 'trades', delays: { place: 0.15, cancel: 0.11, hedge: 0.3 } });
+      fill_model: 'trades', delays: { place: 0.15, cancel: 0.11, hedge: 0.3 }, workers: null }); // null: the most
+  });
+
+  it('runs a search on the workers picked, and remembers them', async () => {
+    localStorage.removeItem('backtest-workers');
+    const fetchMock = serve();
+    const fixture = await render();
+    const el = fixture.nativeElement as HTMLElement;
+    const box = [...el.querySelectorAll<HTMLInputElement>('.setup input[type=number]')].find((b) => b.closest('label')!.textContent!.includes('Workers'))!;
+    expect(box.value).toBe('8');
+    box.value = '1';
+    box.dispatchEvent(new Event('change'));
+    (el.querySelector('.start') as HTMLButtonElement).click();
+    await fixture.whenStable();
+    const post = fetchMock.mock.calls.find(([, init]) => init?.method === 'POST')!;
+    expect(JSON.parse(post[1]!.body as string).workers).toBe(1);
+    expect(localStorage.getItem('backtest-workers')).toBe('1');
+    localStorage.removeItem('backtest-workers');
   });
 
   it("applies the group's suggestion and the leagues that earned their own", async () => {
@@ -92,5 +111,73 @@ describe('BacktestView', () => {
     expect(buttons.map((b) => b.textContent!.trim())).toEqual(['Apply to NFL']); // college: too few recorded, no button
     buttons[0].click();
     expect(applied).toEqual([{ 'football.nfl': { rest_edge_cents: 3 } }]);
+  });
+
+  it('estimates the time left at the pace so far', () => {
+    expect(estimateLeft(0, 1000, 100, 110)).toBe('working out the time left…');
+    expect(estimateLeft(5, 1000, 100, 110)).toBe('working out the time left…'); // under 1% and 20 s: too soon
+    expect(estimateLeft(100, 1000, 100, 160)).toBe('about 9 min left'); // 60 s for 100: 540 s for 900
+    expect(estimateLeft(100, 10000, 100, 160)).toBe('about 1 h 39 min left');
+    expect(estimateLeft(990, 1000, 100, 160)).toBe('under a minute left');
+  });
+
+  it('lists the searches run with their results in brief, and removes one after a confirm', async () => {
+    const older: Job = { ...job, id: 'j0', started: 1_797_100_000, finished: 1_797_100_600, params: { ...job.params, count: 20 },
+      groups: { football: { current_net: -1.1, best_net: 0.4, best_fills: 16, changes: 2 } } };
+    const listed = { ...overview, jobs: [{ ...job, groups: { football: { current_net: 0.5, best_net: 1.5, best_fills: 4, changes: 2 } } }, older] };
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => Promise.resolve({ ok: true, status: 200,
+      json: () => Promise.resolve(url.endsWith('/remove') ? { removed: 'j0' } : url.endsWith('/backtest') ? listed : url.endsWith('/j0') ? { ...older, results: { football } } : job) }));
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('confirm', vi.fn(() => true));
+    const fixture = await render();
+    const el = fixture.nativeElement as HTMLElement;
+    const rows = [...el.querySelectorAll('.runs-table tbody tr')];
+    expect(rows.length).toBe(2);
+    expect(rows[1].textContent).toContain('10 min');
+    expect(rows[1].querySelector('.heads')!.textContent!.replace(/\s+/g, ' ').trim()).toBe('Football: −$1.10 → $0.40 (16 fills)');
+    // the card shows the newest search; its dropdown picks the other
+    const select = el.querySelector('.family select') as HTMLSelectElement;
+    expect([...select.options].map((o) => o.value)).toEqual(['j1', 'j0']);
+    select.value = 'j0';
+    select.dispatchEvent(new Event('change'));
+    for (let i = 0; i < 3; i++) { fixture.detectChanges(); await fixture.whenStable(); await new Promise((r) => setTimeout(r)); }
+    expect(fetchMock.mock.calls.some(([url]) => (url as string).endsWith('/backtest/j0'))).toBe(true);
+    (rows[1].querySelector('.remove') as HTMLButtonElement).click();
+    await fixture.whenStable();
+    expect(confirm).toHaveBeenCalled();
+    expect(fetchMock.mock.calls.some(([url, init]) => (url as string).endsWith('/backtest/j0/remove') && init?.method === 'POST')).toBe(true);
+  });
+
+  it('sums a group up: keep yours, a thin or losing suggestion, or one worth applying', () => {
+    const s = (net: number, fills: number) => ({ net, fees: 0, fills, contracts: fills, unhedged: 0, unhedged_pnl: 0, max_drawdown: 0, placed: 0, pulled: 0 });
+    const t = (values: Record<string, number | null>, net: number, fills: number, testNet: number, testScore: number) =>
+      ({ values, train: s(net, fills), test: s(testNet, fills), train_score: net, test_score: testScore });
+    const base = { ...football, current: t({}, -1, 4, -0.5, -0.5) };
+    expect(verdictOf({ ...base, best: t({}, -1, 4, -0.5, -0.5) }).text).toMatch(/^Keep your settings/);
+    const losing = verdictOf({ ...base, best: t({ rest_edge_cents: 1 }, -0.32, 16, -0.1, -0.1) });
+    expect(losing.good).toBe(false);
+    expect(losing.text).toContain("still loses money where searched (−$0.32): I wouldn't apply it yet");
+    expect(losing.text).toContain('Only 16 fills');
+    const good = verdictOf({ ...base, best: t({ rest_edge_cents: 1 }, 3.2, 60, 1.1, 1.1) });
+    expect(good).toEqual({ good: true, text: 'The suggestion scored $1.60 better than yours on the newest recordings, held back. It makes money on both the older and the newest recordings: worth applying, then watching.' });
+  });
+
+  it('gives each sub group a card of its own', async () => {
+    const btc: FamilyResult = { ...football, leagues: {
+      btc_15m: { ...tried({}, 0), units: 600, train_units: 420, test_units: 180, min_fills: 10, tried: [], own: false,
+        why: "the group's did as well on its units held back", current: tried({}, 0.2), best: tried({ rest_edge_cents: 3 }, 0.9) },
+      btc_hourly: { units: 600, train_units: 420, test_units: 180, min_fills: 10, tried: [], own: true,
+        why: "beat the group's settings on its units held back", current: tried({}, -1), best: tried({ rest_edge_cents: 1 }, 2) },
+    } };
+    const withBtc = { ...job, results: { btc }, params: { ...job.params, families: ['btc'] } };
+    vi.stubGlobal('fetch', vi.fn((url: string) => Promise.resolve({ ok: true, status: 200,
+      json: () => Promise.resolve(url.endsWith('/backtest') ? { ...overview, jobs: [withBtc] } : withBtc) })));
+    const el = (await render()).nativeElement as HTMLElement;
+    const subs = [...el.querySelectorAll('.family .sub')];
+    expect(subs.map((x) => x.querySelector('h4')!.childNodes[0].textContent!.trim())).toEqual(['BTC 15 minute', 'BTC hourly']);
+    expect(subs[0].querySelector('.verdict')!.textContent).toContain("Follows BTC's settings: the group's did as well");
+    expect(subs[0].querySelector('.apply-sub')!.textContent!.trim()).toBe("Apply BTC's to BTC 15 minute only");
+    expect([...subs[1].querySelectorAll('.headline tbody th')].map((t) => t.textContent)).toEqual(['Your settings', 'Its suggestion']);
+    expect(subs[1].querySelector('.apply-sub')!.textContent!.trim()).toBe('Apply to BTC hourly');
   });
 });

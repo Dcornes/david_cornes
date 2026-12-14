@@ -81,18 +81,44 @@ def read(job_id: str) -> dict:
     return body
 
 
+SHOWN_JOBS = 100
+
+
+def headline(result: dict) -> dict:
+    """A group's result in brief, for the list of searches: the current settings' and the suggestion's
+    net and fills where searched, and how many settings the suggestion changes."""
+    current, best = result.get("current") or {}, result.get("best") or {}
+    return {"current_net": (current.get("train") or {}).get("net"), "best_net": (best.get("train") or {}).get("net"),
+            "best_fills": (best.get("train") or {}).get("fills"), "changes": len(best.get("values") or {})}
+
+
 def jobs() -> list[dict]:
-    """The searches run, newest first (without their results)."""
+    """The searches run, newest first: without their results, but with each group's in brief (headline)."""
     if not JOBS_DIR.exists():
         return []
     found = []
-    for path in sorted(JOBS_DIR.glob("*.json"), reverse=True)[:30]:
+    for path in sorted(JOBS_DIR.glob("*.json"), reverse=True)[:SHOWN_JOBS]:
         try:
             body = read(path.stem)
         except (KeyError, ValueError, json.JSONDecodeError):
             continue
-        found.append({k: body.get(k) for k in ("id", "state", "started", "finished", "done", "total", "params", "error")})
+        brief = {k: body.get(k) for k in ("id", "state", "started", "finished", "done", "total", "params", "error", "running_at")}
+        brief["groups"] = {family: headline(r) for family, r in (body.get("results") or {}).items()}
+        found.append(brief)
     return found
+
+
+def remove(job_id: str) -> None:
+    """Delete a finished (or failed) search's files. Raises KeyError if there's no such search, ValueError
+    while it's running."""
+    path = path_of(job_id)
+    if not path.exists():
+        raise KeyError(job_id)
+    if read(job_id).get("state") in ("starting", "loading", "running"):
+        raise ValueError("It's still running: stop it first")
+    for suffix in (".json", ".beat", ".pid", ".units", ".tmp"):
+        path.with_suffix(suffix).unlink(missing_ok=True)
+    _running.pop(job_id, None)
 
 
 def stop(job_id: str) -> None:
@@ -133,6 +159,18 @@ def _run(steps: list[tuple]) -> list:
             for key, values, want_trades in steps]
 
 
+def recordings_for(found: list[dict], families: list[str] | None) -> list[dict]:
+    """The recordings a search on `families` needs (None: all): Bitcoin's only if Bitcoin is searched,
+    the games' only if a sport is (loading Bitcoin's millions of rows for a football search took minutes)."""
+    if not families:
+        return found
+    from trading import auto_trader
+
+    btc = auto_trader.BTC_FAMILY in families
+    games = any(f != auto_trader.BTC_FAMILY for f in families)
+    return [r for r in found if (btc if r["kind"] == "btc" else games)]
+
+
 def _beat(path: Path, stop: threading.Event) -> None:
     while not stop.wait(BEAT_SECONDS):
         try:
@@ -141,8 +179,11 @@ def _beat(path: Path, stop: threading.Event) -> None:
             pass
 
 
-def workers() -> int:
-    return max(1, min(MAX_WORKERS, (os.cpu_count() or 2) - 2))
+def workers(requested: int | None = None) -> int:
+    """Processes a search runs on: as many as asked for (fewer leave more CPU and memory to a live auto
+    trader), at most MAX_WORKERS and two fewer than the computer's CPUs."""
+    most = max(1, min(MAX_WORKERS, (os.cpu_count() or 2) - 2))
+    return most if requested is None else max(1, min(most, int(requested)))
 
 
 def main(path: Path) -> None:
@@ -158,8 +199,9 @@ def main(path: Path) -> None:
         fields = {f.name for f in dataclasses.fields(auto_trader.Options)}
         options = auto_trader.Options(**{k: v for k, v in body["options"].items() if k in fields})
         write(path, body | {"state": "loading"})
-        ids = params.get("recordings") or [r["id"] for r in backtest.recordings()]
-        units = backtest.load(ids)
+        listed = backtest.recordings()
+        ids = params.get("recordings") or [r["id"] for r in recordings_for(listed, params.get("families"))]
+        units = backtest.load(ids, {r["id"]: backtest.stamp_of(r) for r in listed})
         if params.get("families"):
             units = [u for u in units if u.family in params["families"]]
         if not units:
@@ -167,7 +209,7 @@ def main(path: Path) -> None:
         keys = [k for k in params.get("keys") or [] if k in backtest.SPACE] or list(backtest.SPACE)
         count = max(1, min(int(params.get("count") or 60), 500))
         delays = backtest.Delays(**(params.get("delays") or {}))
-        body |= {"state": "running", "total": None, "done": 0,
+        body |= {"state": "running", "total": None, "done": 0, "running_at": time.time(),  # for the tab's time left
                  "units": [{"key": u.key, "label": u.label, "family": u.family, "sub": u.sub, "ticks": len(u.ticks), "trades": u.trades}
                            for u in units]}
         write(path, body)
@@ -186,12 +228,13 @@ def main(path: Path) -> None:
         from concurrent.futures import ProcessPoolExecutor, as_completed
 
         try:
-            with ProcessPoolExecutor(workers(), initializer=_start_worker,
+            count_workers = workers(params.get("workers"))
+            with ProcessPoolExecutor(count_workers, initializer=_start_worker,
                                      initargs=(str(units_path), options, quantity, fill_model, delays)) as pool:
                 def runner(steps: list[tuple]) -> list:
                     """The steps' results in order, the batches spread over the workers; progress as each
                     batch finishes, in whatever order (one slow batch doesn't hold the count back)."""
-                    size = max(1, min(64, len(steps) // (workers() * 8)))
+                    size = max(1, min(64, len(steps) // (count_workers * 8)))
                     batches = [steps[i:i + size] for i in range(0, len(steps), size)]
                     futures = {pool.submit(_run, batch): n for n, batch in enumerate(batches)}
                     out: list = [None] * len(batches)

@@ -1,5 +1,5 @@
 import { DatePipe, DecimalPipe } from '@angular/common';
-import { Component, computed, OnDestroy, OnInit, output, signal } from '@angular/core';
+import { Component, computed, effect, OnDestroy, OnInit, output, signal, untracked } from '@angular/core';
 
 export interface Summary {
   net: number;
@@ -42,6 +42,7 @@ interface LeagueResult extends Partial<ScopeResult> {
 
 export interface FamilyResult extends ScopeResult {
   leagues: Record<string, LeagueResult>;
+  dropped_early?: number;
   findings: Finding[];
   best_all: Summary;
   trade_prints: number;
@@ -54,10 +55,21 @@ export interface Job {
   finished?: number;
   done: number;
   total: number | null;
-  params: { families: string[] | null; keys: string[] | null; count: number; fill_model: string; delays: Record<string, number> };
+  params: { families: string[] | null; keys: string[] | null; count: number; fill_model: string; delays: Record<string, number>; workers?: number | null };
   error?: string;
   results?: Record<string, FamilyResult>;
   units?: { key: string; label: string; family: string; sub: string | null; ticks: number; trades: number }[];
+  running_at?: number; // when its runs began (seconds since 1970)
+  /** Each group's result in brief (the list of searches). */
+  groups?: Record<string, Headline>;
+}
+
+/** A group's result in brief: the current settings' and the suggestion's net and fills where searched. */
+export interface Headline {
+  current_net: number | null;
+  best_net: number | null;
+  best_fills: number | null;
+  changes: number;
 }
 
 interface Overview {
@@ -66,6 +78,7 @@ interface Overview {
   fill_models: string[];
   delays: { place: number; cancel: number; hedge: number };
   min_league_units: number;
+  max_workers: number;
   families: string[];
   jobs: Job[];
 }
@@ -88,6 +101,58 @@ const FEATURE_NAMES: Record<string, string> = {
 };
 /** Suggested settings to put on the settings tab: scope (group, Bitcoin's family, league) -> setting -> value (null: off). */
 export type Suggestion = Record<string, Record<string, number | null>>;
+
+/** A search's time left, in words, at its pace so far: '' until 1% is done or 20 s have passed. */
+export function estimateLeft(done: number, total: number | null, runningAt: number | undefined, now: number): string {
+  const elapsed = runningAt == null ? 0 : now - runningAt;
+  if (!total || !runningAt || done <= 0 || elapsed <= 0 || (done < total / 100 && elapsed < 20)) {
+    return 'working out the time left…';
+  }
+  const left = (elapsed / done) * Math.max(0, total - done);
+  if (left < 60) {
+    return 'under a minute left';
+  }
+  const minutes = Math.round(left / 60);
+  return minutes < 60 ? `about ${minutes} min left` : `about ${Math.floor(minutes / 60)} h ${minutes % 60} min left`;
+}
+
+/** A group's result in a sentence or two: whether to apply the suggestion, and why. good: worth applying. */
+export function verdictOf(res: FamilyResult): { text: string; good: boolean } {
+  const money = (x: number) => (x < 0 ? '−$' : '$') + Math.abs(x).toFixed(2);
+  const { current, best } = res;
+  if (!Object.keys(best.values).length) {
+    return { good: false, text: `Keep your settings: nothing tried beat them on the newest recordings, held back, among settings with ${res.min_fills ?? 10} or more fills.` };
+  }
+  const parts: string[] = [];
+  if (best.test_score != null && current.test_score != null) {
+    parts.push(`The suggestion scored ${money(best.test_score - current.test_score)} better than yours on the newest recordings, held back.`);
+  }
+  const thin = best.train.fills < 30;
+  const loses = best.train.net < 0 || (best.test != null && best.test.net < 0);
+  if (loses) {
+    parts.push(best.train.net < 0
+      ? `But it still loses money where searched (${money(best.train.net)}): I wouldn't apply it yet.`
+      : `But it loses on the newest recordings (${money(best.test!.net)}): I wouldn't apply it yet.`);
+  } else {
+    parts.push(`It makes money on both the older and the newest recordings${thin ? '' : ': worth applying, then watching'}.`);
+  }
+  if (thin) {
+    parts.push(`Only ${best.train.fills} fills where searched: a thin sample, so treat it with care.`);
+  }
+  return { good: !loses && !thin, text: parts.join(' ') };
+}
+
+const WORKERS_KEY = 'backtest-workers';
+
+/** The workers last picked for a search (null: the most). */
+function storedWorkers(): number | null {
+  try {
+    const n = Number(localStorage.getItem(WORKERS_KEY));
+    return Number.isInteger(n) && n >= 1 ? n : null;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * The Backtest tab: replays the recorder tab's recordings through the resting-order code with many
@@ -125,6 +190,10 @@ export type Suggestion = Record<string, Record<string, number | null>>;
           </div>
           <div class="row">
             <label>Settings tried a group <input type="number" min="1" max="500" [value]="count()" (change)="count.set(+$any($event.target).value)" /></label>
+            <label title="Processes the search runs on, each holding every recording (about 2 GB each with Bitcoin's). Fewer: slower, but more CPU and memory left for the auto trader: try 2 or 3 while trading live.">
+              Workers <input type="number" min="1" [max]="ov.max_workers" [value]="workers() ?? ov.max_workers" (change)="setWorkers(+$any($event.target).value, ov.max_workers)" />
+              <span class="muted small">of {{ ov.max_workers }}</span>
+            </label>
             <label title="How a resting order is judged filled">Fills from
               <select [value]="fillModel()" (change)="fillModel.set($any($event.target).value)">
                 <option value="trades">Trades and books</option>
@@ -142,14 +211,46 @@ export type Suggestion = Record<string, Record<string, number | null>>;
           @if (error()) { <p class="error" role="alert">{{ error() }}</p> }
         </section>
         @if (ov.jobs.length) {
-          <div class="row jobs">
-            <span class="label">Searches</span>
-            @for (j of ov.jobs; track j.id) {
-              <button type="button" class="link" [class.on]="job()?.id === j.id" (click)="open(j.id)">
-                {{ j.started * 1000 | date: 'MMM d, h:mm a' }} · {{ j.state }}
-              </button>
-            }
-          </div>
+          <section class="runs" aria-labelledby="bt-runs">
+            <h3 id="bt-runs">Searches run</h3>
+            <table class="sheet runs-table">
+              <thead>
+                <tr><th scope="col">Started</th><th scope="col">Groups</th><th scope="col" title="Settings tried a group, besides yours">Tried</th>
+                  <th scope="col">Workers</th><th scope="col">Took</th><th scope="col">State</th>
+                  <th scope="col" title="Net $ where searched: your settings → the suggestion (its fills)">Results</th><th scope="col"></th></tr>
+              </thead>
+              <tbody>
+                @for (j of ov.jobs; track j.id) {
+                  <tr [class.on]="isShown(j.id)">
+                    <td>{{ j.started * 1000 | date: 'MMM d, h:mm a' }}</td>
+                    <td>{{ groupsOf(j) }}</td>
+                    <td>{{ j.params.count }}</td>
+                    <td>{{ j.params.workers ?? ov.max_workers }}</td>
+                    <td>{{ took(j) }}</td>
+                    <td [class.neg]="j.state === 'failed'" [title]="j.error ?? ''">{{ j.state === 'running' && j.total ? 'running, ' + (j.done / j.total * 100 | number: '1.0-0') + '%' : j.state }}@if (j.state === 'failed' && j.error) {<span class="muted small">: {{ j.error.length > 60 ? j.error.slice(0, 60) + '…' : j.error }}</span>}</td>
+                    <td class="heads">
+                      @for (h of headlines(j); track h.family) {
+                        <span class="head">{{ familyName(h.family) }}:
+                          <span [class]="tone(h.h.current_net)">{{ money(h.h.current_net) }}</span>
+                          @if (h.h.changes) { → <span [class]="tone(h.h.best_net)">{{ money(h.h.best_net) }}</span><span class="muted">&nbsp;({{ h.h.best_fills }} fills)</span> }
+                          @else { <span class="muted">&nbsp;(keep yours)</span> }
+                        </span>
+                      }
+                    </td>
+                    <td class="actions">
+                      @if (j.state === 'done') { <button type="button" (click)="view(j)">View</button> }
+                      @if (['starting', 'loading', 'running'].includes(j.state)) {
+                        <button type="button" (click)="open(j.id)">Progress</button>
+                        <button type="button" (click)="stop(j.id)">Stop</button>
+                      } @else {
+                        <button type="button" class="remove" [disabled]="busy()" [attr.aria-label]="'Remove the search of ' + (j.started * 1000 | date: 'MMM d, h:mm a')" (click)="remove(j)">Remove</button>
+                      }
+                    </td>
+                  </tr>
+                }
+              </tbody>
+            </table>
+          </section>
         }
       } @else if (error()) {
         <p class="error" role="alert">{{ error() }}</p>
@@ -161,10 +262,16 @@ export type Suggestion = Record<string, Record<string, number | null>>;
         @if (j.state !== 'done') {
           <div class="progress" role="status">
             {{ j.state === 'failed' ? 'Failed: ' + j.error : j.state === 'running' ? 'Searching' : j.state === 'loading' ? 'Loading the recordings' : 'Starting' }}
-            @if (j.total) { · {{ j.done }} of {{ j.total }} runs <progress [value]="j.done" [max]="j.total"></progress> }
+            @if (j.total) {
+              · {{ j.done }} of {{ j.total }} runs <progress [value]="j.done" [max]="j.total"></progress>
+              @if (j.state === 'running') {
+                <span class="muted" title="At the pace so far; the last runs (the best settings again, for their fills) can take a little longer">{{ timeLeft(j) }}</span>
+              }
+            }
           </div>
         }
-        @if (results().length) {
+      }
+      @if (cards().length) {
           <details class="guide">
             <summary>How to read these tables</summary>
             <p>Each group's recordings are split in two. <strong>Searched on</strong>: its older recordings (about 70%), where every set of settings is tried and
@@ -181,11 +288,95 @@ export type Suggestion = Record<string, Record<string, number | null>>;
               fills can only be read from the order book, so the numbers are thin.</p>
           </details>
         }
-        @for (r of results(); track r.family) {
-          @let res = r.result;
+        @for (r of cards(); track r.family) {
           <section class="family" [attr.aria-label]="familyName(r.family) + ' results'">
-            <h3>{{ familyName(r.family) }} <span class="muted">{{ res.units }} recorded ({{ res.train_units }} searched on, {{ res.test_units }} held back) · {{ res.trade_prints }} Polymarket trades recorded</span></h3>
-            <table class="sheet compare">
+            <div class="card-head">
+              <h3>{{ familyName(r.family) }}</h3>
+              <label>Search
+                <select [attr.aria-label]="familyName(r.family) + ': the search shown'" (change)="pick(r.family, $any($event.target).value)">
+                  @for (o of r.options; track o.id) {
+                    <option [value]="o.id" [selected]="o.id === r.id">{{ o.started * 1000 | date: 'MMM d, h:mm a' }} · {{ o.params.count }} tried</option>
+                  }
+                </select>
+              </label>
+            </div>
+            @if (r.result; as res) {
+            <p class="muted small">{{ res.units }} recorded ({{ res.train_units }} searched on, {{ res.test_units }} held back) · {{ res.trade_prints }} Polymarket trades recorded
+              @if (res.dropped_early) { · {{ res.dropped_early }} settings dropped early (worse half after each third) }</p>
+            @let v = verdict(res);
+            <p class="verdict" [class.good]="v.good">{{ v.text }}</p>
+            <table class="sheet headline">
+              <thead>
+                <tr><th scope="col" class="name"></th><th scope="col" title="After fees, where searched (the older recordings)">Net $</th><th scope="col">Fills</th><th scope="col">Contracts</th>
+                  <th scope="col" title="Contracts the hedge couldn't cover: the risk">Left unhedged</th><th scope="col">Fees $</th><th scope="col">Worst drawdown $</th>
+                  <th scope="col" title="Net $ on the newest recordings, held back: the fairer test">Held back net $</th></tr>
+              </thead>
+              <tbody>
+                @for (row of headlineRows(res); track row.name) {
+                  <tr [class.best]="row.best">
+                    <th scope="row" class="name">{{ row.name }}</th>
+                    <td [class]="tone(row.t.train.net)">{{ row.t.train.net | number: '1.2-2' }}</td><td>{{ row.t.train.fills }}</td><td>{{ row.t.train.contracts | number: '1.0-0' }}</td>
+                    <td>{{ row.t.train.unhedged | number: '1.0-0' }}</td><td>{{ row.t.train.fees | number: '1.2-2' }}</td><td>{{ row.t.train.max_drawdown | number: '1.2-2' }}</td>
+                    <td [class]="tone(row.t.test?.net)">{{ row.t.test ? (row.t.test.net | number: '1.2-2') : '–' }}</td>
+                  </tr>
+                }
+              </tbody>
+            </table>
+            @let changes = changed(res.best.values);
+            @if (changes.length) {
+              <p><strong>Suggested for {{ familyName(r.family) }}:</strong>
+                @for (c of changes; track c.key) { <span class="pill">{{ settingName(c.key) }} {{ shown(c.value) }}</span> }
+              </p>
+            } @else {
+              <p class="muted">Nothing tried beat the current settings on the units held back, among those with {{ res.min_fills }} or more fills where searched (fewer is too little to go on, and trading nothing would otherwise win whenever trading loses).</p>
+            }
+            @for (l of leagues(res); track l.id) {
+              @let own = l.r.own && l.r.best ? changed(l.r.best.values) : [];
+              <section class="sub league" [attr.aria-label]="subName(l.id) + ' results'">
+                <h4>{{ subName(l.id) }}
+                  @if (l.r.units != null && l.r.train_units != null) { <span class="muted small">{{ l.r.units }} recorded ({{ l.r.train_units }} searched on, {{ l.r.test_units }} held back)</span> }
+                  @else if (l.r.units != null) { <span class="muted small">{{ l.r.units }} recorded</span> }
+                </h4>
+                @let sv = subVerdict(r.family, res, l.r);
+                <p class="verdict" [class.good]="sv.good">{{ sv.text }}</p>
+                @if (l.r.current && l.r.best) {
+                  <table class="sheet headline">
+                    <thead>
+                      <tr><th scope="col" class="name"></th><th scope="col">Net $</th><th scope="col">Fills</th><th scope="col">Contracts</th>
+                        <th scope="col">Left unhedged</th><th scope="col">Fees $</th><th scope="col">Worst drawdown $</th><th scope="col">Held back net $</th></tr>
+                    </thead>
+                    <tbody>
+                      @for (row of subRows(l.r); track row.name) {
+                        <tr [class.best]="row.best">
+                          <th scope="row" class="name">{{ row.name }}</th>
+                          <td [class]="tone(row.t.train.net)">{{ row.t.train.net | number: '1.2-2' }}</td><td>{{ row.t.train.fills }}</td><td>{{ row.t.train.contracts | number: '1.0-0' }}</td>
+                          <td>{{ row.t.train.unhedged | number: '1.0-0' }}</td><td>{{ row.t.train.fees | number: '1.2-2' }}</td><td>{{ row.t.train.max_drawdown | number: '1.2-2' }}</td>
+                          <td [class]="tone(row.t.test?.net)">{{ row.t.test ? (row.t.test.net | number: '1.2-2') : '–' }}</td>
+                        </tr>
+                      }
+                    </tbody>
+                  </table>
+                }
+                <p>
+                  @for (c of own; track c.key) { <span class="pill">{{ settingName(c.key) }} {{ shown(c.value) }}</span> }
+                  @if (own.length) {
+                    <button type="button" class="apply-sub" (click)="applySub(l.id, l.r.best!.values)"
+                            [title]="'Puts these on ' + subName(l.id) + ' alone on the settings tab, unsaved'">Apply to {{ subName(l.id) }}</button>
+                  } @else if (changes.length && l.r.best) {
+                    <button type="button" class="apply-sub" (click)="applySub(l.id, res.best.values)"
+                            [title]="groupToSubTitle(r.family, l.id)">
+                      Apply {{ familyName(r.family) }}'s to {{ subName(l.id) }} only</button>
+                  }
+                </p>
+              </section>
+            }
+            @if (changes.length || ownLeagues(res).length) {
+              <button type="button" class="apply" (click)="applyFamily(r.family, res)">Apply to the settings tab</button>
+              <span class="muted small">Puts these on the settings tab, unsaved, to look over and Submit.</span>
+            }
+            <details class="more">
+              <summary>Details: searched on and held back, with the score</summary>
+              <table class="sheet compare">
               <thead>
                 <tr><th scope="col" class="name"></th>
                   @for (c of columns; track c.name) { <th scope="col" [title]="c.what">{{ c.name }}</th> }
@@ -204,33 +395,7 @@ export type Suggestion = Record<string, Record<string, number | null>>;
                 }
               </tbody>
             </table>
-            @let changes = changed(res.best.values);
-            @if (changes.length) {
-              <p><strong>Suggested for {{ familyName(r.family) }}:</strong>
-                @for (c of changes; track c.key) { <span class="pill">{{ settingName(c.key) }} {{ shown(c.value) }}</span> }
-              </p>
-            } @else {
-              <p class="muted">Nothing tried beat the current settings on the units held back, among those with {{ res.min_fills }} or more fills where searched (fewer is too little to go on, and trading nothing would otherwise win whenever trading loses).</p>
-            }
-            @for (l of leagues(res); track l.id) {
-              @let own = l.r.own && l.r.best ? changed(l.r.best.values) : [];
-              <p class="league">
-                <strong>{{ subName(l.id) }}</strong>: {{ l.r.why }}
-                @for (c of own; track c.key) { <span class="pill">{{ settingName(c.key) }} {{ shown(c.value) }}</span> }
-                @if (own.length) {
-                  <button type="button" class="apply-sub" (click)="applySub(l.id, l.r.best!.values)"
-                          [title]="'Puts these on ' + subName(l.id) + ' alone on the settings tab, unsaved'">Apply to {{ subName(l.id) }}</button>
-                } @else if (changes.length && l.r.best) {
-                  <button type="button" class="apply-sub" (click)="applySub(l.id, res.best.values)"
-                          [title]="groupToSubTitle(r.family, l.id)">
-                    Apply {{ familyName(r.family) }}'s to {{ subName(l.id) }} only</button>
-                }
-              </p>
-            }
-            @if (changes.length || ownLeagues(res).length) {
-              <button type="button" class="apply" (click)="applyFamily(r.family, res)">Apply to the settings tab</button>
-              <span class="muted small">Puts these on the settings tab, unsaved, to look over and Submit.</span>
-            }
+            </details>
             @if (res.findings.length) {
               <details class="findings">
                 <summary>What the market looked like when fills won or lost (ideas for new settings)</summary>
@@ -251,9 +416,11 @@ export type Suggestion = Record<string, Record<string, number | null>>;
             } @else {
               <p class="muted small">Too few fills to say what separates winning fills from losing ones.</p>
             }
+            } @else {
+              <p class="muted">Loading its results…</p>
+            }
           </section>
         }
-      }
     </div>
   `,
   styles: `
@@ -266,7 +433,24 @@ export type Suggestion = Record<string, Record<string, number | null>>;
     .label { font-weight: 600; min-width: 9rem; }
     input[type=number] { width: 5rem; }
     .start { font-weight: 700; }
-    .jobs .on { font-weight: 700; text-decoration: underline; }
+    .runs { border: 1px solid var(--line, var(--border)); border-radius: 6px; padding: 0.6rem 0.8rem; overflow-x: auto; }
+    .runs-table { width: auto; }
+    .runs-table tr.on td { font-weight: 600; }
+    .runs-table .heads .head { display: inline-block; margin-right: 0.8rem; white-space: nowrap; }
+    .runs-table .actions { white-space: nowrap; }
+    .runs-table .actions button { margin-right: 0.3rem; }
+    .card-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.4rem 1rem; }
+    .card-head h3 { margin: 0; }
+    .verdict { margin: 0.3rem 0; padding: 0.3rem 0.5rem; border-left: 3px solid #d4a017; background: color-mix(in srgb, #d4a017 10%, transparent); max-width: 70rem; }
+    .verdict.good { border-left-color: #00a36c; background: color-mix(in srgb, #00a36c 10%, transparent); }
+    .headline { width: auto; margin: 0.3rem 0; }
+    .headline tr.best th, .headline tr.best td { font-weight: 700; }
+    .more { margin: 0.4rem 0; }
+    .sub { margin: 0.5rem 0 0.5rem 1rem; padding: 0.4rem 0.7rem; border: 1px solid var(--line, var(--border)); border-radius: 6px; }
+    .sub h4 { margin: 0 0 0.2rem; font-size: 0.9rem; }
+    .sub h4 .muted { font-weight: 400; }
+    .sub p { margin: 0.2rem 0; }
+    .more summary { cursor: pointer; }
     progress { vertical-align: middle; width: 12rem; }
     .compare tr.best th, .compare tr.best td { font-weight: 700; }
     .pill { display: inline-block; margin: 0 0.3rem 0.2rem 0; padding: 0 0.4rem; border-radius: 3px; background: color-mix(in srgb, #257de0 18%, transparent); }
@@ -298,6 +482,8 @@ export class BacktestView implements OnInit, OnDestroy {
   protected readonly families = signal(new Set<string>());
   protected readonly searched = signal(new Set<string>());
   protected readonly count = signal(60);
+  /** Processes a search runs on (null: the most); kept in the browser. */
+  protected readonly workers = signal<number | null>(storedWorkers());
   protected readonly fillModel = signal('trades');
   protected readonly delays = signal({ place: 120, cancel: 120, hedge: 250 });
   private timer?: ReturnType<typeof setInterval>;
@@ -317,7 +503,46 @@ export class BacktestView implements OnInit, OnDestroy {
     }
     return counts;
   });
-  protected readonly results = computed(() => Object.entries(this.job()?.results ?? {}).map(([family, result]) => ({ family, result })));
+  /** Searches read in full (their results), by id. */
+  protected readonly loaded = signal<Record<string, Job>>({});
+  /** The search picked for each group's card (none: its newest). */
+  protected readonly picked = signal<Record<string, string>>({});
+  /** A card for each group any finished search has results for: the search shown, and the others to pick from. */
+  protected readonly cards = computed(() => {
+    const jobs = (this.overview()?.jobs ?? []).filter((j) => j.state === 'done');
+    const order = this.overview()?.families ?? [];
+    const families = [...new Set(jobs.flatMap((j) => this.familiesOf(j)))].sort((a, b) => order.indexOf(a) - order.indexOf(b));
+    return families.map((family) => {
+      const options = jobs.filter((j) => this.familiesOf(j).includes(family));
+      const id = options.some((o) => o.id === this.picked()[family]) ? this.picked()[family] : options[0].id;
+      return { family, options, id, result: this.loaded()[id]?.results?.[family] ?? null };
+    });
+  });
+
+  constructor() {
+    effect(() => { // read the searches the cards show
+      for (const card of this.cards()) {
+        if (!untracked(() => this.loaded()[card.id]) && !this.fetching.has(card.id)) {
+          void this.fetchJob(card.id);
+        }
+      }
+    });
+  }
+
+  private readonly fetching = new Set<string>();
+
+  private async fetchJob(id: string): Promise<void> {
+    this.fetching.add(id);
+    try {
+      const response = await fetch(`/api/predictions/trading/backtest/${encodeURIComponent(id)}`);
+      if (response.ok) {
+        const job = (await response.json()) as Job;
+        this.loaded.set({ ...this.loaded(), [id]: job });
+      }
+    } catch { /* tried again when picked again */ } finally {
+      this.fetching.delete(id);
+    }
+  }
 
   ngOnInit(): void {
     void this.load();
@@ -341,8 +566,9 @@ export class BacktestView implements OnInit, OnDestroy {
         this.families.set(new Set(ov.families.filter((f) => this.recorded()[f])));
         this.searched.set(new Set(Object.keys(ov.space)));
         this.delays.set({ place: Math.round(ov.delays.place * 1000), cancel: Math.round(ov.delays.cancel * 1000), hedge: Math.round(ov.delays.hedge * 1000) });
-        if (ov.jobs.length) {
-          await this.open(ov.jobs[0].id);
+        const going = ov.jobs.find((j) => ['starting', 'loading', 'running'].includes(j.state));
+        if (going) {
+          await this.open(going.id);
         }
       }
     } catch (error) {
@@ -362,9 +588,21 @@ export class BacktestView implements OnInit, OnDestroy {
     try {
       const response = await fetch(`/api/predictions/trading/backtest/${encodeURIComponent(id)}`);
       if (response.ok) {
-        this.job.set((await response.json()) as Job);
+        const job = (await response.json()) as Job;
+        const was = this.job();
+        this.job.set(job);
         if (!this.running()) {
           clearInterval(this.timer);
+          if (job.state === 'done') {
+            this.loaded.set({ ...this.loaded(), [job.id]: job });
+            if (was?.id === job.id && was.state !== 'done') { // just finished: its groups' cards show it
+              const picked = { ...this.picked() };
+              for (const f of Object.keys(job.results ?? {})) {
+                delete picked[f];
+              }
+              this.picked.set(picked);
+            }
+          }
           void this.load();
         }
       }
@@ -380,6 +618,7 @@ export class BacktestView implements OnInit, OnDestroy {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ families: [...this.families()], keys: [...this.searched()], count: this.count(), fill_model: this.fillModel(),
+          workers: this.workers() == null ? null : Math.min(this.workers()!, this.overview()?.max_workers ?? this.workers()!),
           delays: { place: d.place / 1000, cancel: d.cancel / 1000, hedge: d.hedge / 1000 } }),
       });
       const body = await response.json().catch(() => ({}));
@@ -392,6 +631,112 @@ export class BacktestView implements OnInit, OnDestroy {
     } finally {
       this.busy.set(false);
     }
+  }
+
+  /** A finished search's results on every card of its groups. */
+  protected view(j: Job): void {
+    const picked = { ...this.picked() };
+    for (const f of this.familiesOf(j)) {
+      picked[f] = j.id;
+    }
+    this.picked.set(picked);
+    setTimeout(() => document.querySelector('app-backtest-view .family')?.scrollIntoView({ block: 'start', behavior: 'smooth' }));
+  }
+
+  protected pick(family: string, id: string): void {
+    this.picked.set({ ...this.picked(), [family]: id });
+  }
+
+  /** Whether a search is the one shown on any card. */
+  protected isShown(id: string): boolean {
+    return this.cards().some((c) => c.id === id);
+  }
+
+  /** Delete a finished search and its results, after a confirm. */
+  protected async remove(j: Job): Promise<void> {
+    const when = new Date(j.started * 1000).toLocaleString();
+    if (!confirm(`Remove the search of ${when} and its results? This can't be undone.`)) {
+      return;
+    }
+    this.busy.set(true);
+    this.error.set('');
+    try {
+      const response = await fetch(`/api/predictions/trading/backtest/${encodeURIComponent(j.id)}/remove`, { method: 'POST' });
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({}));
+        this.error.set(typeof body.detail === 'string' ? body.detail : `Not removed (HTTP ${response.status})`);
+        return;
+      }
+      const loaded = { ...this.loaded() };
+      delete loaded[j.id];
+      this.loaded.set(loaded);
+      if (this.job()?.id === j.id) {
+        this.job.set(null);
+      }
+      await this.load();
+    } finally {
+      this.busy.set(false);
+    }
+  }
+
+  /** The groups a search has results for (from its headlines; before those were listed, the groups it was asked for). */
+  protected familiesOf(j: Job): string[] {
+    return j.groups ? Object.keys(j.groups) : Object.keys(j.results ?? {}).length ? Object.keys(j.results!) : (j.params.families ?? []);
+  }
+
+  protected groupsOf(j: Job): string {
+    const f = j.params.families;
+    return f && f.length ? f.map((x) => this.familyName(x)).join(', ') : 'All';
+  }
+
+  protected headlines(j: Job): { family: string; h: Headline }[] {
+    return Object.entries(j.groups ?? {}).map(([family, h]) => ({ family, h }));
+  }
+
+  protected took(j: Job): string {
+    if (!j.finished) {
+      return '–';
+    }
+    const minutes = Math.round((j.finished - j.started) / 60);
+    return minutes < 1 ? 'under a minute' : minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+  }
+
+  protected money(x: number | null | undefined): string {
+    return x == null ? '–' : (x < 0 ? '−$' : '$') + Math.abs(x).toFixed(2);
+  }
+
+  protected verdict(res: FamilyResult): { text: string; good: boolean } {
+    return verdictOf(res);
+  }
+
+  /** A sub group's card in a sentence or two: its own suggestion's verdict, or why it follows its group's. */
+  protected subVerdict(family: string, group: FamilyResult, l: LeagueResult): { text: string; good: boolean } {
+    if (l.own) {
+      return l.current && l.best
+        ? verdictOf({ ...group, current: l.current, best: l.best, min_fills: l.min_fills ?? group.min_fills } as FamilyResult)
+        : { good: false, text: `Its own settings: they ${l.why}.` };
+    }
+    const name = this.familyName(family);
+    const groupHas = Object.keys(group.best.values).length > 0;
+    return { good: false, text: `Follows ${name}'s settings: ${l.why}.` + (groupHas ? ` ${name}'s suggestion can be applied to it alone below.` : '') };
+  }
+
+  /** A sub group's rows: your settings on its recordings, and its own best if that changes any. */
+  protected subRows(l: LeagueResult): { name: string; t: Tried; best: boolean }[] {
+    const rows = [{ name: 'Your settings', t: l.current!, best: false }];
+    if (l.best && Object.keys(l.best.values).length) {
+      rows.push({ name: l.own ? 'Its suggestion' : 'Its own best (not suggested)', t: l.best, best: !!l.own });
+    }
+    return rows;
+  }
+
+  /** The card's two rows: your settings, and the suggestion if it changes any. */
+  protected headlineRows(res: FamilyResult): { name: string; t: Tried; best: boolean }[] {
+    const rows = [{ name: 'Your settings', t: res.current, best: false }];
+    if (Object.keys(res.best.values).length) {
+      rows.push({ name: 'Suggestion', t: res.best, best: true });
+    }
+    return rows;
   }
 
   protected async stop(id: string): Promise<void> {
@@ -473,6 +818,23 @@ export class BacktestView implements OnInit, OnDestroy {
     return `Puts ${this.familyName(family)}'s suggestion on ${this.subName(id)} alone on the settings tab, unsaved (the rest of ${this.familyName(family)} as it is)`;
   }
 
+  protected setWorkers(value: number, most: number): void {
+    const n = Number.isFinite(value) ? Math.max(1, Math.min(most, Math.round(value))) : most;
+    this.workers.set(n >= most ? null : n);
+    try {
+      if (n >= most) {
+        localStorage.removeItem(WORKERS_KEY);
+      } else {
+        localStorage.setItem(WORKERS_KEY, String(n));
+      }
+    } catch { /* not kept */ }
+  }
+
+  /** The time left, at the pace since its runs began: once a little is done (before then a guess would be wild). */
+  protected timeLeft(j: Job, now = Date.now() / 1000): string {
+    return estimateLeft(j.done, j.total, j.running_at, now);
+  }
+
   /** Only one sub group's (a league's, or one of Bitcoin's): put on the settings tab, its group as it is. */
   protected applySub(id: string, values: Record<string, number | null>): void {
     this.apply.emit({ [id]: { ...values } });
@@ -508,8 +870,8 @@ export class BacktestView implements OnInit, OnDestroy {
     return values.map((v) => (v == null ? 'off' : v)).join(', ');
   }
 
-  protected tone(v: number): string {
-    return v > 1e-9 ? 'pos' : v < -1e-9 ? 'neg' : '';
+  protected tone(v: number | null | undefined): string {
+    return v == null ? '' : v > 1e-9 ? 'pos' : v < -1e-9 ? 'neg' : '';
   }
 }
 

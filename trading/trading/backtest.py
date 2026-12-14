@@ -25,14 +25,18 @@ What's simulated, and what isn't:
 
 Each fill also records the market as it was (features), for finding new settings (findings)."""
 
+import hashlib
 import json
 import heapq
 import logging
 import math
+import os
+import pickle
 import random
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from pathlib import Path
 
 from app import db
 from trading import auto_trader, paper_trading, resting
@@ -158,18 +162,71 @@ class Shared:
         return found
 
 
-def load(recording_ids: list[int]) -> list[Unit]:
-    """The recordings' books as units: each game one, each Bitcoin market one."""
+# Each recording's rows as loaded, kept here (git-ignored) so the next search reads them in seconds, not
+# minutes of database reads and JSON. A file is named by what the recording held (its rows and last row's
+# time): one still recording, or changed, misses and is loaded and kept again (the older file removed).
+CACHE_DIR = Path(__file__).resolve().parents[2] / ".cache" / "recordings"
+
+
+def cache_path(rid: int, stamp: str) -> Path:
+    return CACHE_DIR / f"{rid}-{hashlib.sha1(stamp.encode()).hexdigest()[:12]}.pickle"
+
+
+def stamp_of(recording: dict) -> str:
+    """What a recording held, as recordings() lists it: its cache file's name."""
+    return f"{recording['rows']}|{recording['last']}"
+
+
+def read_cache(rid: int, stamp: str | None) -> tuple[list, list] | None:
+    if stamp is None:
+        return None
+    path = cache_path(rid, stamp)
+    try:
+        with open(path, "rb") as f:
+            return pickle.load(f)  # written by keep_cache only (a local, git-ignored folder)
+    except FileNotFoundError:
+        return None
+    except Exception:
+        log.warning("Couldn't read recording %s's cached rows: loading them again", rid, exc_info=True)
+        return None
+
+
+def keep_cache(rid: int, stamp: str | None, rows: list, prints: list) -> None:
+    if stamp is None:
+        return
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        path = cache_path(rid, stamp)
+        for old in CACHE_DIR.glob(f"{rid}-*.pickle"):  # what it held before
+            if old != path:
+                old.unlink(missing_ok=True)
+        tmp = path.with_suffix(".tmp")
+        with open(tmp, "wb") as f:
+            pickle.dump((rows, prints), f, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp, path)
+    except OSError:
+        log.warning("Couldn't keep recording %s's rows for next time", rid, exc_info=True)
+
+
+def load(recording_ids: list[int], stamps: dict[int, str] | None = None) -> list[Unit]:
+    """The recordings' books as units: each game one, each Bitcoin market one. `stamps` (recording ->
+    stamp_of): read from and kept in the cache (CACHE_DIR); without, always from the database."""
     shared = Shared()
+    stamps = stamps or {}
     with db.pooled_connection() as connection:
         described = connection.execute(LOAD_MARKETS, (recording_ids,)).fetchall()
-        books = {}
+        books, prints = {}, {}
         for rid in recording_ids:  # a batch at a time, shared as it comes, so a big recording's rows are never all held raw
+            cached = read_cache(rid, stamps.get(rid))
+            if cached is not None:
+                books[rid], prints[rid] = cached
+                continue
             cursor = connection.execute(LOAD_BOOKS, (rid,))
             rows = books[rid] = []
             while batch := cursor.fetchmany(20_000):
                 rows.extend((ticker, float(at), shared.book(kalshi), shared.book(polymarket)) for ticker, at, kalshi, polymarket in batch)
-        prints = {rid: connection.execute(LOAD_TRADES, (rid,)).fetchall() for rid in recording_ids}
+            prints[rid] = [tuple(r) for r in connection.execute(LOAD_TRADES, (rid,)).fetchall()]
+            keep_cache(rid, stamps.get(rid), rows, prints[rid])
     markets: dict[tuple[int, str], tuple[Market, str, str | None]] = {}
     for ticker, symbol, group, kind, title, start, rid, rkind, label, kalshi_id in described:
         markets[(rid, ticker)] = (describe(ticker, symbol, group, kind, title, start), rkind, label or kalshi_id)
@@ -628,6 +685,11 @@ def pick(tried: list[Tried], top: int = 5) -> Tried:
 
 
 MIN_LEAGUE_UNITS = 4  # a league gets its own settings only with this many games (Bitcoin: markets)
+# Successive halving (search): the settings tried run on a third of a group's training units, the worse half
+# dropped; on the next third, half again; the rest on everything. About 2-3x fewer runs for much the same pick.
+HALVING_STAGES = 3
+MIN_HALVING_UNITS = 6  # a group with fewer training units runs every setting on all of them
+MIN_SURVIVORS = 8  # never fewer left than this (pick's finalists come from them)
 MIN_FILLS = 10  # settings are suggested only with this many fills where searched: trading (almost) nothing scores 0, not a finding
 
 
@@ -696,6 +758,32 @@ def local_runner(units: list[Unit], options: auto_trader.Options, quantity: int,
     return runner
 
 
+def halving_plan(units: list[Unit], tries: int) -> list[tuple[list[Unit], int]]:
+    """A group's stages: (the units run in it, how many settings run on them). Its training units dealt into
+    HALVING_STAGES slices across their whole time (each a fair sample, not only the oldest); the last stage
+    also has the units held back. One stage, everything, with too few units or settings to halve."""
+    train, test = split(units)
+    if len(train) < MIN_HALVING_UNITS or tries <= MIN_SURVIVORS:
+        return [(units, tries)]
+    slices = [train[i::HALVING_STAGES] for i in range(HALVING_STAGES)]
+    plan, keep = [], tries
+    for i, part in enumerate(slices):
+        plan.append((part + (test if i == len(slices) - 1 else []), keep))
+        keep = max(MIN_SURVIVORS, math.ceil(keep / 2))
+    return plan
+
+
+def rank_so_far(results: dict, units: list[Unit], alive: list[dict], share: float) -> list[dict]:
+    """The settings still running, best first on the units run so far: those on course for MIN_FILLS
+    (their fills so far against `share` of it) before the rest, then by score. The current settings
+    (first) always stay first, so they're always run in full."""
+    def key(values: dict) -> tuple:
+        so_far = total(results, units, values)
+        return (so_far.summary()["fills"] >= MIN_FILLS * share, score(so_far))
+    current, rest = alive[0], alive[1:]
+    return [current] + sorted(rest, key=key, reverse=True)
+
+
 def frozen(values: dict) -> tuple:
     return tuple(sorted(values.items()))
 
@@ -732,17 +820,37 @@ def search(units: list[Unit], options: auto_trader.Options, keys: list[str], cou
     runner = runner or local_runner(units, options, quantity, fill_model, delays)
     scopes = by_scope(units)
     tries = {family: candidates({}, keys, count, seed=1) for family in scopes}
-    steps = [(u.key, values, False) for family, s in scopes.items() for u in s["*"] for values in tries[family]]
-    total_steps = len(steps) + sum(len(s["*"]) for s in scopes.values())
+    plans = {family: halving_plan(s["*"], len(tries[family])) for family, s in scopes.items()}
+    total_steps = (sum(n * len(stage) for plan in plans.values() for stage, n in plan)
+                   + sum(len(s["*"]) for s in scopes.values()))
     if progress is not None:
         progress(0, total_steps)  # the total, before any step (a runner reports its own as it goes)
     results: dict = {}
     done = 0
-    for (key, values, _), result in zip(steps, runner(steps)):
-        results[(key, frozen(values))] = result
-        done += 1
-        if progress is not None:
-            progress(done, total_steps)
+    alive = {family: list(tries[family]) for family in scopes}  # the settings still in each group's running
+    seen: dict[str, list[Unit]] = {family: [] for family in scopes}
+    dropped: dict[str, int] = {family: 0 for family in scopes}
+    for stage in range(HALVING_STAGES):
+        steps = []
+        for family, plan in plans.items():
+            if stage < len(plan):
+                stage_units, keep = plan[stage]
+                alive[family] = alive[family][:keep] if stage == 0 else alive[family]
+                steps += [(u.key, values, False) for u in stage_units for values in alive[family]]
+        for (key, values, _), result in zip(steps, runner(steps)):
+            results[(key, frozen(values))] = result
+            done += 1
+            if progress is not None:
+                progress(done, total_steps)
+        for family, plan in plans.items():
+            if stage + 1 < len(plan):  # drop the worse half before the next stage
+                seen[family] += plan[stage][0]
+                keep = plan[stage + 1][1]
+                share = len(seen[family]) / max(1, len(split(scopes[family]["*"])[0]))
+                ranked = rank_so_far(results, seen[family], alive[family], share)
+                dropped[family] += len(alive[family]) - keep
+                alive[family] = ranked[:keep]
+    tries = {family: alive[family] for family in scopes}  # what ran on every unit
     out = {}
     bests = {}
     for family, s in scopes.items():
@@ -763,7 +871,7 @@ def search(units: list[Unit], options: auto_trader.Options, keys: list[str], cou
             leagues[sub] = own | {"own": beats, "group_test_score": group_score,
                                   "why": "beat the group's settings on its units held back" if beats
                                   else "the group's did as well on its units held back"}
-        out[family] = group | {"leagues": leagues}
+        out[family] = group | {"leagues": leagues, "dropped_early": dropped[family]}
     again = [(u.key, bests[family], True) for family, s in scopes.items() for u in s["*"]]
     found: dict[str, Result] = defaultdict(Result)
     family_of_unit = {u.key: family for family, s in scopes.items() for u in s["*"]}

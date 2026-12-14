@@ -2,6 +2,8 @@
 
 from dataclasses import replace
 
+import json
+
 import pytest
 
 from trading import auto_trader, backtest
@@ -114,3 +116,103 @@ def test_a_search_is_running_while_it_beats_even_after_the_server_restarts(tmp_p
     os.utime(backtest_job.beat_of(path), (old, old))  # no beat for a while: gone
     body = backtest_job.read("20261214-0700-abc")
     assert body["state"] == "failed" and "stopped before it finished" in body["error"]
+
+
+def test_a_search_runs_on_the_workers_asked_for_within_the_most(monkeypatch) -> None:
+    from trading import backtest_job
+    monkeypatch.setattr(backtest_job.os, "cpu_count", lambda: 24)
+    assert backtest_job.workers() == backtest_job.MAX_WORKERS
+    assert backtest_job.workers(3) == 3
+    assert backtest_job.workers(0) == 1 and backtest_job.workers(99) == backtest_job.MAX_WORKERS
+    monkeypatch.setattr(backtest_job.os, "cpu_count", lambda: 4)
+    assert backtest_job.workers() == 2 and backtest_job.workers(3) == 2  # two CPUs kept for the server
+
+
+def test_a_search_loads_only_the_recordings_its_groups_need() -> None:
+    from trading import backtest_job
+    found = [{"id": 1, "kind": "btc"}, {"id": 2, "kind": "game"}, {"id": 3, "kind": "game"}]
+    assert [r["id"] for r in backtest_job.recordings_for(found, ["football"])] == [2, 3]
+    assert [r["id"] for r in backtest_job.recordings_for(found, ["btc"])] == [1]
+    assert [r["id"] for r in backtest_job.recordings_for(found, ["btc", "hockey"])] == [1, 2, 3]
+    assert [r["id"] for r in backtest_job.recordings_for(found, None)] == [1, 2, 3]
+
+
+def test_the_search_drops_the_worse_half_of_the_settings_as_it_goes() -> None:
+    units = [replace(unit([(0, K, P), trade(1, 0.50, 5, "sell")]), key=str(i), start=T0 + i) for i in range(20)]
+    plan = backtest.halving_plan(units, 21)  # 14 trained on, 6 held back
+    assert [(len(stage), n) for stage, n in plan] == [(5, 21), (5, 11), (4 + 6, 8)]
+    assert {u.key for stage, _ in plan for u in stage} == {u.key for u in units}  # every unit, once
+    assert [u.key for u in plan[0][0]] == ["0", "3", "6", "9", "12"]  # across the whole time, not only the oldest
+    seen = []
+    found = backtest.search(units, OPTIONS, ["rest_edge_cents", "worst_hedge_cents"], 20, 3, "trades", Delays(0, 0, 0),
+                            progress=lambda d, t: seen.append((d, t)))
+    assert seen[0] == (0, 260) and seen[-1] == (260, 260)  # 21×5 + 11×5 + 8×10, then the best again: 20; all 21 everywhere: 440
+    football = found["football"]
+    assert football["dropped_early"] == 13 and football["current"]["values"] == {}  # the current settings always run in full
+    assert len(football["tried"]) == 8
+
+
+def test_a_small_group_runs_every_setting_on_every_unit() -> None:
+    units = [replace(unit([(0, K, P)]), key=str(i), start=T0 + i) for i in range(5)]
+    assert [(len(stage), n) for stage, n in backtest.halving_plan(units, 21)] == [(5, 21)]
+    assert [(len(stage), n) for stage, n in backtest.halving_plan(units * 4, 8)] == [(20, 8)]  # too few settings to halve
+
+
+def test_a_recordings_rows_are_cached_and_read_again_until_it_changes(tmp_path, monkeypatch) -> None:
+    import contextlib
+    from app import db
+    asked = []
+
+    class Cursor:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def fetchmany(self, n):
+            rows, self.rows = self.rows, []
+            return rows
+
+        def fetchall(self):
+            return self.rows
+
+    class Connection:
+        def execute(self, sql, args):
+            asked.append(sql.split()[0] + (" books" if "book_history WHERE" in sql else " trades" if "trade_history" in sql else ""))
+            if "DISTINCT" in sql:
+                return Cursor([("KX-MIA", "Miami win", "KXNFLGAME", "game", "Miami", None, 7, "game", "Miami game", "g1")])
+            if "trade_history" in sql:
+                return Cursor([("KX-MIA", T0 + 2, "Polymarket", 0.5, 3, "sell")])
+            return Cursor([("KX-MIA", T0 + 1, json.dumps({"bids": [[0.6, 5]], "asks": [[0.61, 5]]}), json.dumps({"bids": [[0.5, 9]], "asks": []}))])
+
+    monkeypatch.setattr(db, "pooled_connection", lambda: contextlib.nullcontext(Connection()))
+    monkeypatch.setattr(backtest, "CACHE_DIR", tmp_path)
+    first = backtest.load([7], {7: "1|t1"})
+    assert asked == ["SELECT", "SELECT books", "SELECT trades"] and len(list(tmp_path.glob("7-*.pickle"))) == 1
+    asked.clear()
+    again = backtest.load([7], {7: "1|t1"})
+    assert asked == ["SELECT"]  # only what the markets are: the rows from the cache
+    assert again[0].ticks == first[0].ticks and again[0].trades == first[0].trades == 1
+    asked.clear()
+    backtest.load([7], {7: "2|t2"})  # it recorded more: loaded and kept again, the old file gone
+    assert asked == ["SELECT", "SELECT books", "SELECT trades"] and len(list(tmp_path.glob("7-*.pickle"))) == 1
+
+
+def test_searches_are_listed_with_each_groups_headline_and_a_finished_one_can_be_removed(tmp_path, monkeypatch) -> None:
+    from trading import backtest_job
+    monkeypatch.setattr(backtest_job, "JOBS_DIR", tmp_path)
+    monkeypatch.setattr(backtest_job, "_running", {})
+    tried = lambda net, fills, values: {"values": values, "train": {"net": net, "fills": fills}}
+    done = {"id": "20261214-0700-aaa", "state": "done", "started": 1, "params": {}, "results": {
+        "btc": {"current": tried(-1.1, 4, {}), "best": tried(-0.32, 16, {"rest_edge_cents": 1, "fast_seconds": 3})}}}
+    backtest_job.path_of(done["id"]).write_text(json.dumps(done))
+    running = {"id": "20261214-0800-bbb", "state": "running", "started": 2, "params": {}}
+    backtest_job.path_of(running["id"]).write_text(json.dumps(running))
+    backtest_job.beat_of(backtest_job.path_of(running["id"])).write_text("now")
+    listed = backtest_job.jobs()
+    assert [j["id"] for j in listed] == ["20261214-0800-bbb", "20261214-0700-aaa"]  # newest first
+    assert listed[1]["groups"] == {"btc": {"current_net": -1.1, "best_net": -0.32, "best_fills": 16, "changes": 2}}
+    with pytest.raises(ValueError, match="still running"):
+        backtest_job.remove("20261214-0800-bbb")
+    backtest_job.remove("20261214-0700-aaa")
+    assert [j["id"] for j in backtest_job.jobs()] == ["20261214-0800-bbb"]
+    with pytest.raises(KeyError):
+        backtest_job.remove("20261214-0700-aaa")

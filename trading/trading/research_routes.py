@@ -444,6 +444,7 @@ class BacktestRequest(BaseModel):
     count: int = 60  # settings tried per group (and league), besides the current ones
     fill_model: str = "trades"
     delays: dict[str, float] | None = None  # {place, cancel, hedge} seconds; None: measured, else defaults
+    workers: int | None = None  # processes to run it on (backtest_job.workers); None: the most
 
 
 @router.get("/trading/backtest")
@@ -457,6 +458,7 @@ async def backtests() -> dict:
         raise HTTPException(503, f"Couldn't read the recordings ({describe(error)})") from error
     return {"recordings": found, "space": backtest.SPACE, "fill_models": backtest.FILL_MODELS,
             "delays": vars(backtest.Delays.measured()), "min_league_units": backtest.MIN_LEAGUE_UNITS,
+            "max_workers": backtest_job.workers(),
             "families": [auto_trader.BTC_FAMILY if g in auto_trader.BTC_GROUP_IDS else g for g in auto_trader.INSTRUMENT_GROUPS
                          if g not in auto_trader.BTC_GROUP_IDS[1:]],
             "jobs": await asyncio.to_thread(backtest_job.jobs)}
@@ -472,6 +474,8 @@ async def start_backtest(request: BacktestRequest) -> dict:
     delays = request.delays or vars(backtest.Delays.measured())
     if any(not 0 <= float(delays.get(k, 0)) <= 10 for k in ("place", "cancel", "hedge")):
         raise HTTPException(422, "each order time must be 0 to 10 seconds")
+    if request.workers is not None and not 1 <= request.workers <= backtest_job.workers():
+        raise HTTPException(422, f"the workers must be 1 to {backtest_job.workers()}")
     params = request.model_dump() | {"delays": {k: float(delays[k]) for k in ("place", "cancel", "hedge") if k in delays},
                                      "count": max(1, min(request.count, 500))}
     trader = bc.broadcaster
@@ -484,6 +488,18 @@ async def backtest_result(job_id: str) -> dict:
         return await asyncio.to_thread(backtest_job.read, job_id)
     except (KeyError, ValueError) as error:
         raise HTTPException(404, "No search with that id") from error
+
+
+@router.post("/trading/backtest/{job_id}/remove")
+async def remove_backtest(job_id: str) -> dict:
+    """Delete a finished search and its results."""
+    try:
+        await asyncio.to_thread(backtest_job.remove, job_id)
+    except KeyError as error:
+        raise HTTPException(404, "No search with that id") from error
+    except ValueError as error:
+        raise HTTPException(409, str(error)) from error
+    return {"removed": job_id}
 
 
 @router.delete("/trading/backtest/{job_id}")
