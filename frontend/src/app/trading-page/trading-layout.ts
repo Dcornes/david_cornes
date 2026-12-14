@@ -7,9 +7,8 @@
 export const PANELS = {
   prices: 'Prices',
   spread: 'Kalshi − Polymarket spread',
-  ladder: 'Spread book',
+  ladder: 'Ladder',
   entry: 'Order entry',
-  outright: 'Outright ladder',
 } as const;
 
 export type PanelId = keyof typeof PANELS;
@@ -41,6 +40,7 @@ const RENAMED: Record<string, PanelId | null> = {
   'kp-ladder': 'ladder', 'pk-ladder': null, accounts: null,
   'kp-candles': 'spread', 'pk-candles': null, working: null, filled: null,
   orders: null, // the orders have their own tab now
+  outright: null, // the outright ladder is the ladder's Outright view now
 };
 
 /** As drawn: charts and orders on the left, the books and order entry on the right (the accounts are fixed above). */
@@ -58,8 +58,7 @@ export function defaultLayout(): Layout {
         width: 1.4,
         panels: [
           { id: 'ladder', height: 820 },
-          { id: 'entry', height: 270 },
-          { id: 'outright', height: 700 },
+          { id: 'entry', height: 300 },
         ],
       },
     ],
@@ -167,7 +166,7 @@ export function parseLayout(text: string | null): Layout {
     const placed = new Set(kept.flatMap((c) => c.panels.map((p) => p.id)));
     for (const id of Object.keys(PANELS) as PanelId[]) {
       if (!placed.has(id)) {
-        kept[kept.length - 1].panels.push({ id, height: id === 'outright' ? 700 : 250 });
+        kept[kept.length - 1].panels.push({ id, height: id === 'ladder' ? LADDER_HEIGHT : 250 });
       }
     }
     return { columns: kept };

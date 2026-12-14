@@ -18,6 +18,7 @@ export interface OutrightOrder {
   trade_id: string | null; // the unhedged trade it hedges, if it does
   message: string | null;
   placed_at: string | null;
+  paper?: boolean; // filled against the books on show (Live trading off): nothing sent
 }
 
 /** The outright ladder's orders: on the ladder (one contract's), and on the Trades tab (all of them). */
@@ -48,7 +49,7 @@ export interface OutrightOrder {
               <td class="num">{{ o.avg_price == null ? '–' : (o.avg_price * 100 | number: '1.1-2') }}</td>
               <td class="num">{{ o.fees | number: '1.2-4' }}</td>
               <td [title]="o.message ?? ''">
-                {{ o.status }}@if (o.trade_id) {<span class="tag" [title]="'The hedge of trade ' + o.trade_id + ': its fills are recorded on it'">hedge</span>}
+                {{ o.status }}@if (o.paper) {<span class="tag paper" title="A paper order: filled against the books on show, nothing sent">paper</span>}@if (o.trade_id) {<span class="tag" [title]="'The hedge of trade ' + o.trade_id + ': its fills are recorded on it'">hedge</span>}
                 @if (o.message) { <span class="muted small">{{ o.message }}</span> }
               </td>
               <td class="actions">
@@ -73,6 +74,7 @@ export interface OutrightOrder {
     .buy { color: var(--buy, #1f6fd1); font-weight: 600; }
     .sell { color: var(--sell); font-weight: 600; }
     .tag { margin-left: 0.3rem; padding: 0 0.3rem; border-radius: 3px; background: #d4a017; color: #000; font-size: 0.72rem; }
+    .tag.paper { background: var(--border); color: inherit; }
     .small { display: block; font-size: 0.75rem; white-space: normal; }
     .actions button { margin-right: 0.25rem; }
   `,

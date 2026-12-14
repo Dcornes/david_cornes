@@ -213,10 +213,17 @@ export type Suggestion = Record<string, Record<string, number | null>>;
               <p class="muted">Nothing tried beat the current settings on the units held back, among those with {{ res.min_fills }} or more fills where searched (fewer is too little to go on, and trading nothing would otherwise win whenever trading loses).</p>
             }
             @for (l of leagues(res); track l.id) {
+              @let own = l.r.own && l.r.best ? changed(l.r.best.values) : [];
               <p class="league">
-                <strong>{{ l.id }}</strong>: {{ l.r.why }}
-                @if (l.r.own && l.r.best; as b) {
-                  @for (c of changed(b.values); track c.key) { <span class="pill">{{ settingName(c.key) }} {{ shown(c.value) }}</span> }
+                <strong>{{ subName(l.id) }}</strong>: {{ l.r.why }}
+                @for (c of own; track c.key) { <span class="pill">{{ settingName(c.key) }} {{ shown(c.value) }}</span> }
+                @if (own.length) {
+                  <button type="button" class="apply-sub" (click)="applySub(l.id, l.r.best!.values)"
+                          [title]="'Puts these on ' + subName(l.id) + ' alone on the settings tab, unsaved'">Apply to {{ subName(l.id) }}</button>
+                } @else if (changes.length && l.r.best) {
+                  <button type="button" class="apply-sub" (click)="applySub(l.id, res.best.values)"
+                          [title]="groupToSubTitle(r.family, l.id)">
+                    Apply {{ familyName(r.family) }}'s to {{ subName(l.id) }} only</button>
                 }
               </p>
             }
@@ -265,6 +272,7 @@ export type Suggestion = Record<string, Record<string, number | null>>;
     .pill { display: inline-block; margin: 0 0.3rem 0.2rem 0; padding: 0 0.4rem; border-radius: 3px; background: color-mix(in srgb, #257de0 18%, transparent); }
     .league { margin: 0.2rem 0; }
     .apply { font-weight: 700; margin-right: 0.5rem; }
+    .apply-sub { margin-left: 0.4rem; font-size: 0.8rem; }
     .findings { margin-top: 0.5rem; }
     .guide { border: 1px solid var(--line, var(--border)); border-radius: 6px; padding: 0.4rem 0.8rem; }
     .guide summary { cursor: pointer; font-weight: 600; }
@@ -459,6 +467,25 @@ export class BacktestView implements OnInit, OnDestroy {
       }
     }
     this.apply.emit(suggestion);
+  }
+
+  protected groupToSubTitle(family: string, id: string): string {
+    return `Puts ${this.familyName(family)}'s suggestion on ${this.subName(id)} alone on the settings tab, unsaved (the rest of ${this.familyName(family)} as it is)`;
+  }
+
+  /** Only one sub group's (a league's, or one of Bitcoin's): put on the settings tab, its group as it is. */
+  protected applySub(id: string, values: Record<string, number | null>): void {
+    this.apply.emit({ [id]: { ...values } });
+  }
+
+  /** A sub group's name: Bitcoin's three, a league ("basketball.nba" -> "NBA"), else its id. */
+  protected subName(id: string): string {
+    const btc: Record<string, string> = { btc_daily: 'BTC daily', btc_hourly: 'BTC hourly', btc_15m: 'BTC 15 minute' };
+    if (btc[id]) {
+      return btc[id];
+    }
+    const league = id.includes('.') ? id.slice(id.indexOf('.') + 1) : id;
+    return league.length <= 4 ? league.toUpperCase() : league.charAt(0).toUpperCase() + league.slice(1);
   }
 
   protected familyName(f: string): string {

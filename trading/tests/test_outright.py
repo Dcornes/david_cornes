@@ -122,10 +122,44 @@ def test_a_polymarket_order_is_in_the_markets_yes_terms(exchanges) -> None:
     assert (order["status"], order["order_id"]) == ("resting", "p-1")
 
 
-def test_nothing_is_sent_with_live_trading_off(exchanges) -> None:
-    with pytest.raises(ValueError, match="live only"):
-        asyncio.run(outright.send(Broadcaster(live=False), "Miami (FL) win", "Kalshi", "buy", 5, 0.42))
+class PaperBroadcaster(Broadcaster):
+    """Live trading off, with each platform's book on show (the contract's terms)."""
+
+    def __init__(self) -> None:
+        super().__init__(live=False)
+        self.books = {"Kalshi": {"bids": [[0.40, 10.0]], "asks": [[0.42, 3.0], [0.43, 4.0], [0.45, 50.0]]},
+                      "Polymarket": {"bids": [[0.41, 6.0]], "asks": [[0.44, 8.0]]}}
+
+    def depth(self, symbol: str, count: int) -> dict:
+        return {p: {k: v[:count] for k, v in b.items()} for p, b in self.books.items()}
+
+    def fee_rates(self, symbol: str) -> dict:
+        return {"Kalshi": 0.07, "Polymarket": 0.05}
+
+
+def test_with_live_trading_off_an_outright_order_is_paper_nothing_sent(exchanges) -> None:
+    bcast = PaperBroadcaster()
+    order = asyncio.run(outright.send(bcast, "Miami (FL) win", "Kalshi", "buy", 10, 0.43))
     assert exchanges.seen == []
+    # takes 3 at 42¢ and 4 at 43¢ (45¢ is past its limit); 3 rest at 43¢
+    assert (order["paper"], order["status"], order["filled"], order["order_id"][:6]) == (True, "resting", 7, "paper-")
+    assert order["avg_price"] == pytest.approx((3 * 0.42 + 4 * 0.43) / 7)
+    assert order["fees"] == pytest.approx(0.0171 * 3 + 0.0172 * 4)  # Kalshi's taker fee, 7% of p(1 - p) rounded up a contract
+    bcast.books["Kalshi"]["asks"] = [[0.44, 9.0]]
+    asyncio.run(outright.sync(bcast, order))
+    assert order["status"] == "resting"  # the asks haven't come to 43¢
+    bcast.books["Kalshi"]["asks"] = [[0.43, 9.0]]
+    asyncio.run(outright.sync(bcast, order))
+    assert (order["status"], order["filled"]) == ("filled", 10)
+    assert order["avg_price"] == pytest.approx((3 * 0.42 + 7 * 0.43) / 10)
+
+
+def test_a_paper_sell_takes_the_bids_and_a_paper_order_cancels_without_a_platform(exchanges) -> None:
+    bcast = PaperBroadcaster()
+    order = asyncio.run(outright.send(bcast, "Miami (FL) win", "Polymarket", "sell", 8, 0.41))
+    assert (order["status"], order["filled"], order["avg_price"]) == ("resting", 6, 0.41)
+    asyncio.run(outright.cancel(bcast, order))
+    assert order["status"] == "cancelled" and exchanges.seen == []
 
 
 @pytest.mark.parametrize("platform, action, quantity, price, why", [

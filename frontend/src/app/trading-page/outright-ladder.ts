@@ -62,7 +62,8 @@ const ROW_PX = 22;
 /**
  * The outright ladder: one contract's price, 1¢ to 99¢, with Kalshi's size on the left and Polymarket
  * US's on the right (asks red, bids blue). Clicking a size cell places a limit order there on that
- * platform (Buy or Sell, the quantity set above), after a confirm. Live only: real orders.
+ * platform (Buy or Sell, the quantity set above), after a confirm: a real order with Live trading on,
+ * else a paper one (filled against the books on show).
  */
 @Component({
   selector: 'app-outright-ladder',
@@ -76,8 +77,8 @@ const ROW_PX = 22;
       <label>Qty <input name="outrightQuantity" type="number" min="1" step="1" [ngModel]="quantity()" (ngModelChange)="quantity.set(+$event)" /></label>
       <button type="button" class="centre" (click)="centre()" title="Scroll back to where the market is">Centre</button>
       <span class="muted">
-        @if (live()) { Click a Kalshi or Polymarket cell to {{ side() }} there (a limit order; what doesn't fill rests). }
-        @else { Live only: switch Live trading on to send outright orders. }
+        @if (enabled()) { Click a Kalshi or Polymarket cell to {{ side() }} there ({{ paper() ? 'a paper' : 'a live' }} limit order; what doesn't fill rests). }
+        @else { This event has finished: trading is closed. }
       </span>
     </div>
     @if (hedging(); as h) {
@@ -90,7 +91,7 @@ const ROW_PX = 22;
     @if (pending(); as p) {
       <div class="confirm" role="alertdialog" aria-label="Confirm the order">
         <span><strong [class]="p.action">{{ p.action === 'buy' ? 'Buy' : 'Sell' }} {{ p.quantity }}</strong> {{ symbol() }} on <strong>{{ p.platform }}</strong> at <strong>{{ p.cents }}¢</strong>
-          (a live limit order{{ p.trade_id ? ', the hedge of trade ' + p.trade_id : '' }})</span>
+          ({{ paper() ? 'a paper' : 'a live' }} limit order{{ p.trade_id ? ', the hedge of trade ' + p.trade_id : '' }})</span>
         <button type="button" class="send" [disabled]="sending()" (click)="send()">{{ sending() ? 'Sending…' : 'Send' }}</button>
         <button type="button" [disabled]="sending()" (click)="pending.set(null)">Cancel</button>
       </div>
@@ -107,7 +108,7 @@ const ROW_PX = 22;
                 @let s = row.sizes[p];
                 @let mine = mineAt(p, row.cents);
                 <td class="size" [class.ask]="s?.side === 'ask'" [class.bid]="s?.side === 'bid'" [class.second]="!first">
-                  <button type="button" [disabled]="!live()" [attr.aria-label]="side() + ' on ' + p + ' at ' + row.cents + '¢' + (s ? ', ' + s.quantity + ' ' + (s.side === 'ask' ? 'offered' : 'bid') : '')"
+                  <button type="button" [disabled]="!enabled()" [attr.aria-label]="side() + ' on ' + p + ' at ' + row.cents + '¢' + (s ? ', ' + s.quantity + ' ' + (s.side === 'ask' ? 'offered' : 'bid') : '')"
                           (click)="stage(p, row.cents)">
                     @if (s) { <span class="value">{{ s.quantity | number: '1.0-0' }}</span> }
                     @if (mine) { <span class="mine" [title]="'Your resting ' + p + ' orders here'">{{ mine }}</span> }
@@ -159,7 +160,10 @@ export class OutrightLadder implements OnInit, AfterViewInit, OnDestroy {
   readonly symbol = input<string | null>(null);
   /** Each platform's book (the trading screen's depth), prices in the contract's terms. */
   readonly books = input<Partial<Record<OutrightPlatform, BookDepth>>>({});
-  readonly live = input(false);
+  /** Whether its cells place orders (not on a finished event). */
+  readonly enabled = input(false);
+  /** Live trading off: its orders are paper ones. */
+  readonly paper = input(true);
   readonly hint = input<OutrightHint | null>(null);
 
   protected readonly platforms = OUTRIGHT_PLATFORMS;
@@ -252,7 +256,7 @@ export class OutrightLadder implements OnInit, AfterViewInit, OnDestroy {
     this.error.set('');
     this.sent.set('');
     const quantity = this.quantity();
-    if (!this.live() || !this.symbol()) {
+    if (!this.enabled() || !this.symbol()) {
       return;
     }
     if (!Number.isInteger(quantity) || quantity < 1) {

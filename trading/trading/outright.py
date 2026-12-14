@@ -1,6 +1,11 @@
-"""Outright orders from the trading screen's outright ladder: a limit order (good till cancelled) for
-one contract on one platform, Kalshi or Polymarket US, live only. Each is kept in outright_orders
-and watched while it rests: its fills are read from the platform every POLL_SECONDS.
+"""Outright orders from the trading screen's ladder and order entry: a limit order (good till cancelled)
+for one contract on one platform, Kalshi or Polymarket US. Each is kept in outright_orders and watched
+while it rests: its fills are read from the platform every POLL_SECONDS.
+
+With Live trading off it's a paper order (paper = true): nothing is sent. It takes what the platform's
+book on show offers at its limit or better, at those prices, with the platform's taker fee; the rest
+rests, and fills at its limit once the other side of the book reaches it (checked every POLL_SECONDS,
+the same fee: on the cautious side).
 
 An order sent from an unhedged trade on the Trades tab, on the side that trade is short and for no more
 than it's short, is that trade's hedge: what fills is recorded on the trade (paper_trading.record_hedge),
@@ -29,9 +34,9 @@ OPEN = ("resting", "unknown")
 
 INSERT = """
     INSERT INTO outright_orders (order_id, platform, symbol, market, is_yes, action, price, quantity, filled,
-                                 avg_price, fees, status, trade_id, message)
+                                 avg_price, fees, status, trade_id, message, paper)
     VALUES (%(order_id)s, %(platform)s, %(symbol)s, %(market)s, %(is_yes)s, %(action)s, %(price)s, %(quantity)s,
-            %(filled)s, %(avg_price)s, %(fees)s, %(status)s, %(trade_id)s, %(message)s)
+            %(filled)s, %(avg_price)s, %(fees)s, %(status)s, %(trade_id)s, %(message)s, %(paper)s)
     RETURNING id, placed_at
 """
 UPDATE = """
@@ -39,7 +44,7 @@ UPDATE = """
                                message = %(message)s, updated_at = now()
     WHERE id = %(id)s
 """
-COLUMNS = "id, order_id, platform, symbol, market, is_yes, action, price, quantity, filled, avg_price, fees, status, trade_id, message, placed_at"
+COLUMNS = "id, order_id, platform, symbol, market, is_yes, action, price, quantity, filled, avg_price, fees, status, trade_id, message, placed_at, paper"
 LOAD = f"SELECT {COLUMNS} FROM outright_orders WHERE placed_at > %s OR status = ANY(%s) ORDER BY id DESC"
 
 
@@ -113,12 +118,40 @@ async def send_polymarket(client: httpx.AsyncClient, signer: pm_us.PolymarketUSK
             "fee": fee, "message": None}
 
 
+def take(depth: dict, action: str, price: float, quantity: float, rate: float | None, platform: str) -> tuple[float, float | None, float]:
+    """What a paper order takes from a platform's book (its depth, the contract's terms): a buy the asks
+    at `price` or below, a sell the bids at or above, best first, up to `quantity`. Returns (contracts,
+    their average price, fees)."""
+    levels = depth.get("asks" if action == "buy" else "bids") or []
+    got = cost = fees = 0.0
+    for level_price, size in levels:
+        level_price, size = float(level_price), float(size)
+        if (level_price > price + 1e-9) if action == "buy" else (level_price < price - 1e-9):
+            break
+        n = min(size, quantity - got)
+        if n <= 0:
+            break
+        got, cost = got + n, cost + n * level_price
+        fees += paper_trading.leg_fee(platform, level_price, n, rate) or 0.0
+    return round(got, 6), (round(cost / got, 6) if got else None), round(fees, 6)
+
+
+def reaches(depth: dict, action: str, price: float) -> bool:
+    """Whether the other side of the book has come to a resting paper order's limit."""
+    levels = depth.get("asks" if action == "buy" else "bids") or []
+    if not levels:
+        return False
+    best = float(levels[0][0])
+    return best <= price + 1e-9 if action == "buy" else best >= price - 1e-9
+
+
 async def send(bcast, symbol: str, platform: str, action: str, quantity: float, price: float,
                trade_id: str | None = None) -> dict:
-    """Send an outright limit order (live only) and keep it. Returns the order as kept. Raises ValueError."""
+    """Send an outright limit order and keep it: live with Live trading on, else a paper order. Returns
+    the order as kept. Raises ValueError."""
     check(platform, action, quantity, price)
     if not bcast.live_status()["on"]:
-        raise ValueError("Outright orders are live only: switch Live trading on first")
+        return await send_paper(bcast, symbol, platform, action, quantity, price)
     ids = bcast.instruments().get(symbol)
     if not ids:
         raise ValueError(f"{symbol} isn't a market on show now")
@@ -153,7 +186,8 @@ async def send(bcast, symbol: str, platform: str, action: str, quantity: float, 
     order = {"order_id": result.get("exchange_order_id"), "platform": platform, "symbol": symbol, "market": market,
              "is_yes": is_yes, "action": action, "price": price, "quantity": quantity, "filled": got,
              "avg_price": result.get("price") or (price if got else None), "fees": float(result.get("fee") or 0.0),
-             "status": result["status"], "trade_id": trade_id if fill is not None else None, "message": result.get("message")}
+             "status": result["status"], "trade_id": trade_id if fill is not None else None, "message": result.get("message"),
+             "paper": False}
     log.warning("Outright order from the ladder: %s %s %g %s at %.2f on %s%s: %s, filled %g", platform, action, quantity,
                 symbol, price, market, f" (hedging trade {trade_id})" if fill is not None else "", order["status"], got)
     if fill is not None and got > 0:
@@ -161,6 +195,44 @@ async def send(bcast, symbol: str, platform: str, action: str, quantity: float, 
     order |= await asyncio.to_thread(save_new, order)
     if order["status"] in OPEN and order["order_id"]:
         watch(bcast)
+    return order
+
+
+async def send_paper(bcast, symbol: str, platform: str, action: str, quantity: float, price: float) -> dict:
+    """A paper outright order: what the book on show offers at its limit fills now; the rest rests."""
+    ids = bcast.instruments().get(symbol)
+    if not ids:
+        raise ValueError(f"{symbol} isn't a market on show now")
+    market = ids.get(platform)
+    if not market:
+        raise ValueError(f"{symbol} has no {platform} market")
+    depth = bcast.depth(symbol, 20).get(platform)
+    if not depth or not (depth.get("bids") or depth.get("asks")):
+        raise ValueError(f"No {platform} prices for {symbol} yet")
+    got, avg, fees = take(depth, action, price, quantity, bcast.fee_rates(symbol).get(platform), platform)
+    order = {"order_id": f"paper-{uuid.uuid4().hex[:12]}", "platform": platform, "symbol": symbol, "market": market,
+             "is_yes": bool(ids.get("polymarket_is_yes", True)), "action": action, "price": price, "quantity": quantity,
+             "filled": got, "avg_price": avg, "fees": fees, "status": "filled" if got >= quantity - 1e-9 else "resting",
+             "trade_id": None, "message": None, "paper": True}
+    log.info("Paper outright order: %s %s %g %s at %.2f: %s, filled %g", platform, action, quantity, symbol, price,
+             order["status"], got)
+    order |= await asyncio.to_thread(save_new, order)
+    if order["status"] in OPEN:
+        watch(bcast)
+    return order
+
+
+def sync_paper(bcast, order: dict) -> dict:
+    """A resting paper order fills (all that's left, at its limit) once the other side of the book reaches it."""
+    depth = bcast.depth(order["symbol"], 1).get(order["platform"])
+    if order["status"] in OPEN and depth and reaches(depth, order["action"], order["price"]):
+        before = float(order.get("filled") or 0.0)
+        left = round(order["quantity"] - before, 6)
+        fee = paper_trading.leg_fee(order["platform"], order["price"], left, bcast.fee_rates(order["symbol"]).get(order["platform"])) or 0.0
+        order["avg_price"] = ((order.get("avg_price") or order["price"]) * before + order["price"] * left) / order["quantity"]
+        order["filled"], order["fees"], order["status"] = order["quantity"], float(order.get("fees") or 0.0) + fee, "filled"
+        log.info("Paper outright order %s (%s %s): %g more filled", order["order_id"], order["platform"], order["symbol"], left)
+        save(order)
     return order
 
 
@@ -230,6 +302,8 @@ async def read(order: dict) -> tuple[float, float | None, float | None, bool | N
 
 async def sync(bcast, order: dict) -> dict:
     """Read an order from its platform: take in its new fills (a hedge's onto its trade) and whether it rests."""
+    if order.get("paper"):
+        return await asyncio.to_thread(sync_paper, bcast, order)
     filled, avg, fees, resting = await read(order)
     new = round(filled - float(order.get("filled") or 0.0), 6)
     if new > 1e-9 and order.get("trade_id"):
@@ -248,6 +322,10 @@ async def sync(bcast, order: dict) -> dict:
 
 async def cancel(bcast, order: dict) -> dict:
     """Cancel a resting outright order; what it filled stays."""
+    if order.get("paper"):
+        order["status"] = "cancelled"
+        await asyncio.to_thread(save, order)
+        return order
     if order["platform"] == "Kalshi":
         key = common.kalshi_key()
         if key is None:

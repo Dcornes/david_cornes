@@ -202,6 +202,55 @@ MAX_GUARD_CENTS = 50.0
 MAX_FAST_PAUSE_SECONDS = 600  # the longest a fast market can be sat out
 
 
+class _Window:
+    """A running low and high of one contract's mids over a window of `seconds` (Moves.swing): the
+    mids set within it (monotonic deques: each mid goes in and out once) and the one in effect as it
+    began (the newest older than it)."""
+
+    def __init__(self) -> None:
+        self.now = -math.inf  # the latest moment asked about
+        self.last: tuple | None = None  # the newest mid taken in (the very entry: two can share a time)
+        self.order: deque = deque()  # the mids taken in, oldest first; the first may be the one in effect
+        self.highs: deque = deque()  # within the window: falling mids (the first, the highest)
+        self.lows: deque = deque()  # rising (the first, the lowest)
+
+    def swing(self, recent: deque, seconds: float, now: float) -> float:
+        self.now = now
+        new = []
+        for entry in reversed(recent):  # what's been recorded since last time (all of it, if that one was dropped since)
+            if entry is self.last:
+                break
+            new.append(entry)
+        if new:
+            self.last = new[0]
+        for at, mid in reversed(new):
+            self.order.append((at, mid))
+            while self.highs and self.highs[-1][1] <= mid:
+                self.highs.pop()
+            self.highs.append((at, mid))
+            while self.lows and self.lows[-1][1] >= mid:
+                self.lows.pop()
+            self.lows.append((at, mid))
+        start = now - seconds  # in the window: set at or after this
+        while len(self.order) > 1 and self.order[1][0] < start:  # keep only the newest before it: in effect as it began
+            self.order.popleft()
+        while self.highs and self.highs[0][0] < start:
+            self.highs.popleft()
+        while self.lows and self.lows[0][0] < start:
+            self.lows.popleft()
+        if not self.order:
+            return 0.0
+        low = high = self.order[-1][1]  # the latest, in effect now
+        first_at, first = self.order[0]
+        if first_at < start:
+            low, high = min(low, first), max(high, first)
+        if self.highs:
+            high = max(high, self.highs[0][1])
+        if self.lows:
+            low = min(low, self.lows[0][1])
+        return round(high - low, 4)
+
+
 class Moves:
     """Each contract's recent mids on each platform, for fast_market. Only changes are kept (each
     price update used to be, and the check went through all 10 s of them on every update: hundreds a
@@ -209,6 +258,7 @@ class Moves:
 
     def __init__(self) -> None:
         self.mids: dict[tuple[str, str], deque] = {}
+        self.windows: dict[tuple[str, str, float], "_Window"] = {}  # swing's running lows and highs
 
     def record(self, snapshot: dict, now: float | None = None) -> None:
         now = time.monotonic() if now is None else now
@@ -227,7 +277,21 @@ class Moves:
 
     def swing(self, symbol: str, platform: str, seconds: float, now: float | None = None) -> float:
         """How far its mid ranged over the last `seconds` (dollars): the mids set in that time, and
-        the one in effect as it began."""
+        the one in effect as it began. Kept as a running low and high for each window (a busy market
+        has hundreds of mids in one: going through them all on every update was most of a backtest's
+        time); the plain way when asked about an earlier moment than last time."""
+        now = time.monotonic() if now is None else now
+        recent = self.mids.get((symbol, platform))
+        if not recent:
+            return 0.0
+        key = (symbol, platform, seconds)
+        window = self.windows.get(key)
+        if window is None or now < window.now:
+            window = self.windows[key] = _Window()
+        return window.swing(recent, seconds, now)
+
+    def swing_plain(self, symbol: str, platform: str, seconds: float, now: float | None = None) -> float:
+        """swing, going through every mid (the reference the running one is tested against)."""
         now = time.monotonic() if now is None else now
         recent = self.mids.get((symbol, platform))
         if not recent:

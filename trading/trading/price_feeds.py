@@ -5,8 +5,12 @@ the extra markets, Kalshi's fees, and the background jobs behind the trading scr
 import asyncio
 import logging
 import os
+import sys
+import threading
+import traceback
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 
 import httpx
 from prediction_markets import compare, extras, kalshi, kalshi_ws, polymarket_us as pm_us, tls
@@ -385,11 +389,47 @@ def warm_tls() -> None:
     tls.context()
 
 
+STUCK_SECONDS = 15.0  # the event loop held up this long: every thread's stack is written to STUCK_FILE
+STUCK_FILE = Path(__file__).resolve().parents[2] / ".cache" / "stuck-loop.txt"  # git-ignored
+
+
+def watch_stuck(beat: list[float], stop: threading.Event) -> None:
+    """A thread of its own: when the event loop hasn't ticked (beat[0]) for STUCK_SECONDS, write every
+    thread's stack to STUCK_FILE, once a hold-up, to see what it waits on (a hang uses no CPU)."""
+    written = False
+    while not stop.wait(1.0):
+        stuck = time.monotonic() - beat[0] > STUCK_SECONDS
+        if stuck and not written:
+            try:
+                STUCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+                with open(STUCK_FILE, "a", encoding="utf-8") as f:
+                    f.write(f"\n=== {datetime.now().isoformat(timespec='seconds')}: the event loop held up over {STUCK_SECONDS:g}s ===\n")
+                    frames = sys._current_frames()
+                    for thread in threading.enumerate():
+                        frame = frames.get(thread.ident)
+                        if frame is not None:
+                            f.write(f"\n--- {thread.name} ---\n" + "".join(traceback.format_stack(frame)))
+                log.error("The event loop has been held up over %gs: stacks written to %s", STUCK_SECONDS, STUCK_FILE)
+            except Exception:
+                log.exception("Couldn't write the stuck event loop's stacks")
+        written = stuck
+
+
 async def watch_lag(every: float = 0.25) -> None:
     """Log whenever the event loop was held up (something slow ran without letting others run):
     the platforms' websockets drop when their keepalive pings go unanswered. Until cancelled."""
     loop = asyncio.get_running_loop()
+    beat, stop = [time.monotonic()], threading.Event()
+    threading.Thread(target=watch_stuck, args=(beat, stop), name="stuck-loop watch", daemon=True).start()
+    try:
+        await _watch_lag(loop, every, beat)
+    finally:
+        stop.set()
+
+
+async def _watch_lag(loop, every: float, beat: list[float]) -> None:
     while True:
+        beat[0] = time.monotonic()
         start = loop.time()
         await asyncio.sleep(every)
         late = loop.time() - start - every

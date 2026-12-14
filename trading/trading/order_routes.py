@@ -769,8 +769,8 @@ async def outright_orders() -> dict:
 
 @router.post("/trading/outright")
 async def send_outright(request: OutrightRequest) -> dict:
-    """Send a limit order on one platform from the outright ladder (live only; outright.send): a real
-    order. An unhedged trade's hedge has its fills recorded on the trade."""
+    """Send a limit order on one platform from the ladder or order entry (outright.send): a real order
+    with Live trading on, else a paper one. An unhedged trade's hedge has its fills recorded on the trade."""
     if request.trade_id:
         async with kalshi_hedge.lock(request.trade_id):
             return await _send_outright(request)

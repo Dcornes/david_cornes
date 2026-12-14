@@ -20,7 +20,7 @@ import { PositionsView } from './positions-view';
 import { TradesView } from './trades-view';
 import { ExchangeOrdersView } from './exchange-orders';
 import { OrdersSent } from './orders-sent';
-import { OutrightHint, OutrightLadder } from './outright-ladder';
+import { OUTRIGHT_PLATFORMS, OutrightHint, OutrightLadder, OutrightPlatform } from './outright-ladder';
 import { SettingsView } from './settings-view';
 import { GroupPicker, picked } from './group-picker';
 import { LatencyView } from './latency-view';
@@ -346,7 +346,7 @@ export class TradingPage implements OnInit, OnDestroy {
   });
 
   /** The order entry panel's tab: one order, or a range of them. */
-  protected readonly entryTab = signal<'single' | 'range'>('single');
+  protected readonly entryTab = signal<'single' | 'range' | 'outright'>('single');
   /** A range of orders: `quantity` each, from one price to another `stepCents` apart. */
   protected readonly range: RangeTicket = { side: 'buy', fromCents: null, toCents: null, stepCents: 1, quantity: 10, clip: null };
   /** Which end of the range a click on the ladder fills in next. */
@@ -796,12 +796,21 @@ export class TradingPage implements OnInit, OnDestroy {
   });
   /** The unhedged trade the outright ladder was opened from (its short leg), if it was. */
   protected readonly outrightHint = signal<OutrightHint | null>(null);
+  /** The ladder panel's view: each platform's book on the contract's price, or the Kalshi − Polymarket spread's. */
+  protected readonly ladderMode = signal<'outright' | 'spread'>('outright');
+  /** Order entry's Outright tab: one platform alone. */
+  protected readonly outrightPlatforms = OUTRIGHT_PLATFORMS;
+  protected outright: { platform: OutrightPlatform; limitCents: number | null; quantity: number } = { platform: 'Kalshi', limitCents: null, quantity: 10 };
+  protected readonly sendingOutright = signal(false);
+  protected readonly outrightError = signal('');
+  protected readonly outrightSent = signal('');
 
   /** An unhedged trade's link on the Trades tab: its market on the trading screen, the outright ladder open on its short leg. */
   protected async openLadder(hint: OutrightHint): Promise<void> {
     this.outrightHint.set(hint);
-    if (this.layout().columns.some((c) => c.panels.some((p) => p.id === 'outright' && p.collapsed))) {
-      this.setLayout(toggleCollapsed(this.layout(), 'outright'));
+    this.ladderMode.set('outright');
+    if (this.layout().columns.some((c) => c.panels.some((p) => p.id === 'ladder' && p.collapsed))) {
+      this.setLayout(toggleCollapsed(this.layout(), 'ladder'));
     }
     await this.viewMarket(hint.symbol);
     setTimeout(() => document.querySelector('app-outright-ladder')?.scrollIntoView({ block: 'start', behavior: 'smooth' }));
@@ -1054,6 +1063,50 @@ export class TradingPage implements OnInit, OnDestroy {
    * after both platforms' fees (the gold lines): fills that close net little or lose to fees. Null: fine, or not known. */
   protected feeGuard(): string | null {
     return feeGuard(this.ticket.limitCents, this.breakeven(), FEE_GUARD_CENTS);
+  }
+
+  /** Order entry's outright order: a limit order on one platform (paper, or live with Live trading on). */
+  protected async placeOutright(action: 'buy' | 'sell'): Promise<void> {
+    this.outrightError.set('');
+    this.outrightSent.set('');
+    const symbol = this.symbol();
+    const cents = Number(this.outright.limitCents);
+    const quantity = Number(this.outright.quantity);
+    if (!symbol) {
+      return;
+    }
+    if (this.outright.limitCents == null || !Number.isInteger(cents) || cents < 1 || cents > 99) {
+      this.outrightError.set('The limit must be a whole cent, 1 to 99');
+      return;
+    }
+    if (!Number.isInteger(quantity) || quantity < 1) {
+      this.outrightError.set('The quantity must be a whole number of contracts, 1 or more');
+      return;
+    }
+    const live = !!this.liveTrading()?.on;
+    if (live && !confirm(`${action === 'buy' ? 'Buy' : 'Sell'} ${quantity} ${symbol} on ${this.outright.platform} at ${cents}¢: a live order, real money?`)) {
+      return;
+    }
+    this.sendingOutright.set(true);
+    try {
+      const response = await fetch('/api/predictions/trading/outright', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ symbol, platform: this.outright.platform, action, quantity, price: cents / 100 }),
+      });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        this.outrightError.set(typeof body.detail === 'string' ? body.detail : `Not sent (HTTP ${response.status})`);
+        return;
+      }
+      const o = body.order;
+      this.outrightSent.set(`${o.paper ? 'Paper' : 'Live'} ${o.platform} ${o.action} ${o.quantity} at ${cents}¢: ${o.status}`
+        + `${o.filled ? `, ${o.filled} filled` : ''}${o.avg_price != null && o.filled ? ` at ${(o.avg_price * 100).toFixed(1)}¢ avg` : ''}${o.message ? ` · ${o.message}` : ''}`);
+    } catch {
+      this.outrightError.set("Couldn't reach the server; check the platform before sending again");
+    } finally {
+      this.sendingOutright.set(false);
+    }
   }
 
   protected async place(side: 'buy' | 'sell'): Promise<void> {

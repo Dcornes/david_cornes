@@ -948,3 +948,20 @@
   background: color-mix(in srgb, #d4a017 12%, transparent);
   font-size: 0.8rem;
 }
+
+.ladder-modes {
+  display: inline-flex;
+  margin-bottom: 0.4rem;
+}
+
+.ladder-modes button {
+  padding: 0.15rem 0.8rem;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  cursor: pointer;
+}
+
+.ladder-modes button[aria-selected='true'] {
+  background: color-mix(in srgb, var(--accent, #257de0) 25%, var(--surface));
+  font-weight: 700;
+}

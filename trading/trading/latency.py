@@ -114,7 +114,20 @@ def record(metric: str, ms: float, mode: str | None = None) -> None:
     """One measurement. mode ("paper" or "live"): an order's step, kept apart for each mode (the tab
     shows the mode the screen is in); None: the whole server's (handling prices, stalls), shown in both."""
     with _lock:
+        _take_gc_pauses()
         _metrics.setdefault(f"{mode}/{metric}" if mode else metric, Metric()).add(ms)
+
+
+# Full garbage collections' pauses (ms), from _gc_callback: taken in under _lock by the next record or snapshot.
+# The callback can't take _lock itself: a collection can start inside anything that allocates, including code
+# holding _lock (record making a Metric), and the lock isn't re-entrant: the server hung there (2026-12-14).
+_gc_pauses: deque[float] = deque()
+
+
+def _take_gc_pauses() -> None:
+    """With _lock held: the pauses noted since, into gc_pause."""
+    while _gc_pauses:
+        _metrics.setdefault("gc_pause", Metric()).add(_gc_pauses.popleft())
 
 
 def timed(metric: str, fn, *args, mode: str | None = None, **kwargs):
@@ -261,7 +274,7 @@ def _gc_callback(phase: str, info: dict) -> None:
     if phase == "start":
         _gc_started = time.perf_counter()
     elif _gc_started is not None:
-        record("gc_pause", (time.perf_counter() - _gc_started) * 1000)
+        _gc_pauses.append((time.perf_counter() - _gc_started) * 1000)  # no lock here (see _gc_pauses)
         _gc_started = None
         _freeze_due = True
 
@@ -285,8 +298,9 @@ def snapshot(mode: str | None = None) -> dict:
     """Everything measured. mode: the whole server's metrics plus that mode's order steps (named
     without the mode); None: every metric, order steps named "paper/check", "live/round_trip:Kalshi"."""
     with _lock:
+        _take_gc_pauses()
         metrics = {}
-        for name, m in _metrics.items():
+        for name, m in list(_metrics.items()):
             own, _, step = name.rpartition("/")
             if mode is None or not own:
                 metrics[name] = m.summary()

@@ -99,3 +99,22 @@ def test_stall_watch_samples_every_thread_while_stalled():
     stop.set()
     assert any(k.startswith("busy-helper: ") for k in watch.threads)
     assert "threads" in watch.summary()
+
+
+def test_a_full_collection_inside_record_does_not_wait_on_its_own_lock() -> None:
+    # 2026-12-14: record held the lock while making a Metric, a full collection began there, and the gc
+    # callback's record waited on the same lock on the same thread: the server hung
+    import threading
+    latency._gc_callback("start", {"generation": 2})
+    done = threading.Event()
+
+    def held() -> None:
+        with latency._lock:
+            latency._gc_callback("stop", {"generation": 2})  # as if collected inside record
+        done.set()
+
+    thread = threading.Thread(target=held, daemon=True)
+    thread.start()
+    assert done.wait(2), "the gc callback waited on the lock it was called under"
+    latency.record("check", 1.0)
+    assert latency.snapshot()["metrics"]["gc_pause"]["count"] >= 1

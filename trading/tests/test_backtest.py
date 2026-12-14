@@ -84,7 +84,7 @@ def test_the_search_holds_back_the_newest_and_keeps_the_current_settings_on_a_ti
     football = found["football"]
     assert football["units"] == 5 and football["current"]["values"] == {}
     assert football["best"]["values"] == {}  # 1 fill a unit: too few for any suggestion (MIN_FILLS), so the current settings
-    assert seen[-1][0] == seen[-1][1] == 5 * 7 + 5  # each unit under 7 settings, then the best again for its fills
+    assert seen[0] == (0, 40) and seen[-1] == (40, 40)  # each unit under 7 settings, then the best again for its fills
     assert football["leagues"] == {}  # one league, all the group's: the group's search is the league's
 
 
@@ -99,3 +99,18 @@ def test_findings_split_fills_by_each_feature() -> None:
 def test_a_markets_final_price_skips_the_trades_after_its_last_book() -> None:
     ticks = [(T0, "KX-MIA", book(0.97, 0.99), P), (T0 + 1, "KX-MIA", None, Print(0.98, 2, "buy"))]
     assert backtest.final_mid(ticks, "KX-MIA") == 1.0  # its last book's mid, 98¢: decided
+
+
+def test_a_search_is_running_while_it_beats_even_after_the_server_restarts(tmp_path, monkeypatch) -> None:
+    import json, os, time
+    from trading import backtest_job
+    monkeypatch.setattr(backtest_job, "JOBS_DIR", tmp_path)
+    monkeypatch.setattr(backtest_job, "_running", {})  # a server restart: nothing started here
+    path = backtest_job.path_of("20261214-0700-abc")
+    path.write_text(json.dumps({"id": "20261214-0700-abc", "state": "running", "done": 5, "total": 10}))
+    backtest_job.beat_of(path).write_text("now")
+    assert backtest_job.read("20261214-0700-abc")["state"] == "running"
+    old = time.time() - backtest_job.STALE_SECONDS - 5
+    os.utime(backtest_job.beat_of(path), (old, old))  # no beat for a while: gone
+    body = backtest_job.read("20261214-0700-abc")
+    assert body["state"] == "failed" and "stopped before it finished" in body["error"]

@@ -16,11 +16,12 @@ describe('OutrightLadder', () => {
     return fetchMock;
   }
 
-  function render(live = true, hint: OutrightHint | null = null) {
+  function render(enabled = true, hint: OutrightHint | null = null, paper = false) {
     const fixture = TestBed.createComponent(OutrightLadder);
     fixture.componentRef.setInput('symbol', 'Miami (FL) win');
     fixture.componentRef.setInput('books', books);
-    fixture.componentRef.setInput('live', live);
+    fixture.componentRef.setInput('enabled', enabled);
+    fixture.componentRef.setInput('paper', paper);
     fixture.componentRef.setInput('hint', hint);
     fixture.detectChanges();
     return fixture;
@@ -72,11 +73,24 @@ describe('OutrightLadder', () => {
     expect(posted(fetchMock)).toEqual([]);
   });
 
-  it('is shown but not clickable with live trading off', () => {
+  it('is shown but not clickable once the event has finished', () => {
     serving();
     const el = render(false).nativeElement as HTMLElement;
     expect(cell(el, 'buy on Kalshi at 41¢').disabled).toBe(true);
-    expect(el.textContent).toContain('Live only');
+    expect(el.textContent).toContain('trading is closed');
+  });
+
+  it('with live trading off, places paper orders', async () => {
+    const fetchMock = serving();
+    const fixture = render(true, null, true);
+    const el = fixture.nativeElement as HTMLElement;
+    expect(el.textContent).toContain('a paper limit order');
+    cell(el, 'buy on Polymarket at 42¢').click();
+    fixture.detectChanges();
+    expect(el.querySelector('.confirm')!.textContent).toContain('a paper limit order');
+    (el.querySelector('.confirm .send') as HTMLButtonElement).click();
+    await fixture.whenStable();
+    expect(posted(fetchMock)[0][1]).toEqual({ symbol: 'Miami (FL) win', platform: 'Polymarket', action: 'buy', quantity: 1, price: 0.42, trade_id: null });
   });
 
   it("opened from an unhedged trade, sets the short leg's side and size and sends the trade with it", async () => {

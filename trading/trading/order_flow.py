@@ -170,13 +170,22 @@ class OrderFlow:
             self.publish_paper()
 
     def instruments(self) -> dict[str, dict[str, str | None]]:
-        """Each contract's market on each platform: Kalshi's ticker and Polymarket's token."""
+        """Each contract's market on each platform: Kalshi's ticker and Polymarket's token. Kept until
+        the games or extra markets on show change (it's asked for on every resting check: building it
+        each time, for every market, was much of the event loop's time with many markets). Not to be
+        changed by callers."""
+        key = (tuple(map(id, self.matchups)), tuple(map(id, self.extras.values())))
+        cached = getattr(self, "_instruments", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
         found = {p.symbol: {"Kalshi": p.kalshi_ticker, "Polymarket": p.polymarket_market,
                             "polymarket_is_yes": p.polymarket_is_yes} for p in self.extras.values()}
-        return found | {compare.symbol(m): {"Kalshi": m.kalshi.tickers.get(m.kalshi.away),
-                                            "Polymarket": m.polymarket.market,
-                                            # whether the shown team is the Polymarket US market's YES
-                                            "polymarket_is_yes": m.polymarket.long == m.kalshi.away} for m in self.matchups}
+        found |= {compare.symbol(m): {"Kalshi": m.kalshi.tickers.get(m.kalshi.away),
+                                      "Polymarket": m.polymarket.market,
+                                      # whether the shown team is the Polymarket US market's YES
+                                      "polymarket_is_yes": m.polymarket.long == m.kalshi.away} for m in self.matchups}
+        self._instruments = (key, found)
+        return found
 
     def market_ids(self) -> tuple[dict[str, str], dict[str, list[tuple[str, bool]]]]:
         """Every market known (the games both ways round, the extra markets listed and streamed) by

@@ -82,4 +82,15 @@ describe('BacktestView', () => {
     ((fixture.nativeElement as HTMLElement).querySelector('.apply') as HTMLButtonElement).click();
     expect(applied).toEqual([{ football: { rest_edge_cents: 2, fast_move_cents: null }, 'football.nfl': { rest_edge_cents: 3 } }]);
   });
+
+  it('applies one sub group alone: its own suggestion, or the group\'s to it only', async () => {
+    serve();
+    const fixture = await render();
+    const applied: Suggestion[] = [];
+    fixture.componentInstance.apply.subscribe((s) => applied.push(s));
+    const buttons = [...(fixture.nativeElement as HTMLElement).querySelectorAll('.apply-sub')] as HTMLButtonElement[];
+    expect(buttons.map((b) => b.textContent!.trim())).toEqual(['Apply to NFL']); // college: too few recorded, no button
+    buttons[0].click();
+    expect(applied).toEqual([{ 'football.nfl': { rest_edge_cents: 3 } }]);
+  });
 });

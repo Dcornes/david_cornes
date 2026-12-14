@@ -255,6 +255,15 @@
                                     (move)="moveOrder($event)" (cancel)="cancel($event)" />
                   }
                   @case ('ladder') {
+                    <div class="ladder-modes" role="tablist" aria-label="Ladder">
+                      <button type="button" role="tab" [attr.aria-selected]="ladderMode() === 'outright'" (click)="ladderMode.set('outright')"
+                              title="Each platform's book on the contract's price: Kalshi left, Polymarket right">Outright</button>
+                      <button type="button" role="tab" [attr.aria-selected]="ladderMode() === 'spread'" (click)="ladderMode.set('spread')"
+                              title="The Kalshi − Polymarket spread's book: buy one platform, sell the other">Spread</button>
+                    </div>
+                    @if (ladderMode() === 'outright') {
+                      <app-outright-ladder [symbol]="symbol()" [books]="outrightBooks()" [enabled]="!isExpired()" [paper]="!liveTrading()?.on" [hint]="outrightHint()" />
+                    } @else {
                     <div class="ladder-trade" role="group" aria-label="Click to trade">
                       <label class="switch-label">
                         <input type="checkbox" [checked]="ladderTrading()" [disabled]="!paper() || isExpired()" (change)="ladderTrading.set($any($event.target).checked)" />
@@ -281,9 +290,7 @@
                     } @else if (depth() && depth()!.full_depth.length < 2) {
                       <p class="muted note">Only the best prices for {{ depth()!.full_depth.includes('Kalshi') ? 'Polymarket' : 'Kalshi' }} (no live order book).</p>
                     }
-                  }
-                  @case ('outright') {
-                    <app-outright-ladder [symbol]="symbol()" [books]="outrightBooks()" [live]="!!liveTrading()?.on && !isExpired()" [hint]="outrightHint()" />
+                    }
                   }
                   @case ('entry') {
                     @if (isExpired()) {
@@ -292,7 +299,41 @@
                     <div class="entry-tabs" role="tablist" aria-label="Order entry">
                       <button type="button" role="tab" [attr.aria-selected]="entryTab() === 'single'" (click)="entryTab.set('single')">Order</button>
                       <button type="button" role="tab" [attr.aria-selected]="entryTab() === 'range'" (click)="entryTab.set('range')">Range</button>
+                      <button type="button" role="tab" [attr.aria-selected]="entryTab() === 'outright'" (click)="entryTab.set('outright')"
+                              title="One platform alone: Kalshi or Polymarket">Outright</button>
                     </div>
+                    @if (entryTab() === 'outright') {
+                      <div class="ticket outright" role="tabpanel" aria-label="An outright order on one platform">
+                        <span class="ticket-book">{{ symbol() }} · one platform</span>
+                        <div class="sides" role="radiogroup" aria-label="Platform">
+                          @for (p of outrightPlatforms; track p) {
+                            <button type="button" role="radio" [attr.aria-checked]="outright.platform === p" (click)="outright.platform = p">{{ p }}</button>
+                          }
+                        </div>
+                        <label>
+                          Limit (¢)
+                          <input name="outrightLimit" type="number" step="1" min="1" max="99" [(ngModel)]="outright.limitCents" />
+                        </label>
+                        <label>
+                          Qty
+                          <input name="outrightQuantity" type="number" step="1" min="1" [(ngModel)]="outright.quantity" />
+                        </label>
+                        <div class="buttons">
+                          <button type="button" class="buy" [disabled]="isExpired() || sendingOutright()" (click)="placeOutright('buy')">Buy</button>
+                          <button type="button" class="sell" [disabled]="isExpired() || sendingOutright()" (click)="placeOutright('sell')">Sell</button>
+                        </div>
+                        @if (outrightError()) {
+                          <p class="error" role="alert">{{ outrightError() }}</p>
+                        }
+                        @if (outrightSent()) {
+                          <p class="muted note" role="status">{{ outrightSent() }}</p>
+                        }
+                        <p class="muted note">
+                          {{ liveTrading()?.on ? 'A live limit order: real money.' : 'A paper order, filled against the book on show.' }}
+                          It takes what's offered at the limit or better; the rest rests (cancel it under the ladder's Outright view).
+                        </p>
+                      </div>
+                    } @else {
                     @if (entryTab() === 'range') {
                       @let plan = rangePlan();
                       <div class="ticket range" role="tabpanel" aria-label="A range of orders on Kalshi − Polymarket">
@@ -416,6 +457,7 @@
                         Paper trading: nothing is sent to Kalshi or Polymarket.
                       }
                     </p>
+                    }
                   }
                 }
               </div>

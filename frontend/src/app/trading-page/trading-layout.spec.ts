@@ -6,7 +6,7 @@ describe('the trading layout', () => {
   it('starts as drawn: charts left, books and order entry right', () => {
     expect(ids(defaultLayout())).toEqual([
       ['prices', 'spread'],
-      ['ladder', 'entry', 'outright'],
+      ['ladder', 'entry'],
     ]);
   });
 
@@ -15,7 +15,7 @@ describe('the trading layout', () => {
     expect(ids(down)[0]).toEqual(['spread', 'prices']);
     const across = movePanel(defaultLayout(), 'entry', 0, 0);
     expect(ids(across)[0][0]).toBe('entry');
-    expect(ids(across)[1]).toEqual(['ladder', 'outright']);
+    expect(ids(across)[1]).toEqual(['ladder']);
   });
 
   it('makes a new column, up to the most allowed, and drops empty ones', () => {
@@ -45,6 +45,11 @@ describe('the trading layout', () => {
     expect(panels.some((p) => (p.id as string) === 'orders')).toBe(false);
   });
 
+  it("drops an older layout's outright ladder: it's the ladder's Outright view now", () => {
+    const old = { columns: [{ width: 1, panels: [{ id: 'ladder', height: 600 }, { id: 'outright', height: 700 }, { id: 'entry', height: 270 }] }] };
+    expect(ids(parseLayout(JSON.stringify(old)))).toEqual([['ladder', 'entry', 'prices', 'spread']]);
+  });
+
   it('keeps heights within limits, collapses panels and shares width between columns', () => {
     const tall = resizePanel(defaultLayout(), 'prices', 5000);
     expect(tall.columns[0].panels[0].height).toBe(1600);
@@ -58,8 +63,8 @@ describe('the trading layout', () => {
     const saved = JSON.stringify({ columns: [{ width: 2, panels: [{ id: 'entry', height: 300 }, { id: 'nope', height: 1 }, { id: 'entry', height: 1 }] }] });
     const layout = parseLayout(saved);
     expect(layout.columns[0].panels[0]).toEqual({ id: 'entry', height: 300, collapsed: false });
-    expect(layout.columns[0].panels.length).toBe(5);
-    expect(layout.columns[0].panels.at(-1)).toEqual({ id: 'outright', height: 700 }); // a new panel, at its own height
+    expect(layout.columns[0].panels.length).toBe(4);
+    expect(layout.columns[0].panels.at(-1)).toEqual({ id: 'ladder', height: 820 }); // a missing panel, at its own height
     expect(parseLayout('not json')).toEqual(defaultLayout());
     expect(parseLayout(null)).toEqual(defaultLayout());
   });

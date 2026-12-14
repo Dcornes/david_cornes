@@ -734,6 +734,8 @@ def search(units: list[Unit], options: auto_trader.Options, keys: list[str], cou
     tries = {family: candidates({}, keys, count, seed=1) for family in scopes}
     steps = [(u.key, values, False) for family, s in scopes.items() for u in s["*"] for values in tries[family]]
     total_steps = len(steps) + sum(len(s["*"]) for s in scopes.values())
+    if progress is not None:
+        progress(0, total_steps)  # the total, before any step (a runner reports its own as it goes)
     results: dict = {}
     done = 0
     for (key, values, _), result in zip(steps, runner(steps)):

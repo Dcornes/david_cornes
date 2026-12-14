@@ -452,3 +452,17 @@ def test_the_most_volatile_or_hand_ticked_markets_are_picked() -> None:
     assert trader.select(markets) == ["b"]  # ticked, whatever its volume; c has no fee rate
     with pytest.raises(ValueError):
         auto_trader.check_settings(1, 0.01, 0, 1, "sideways")
+
+
+def test_a_markets_swing_kept_as_it_goes_matches_going_through_every_mid() -> None:
+    import random
+    rng = random.Random(7)
+    moves = auto_trader.Moves()
+    now, mid = 1000.0, 0.5
+    for _ in range(4000):
+        now += rng.choice([0.0, 0.01, 0.05, 0.3, 1.5, 4.0])  # some at the same moment, some gaps past the window
+        mid = min(0.99, max(0.01, round(mid + rng.choice([-0.02, -0.01, 0.0, 0.01, 0.03]), 2)))
+        moves.record({"symbol": "s", "exchanges": [{"exchange": "Kalshi", "bid": mid - 0.005, "ask": mid + 0.005}]}, now=now)
+        for seconds in (1.0, 2.0, 10.0):
+            later = now + rng.choice([0.0, 0.2, 0.9])
+            assert moves.swing("s", "Kalshi", seconds, later) == moves.swing_plain("s", "Kalshi", seconds, later)

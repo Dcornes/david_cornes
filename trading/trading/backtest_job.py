@@ -11,6 +11,7 @@ import os
 import pickle
 import subprocess
 import sys
+import threading
 import time
 import traceback
 import uuid
@@ -20,8 +21,10 @@ log = logging.getLogger(__name__)
 
 JOBS_DIR = Path(__file__).resolve().parents[2] / ".cache" / "backtests"  # git-ignored
 WRITE_SECONDS = 2.0
-MAX_WORKERS = 8  # processes a search runs settings on (each holds every recording: about 1 GB with Bitcoin's)
-_running: dict[str, subprocess.Popen] = {}
+MAX_WORKERS = 8  # processes a search runs settings on (each holds every recording: about 2 GB with Bitcoin's)
+BEAT_SECONDS = 5.0  # a running search touches its beat file this often
+STALE_SECONDS = 30.0  # and is taken as gone (killed, the computer restarted) after this long without
+_running: dict[str, subprocess.Popen] = {}  # started by this server process (a restart forgets them: the beat file doesn't)
 
 
 def path_of(job_id: str) -> Path:
@@ -47,9 +50,24 @@ def start(params: dict, options, quantity: int) -> dict:
     write(path, body)
     env = os.environ | {"PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
     flags = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    _running[job_id] = subprocess.Popen([sys.executable, "-m", "trading.backtest_job", str(path)], env=env,
-                                        creationflags=flags, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    beat_of(path).write_text(str(time.time()))  # alive while it starts up
+    process = _running[job_id] = subprocess.Popen([sys.executable, "-m", "trading.backtest_job", str(path)], env=env,
+                                                  creationflags=flags, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    (JOBS_DIR / f"{job_id}.pid").write_text(str(process.pid))  # to stop it after a server restart
     return body
+
+
+def beat_of(path: Path) -> Path:
+    return path.with_suffix(".beat")
+
+
+def alive(job_id: str) -> bool:
+    """Whether its process is still going: started here and not ended, or touching its beat file."""
+    process = _running.get(job_id)
+    if process is not None and process.poll() is None:
+        return True
+    beat = beat_of(path_of(job_id))
+    return beat.exists() and time.time() - beat.stat().st_mtime < STALE_SECONDS
 
 
 def read(job_id: str) -> dict:
@@ -57,8 +75,7 @@ def read(job_id: str) -> dict:
     if not path.exists():
         raise KeyError(job_id)
     body = json.loads(path.read_text())
-    process = _running.get(job_id)
-    if body.get("state") in ("starting", "loading", "running") and (process is None or process.poll() is not None):
+    if body.get("state") in ("starting", "loading", "running") and not alive(job_id):
         body["state"] = "failed"
         body.setdefault("error", "the search stopped before it finished (the server restarted, or it was stopped)")
     return body
@@ -79,14 +96,19 @@ def jobs() -> list[dict]:
 
 
 def stop(job_id: str) -> None:
-    process = _running.pop(job_id, None)
-    if process is not None and process.poll() is None:
-        if os.name == "nt":  # its children too: a venv's python.exe is a launcher, the search (and its workers) under it
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], capture_output=True,
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        else:
-            process.kill()
     path = path_of(job_id)
+    process = _running.pop(job_id, None)
+    pid_file = JOBS_DIR / f"{job_id}.pid"
+    pid = process.pid if process is not None else int(pid_file.read_text()) if pid_file.exists() else None
+    if pid is not None and (process is None or process.poll() is None) and alive(job_id):
+        if os.name == "nt":  # its children too: a venv's python.exe is a launcher, the search (and its workers) under it
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        elif process is not None:
+            process.kill()
+        else:
+            os.killpg(os.getpgid(pid), 9) if hasattr(os, "killpg") else os.kill(pid, 9)
+    beat_of(path).unlink(missing_ok=True)
     if path.exists():
         body = json.loads(path.read_text())
         if body.get("state") not in ("done", "failed"):
@@ -102,12 +124,21 @@ def _start_worker(units_path: str, options, quantity: int, fill_model: str, dela
     _worker.update(units={u.key: u for u in units}, args=(options, quantity, fill_model, delays))
 
 
-def _run(step: tuple):
+def _run(steps: list[tuple]) -> list:
+    """A batch of a search's steps (a unit under some settings), in a worker process."""
     from trading import backtest
 
-    key, values, want_trades = step
     options, quantity, fill_model, delays = _worker["args"]
-    return backtest.run_unit(_worker["units"][key], options, values, quantity, fill_model, delays, want_trades)
+    return [backtest.run_unit(_worker["units"][key], options, values, quantity, fill_model, delays, want_trades)
+            for key, values, want_trades in steps]
+
+
+def _beat(path: Path, stop: threading.Event) -> None:
+    while not stop.wait(BEAT_SECONDS):
+        try:
+            beat_of(path).write_text(str(time.time()))
+        except OSError:
+            pass
 
 
 def workers() -> int:
@@ -121,6 +152,8 @@ def main(path: Path) -> None:
     db.use_dev_database()
     body = json.loads(path.read_text())
     params = body["params"]
+    beating = threading.Event()
+    threading.Thread(target=_beat, args=(path, beating), daemon=True).start()
     try:
         fields = {f.name for f in dataclasses.fields(auto_trader.Options)}
         options = auto_trader.Options(**{k: v for k, v in body["options"].items() if k in fields})
@@ -141,7 +174,7 @@ def main(path: Path) -> None:
         last = [time.monotonic()]
 
         def progress(done: int, total: int) -> None:
-            body["done"], body["total"] = done, total
+            body["done"], body["total"] = max(done, body.get("done") or 0), total  # the runner counts batches as they finish
             if time.monotonic() - last[0] >= WRITE_SECONDS:
                 last[0] = time.monotonic()
                 write(path, body)
@@ -150,13 +183,25 @@ def main(path: Path) -> None:
         units_path = path.with_suffix(".units")
         with open(units_path, "wb") as f:
             pickle.dump(units, f, protocol=pickle.HIGHEST_PROTOCOL)
-        from concurrent.futures import ProcessPoolExecutor
+        from concurrent.futures import ProcessPoolExecutor, as_completed
 
         try:
             with ProcessPoolExecutor(workers(), initializer=_start_worker,
                                      initargs=(str(units_path), options, quantity, fill_model, delays)) as pool:
-                def runner(steps: list[tuple]):
-                    return pool.map(_run, steps, chunksize=max(1, min(64, len(steps) // (workers() * 8))))
+                def runner(steps: list[tuple]) -> list:
+                    """The steps' results in order, the batches spread over the workers; progress as each
+                    batch finishes, in whatever order (one slow batch doesn't hold the count back)."""
+                    size = max(1, min(64, len(steps) // (workers() * 8)))
+                    batches = [steps[i:i + size] for i in range(0, len(steps), size)]
+                    futures = {pool.submit(_run, batch): n for n, batch in enumerate(batches)}
+                    out: list = [None] * len(batches)
+                    base, finished = body.get("done") or 0, 0
+                    for future in as_completed(futures):
+                        n = futures[future]
+                        out[n] = future.result()
+                        finished += len(batches[n])
+                        progress(base + finished, body.get("total") or 0)
+                    return [result for batch in out for result in batch]
 
                 results = backtest.search(units, options, keys, count, quantity, fill_model, delays, progress, runner)
         finally:
@@ -166,6 +211,9 @@ def main(path: Path) -> None:
     except Exception as error:
         write(path, body | {"state": "failed", "finished": time.time(), "error": f"{error.__class__.__name__}: {error}",
                             "trace": traceback.format_exc()[-2000:]})
+    finally:
+        beating.set()
+        beat_of(path).unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
