@@ -463,7 +463,7 @@ async def backtests() -> dict:
     if await asyncio.to_thread(backtest_job.queued):
         keep_pumping()  # after a restart, the queue's waiting with nothing to start it
     return {"recordings": found, "space": backtest.SPACE, "fill_models": backtest.FILL_MODELS,
-            "delays": vars(backtest.Delays.measured()), "min_league_units": backtest.MIN_LEAGUE_UNITS,
+            "delays": vars(backtest.Delays()), "measured_delays": backtest.Delays.medians(), "min_league_units": backtest.MIN_LEAGUE_UNITS,
             "max_workers": backtest_job.workers(), "total_workers": await asyncio.to_thread(backtest_job.total_workers),
             "families": [auto_trader.BTC_FAMILY if g in auto_trader.BTC_GROUP_IDS else g for g in auto_trader.INSTRUMENT_GROUPS
                          if g not in auto_trader.BTC_GROUP_IDS[1:]],
@@ -476,7 +476,7 @@ async def start_backtest(request: BacktestRequest) -> dict:
     check, a robustness check of one set of settings (backtest.robustness)."""
     if request.fill_model not in backtest.FILL_MODELS:
         raise HTTPException(422, f"the fill model must be one of {', '.join(backtest.FILL_MODELS)}")
-    delays = request.delays or vars(backtest.Delays.measured())
+    delays = request.delays or vars(backtest.Delays())
     if any(not 0 <= float(delays.get(k, 0)) <= 10 for k in ("place", "cancel", "hedge")):
         raise HTTPException(422, "each order time must be 0 to 10 seconds")
     if request.workers is not None and not 1 <= request.workers <= backtest_job.workers():

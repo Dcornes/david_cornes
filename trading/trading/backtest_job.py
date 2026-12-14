@@ -157,10 +157,22 @@ def pump() -> list[str]:
             need = need_of(body)
             if need > free:
                 break
+            if not claim(body["id"]):
+                continue  # a search just ended took it on (main's chain): it's going already
             launch(body)
             free -= need
             started.append(body["id"])
         return started
+
+
+def claim(job_id: str) -> bool:
+    """Take a queued search on, once: the server's pump starting it, or a search that just ended running it
+    next in its own process (main), whichever is first. False if it's taken already."""
+    try:
+        os.close(os.open(path_of(job_id).with_suffix(".claim"), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        return True
+    except FileExistsError:
+        return False
 
 
 def launch(body: dict) -> None:
@@ -235,7 +247,7 @@ def jobs() -> list[dict]:
             body = read(path.stem)
         except (KeyError, ValueError, OSError):
             continue
-        brief = {k: body.get(k) for k in ("id", "state", "started", "finished", "done", "total", "params", "error", "running_at", "queued_at")}
+        brief = {k: body.get(k) for k in ("id", "state", "started", "finished", "done", "total", "params", "error", "running_at", "queued_at", "data_from")}
         if (body.get("params") or {}).get("check"):
             brief["groups"] = {}  # not a search: no cards
             brief["check"] = check_brief((body.get("results") or {}).get("check") or {}) if body.get("results") else None
@@ -254,7 +266,7 @@ def remove(job_id: str) -> None:
         raise KeyError(job_id)
     if read(job_id).get("state") in ACTIVE + ("queued",):
         raise ValueError("It's still running or queued: stop it first")
-    for suffix in (".json", ".beat", ".pid", ".units", ".tmp", ".note"):
+    for suffix in (".json", ".beat", ".pid", ".units", ".tmp", ".note", ".claim"):
         path.with_suffix(suffix).unlink(missing_ok=True)
     _running.pop(job_id, None)
 
@@ -275,6 +287,8 @@ def stop(job_id: str) -> None:
     beat_of(path).unlink(missing_ok=True)
     if path.exists():
         body = json.loads(path.read_text())
+        if body.get("state") == "queued" and not claim(job_id):  # taken on just now: stopped as it starts
+            body = json.loads(path.read_text())
         if body.get("state") not in ("done", "failed"):
             write(path, body | {"state": "failed", "error": "taken off the queue" if body.get("state") == "queued" else "stopped"})
     pump()  # its workers are free
@@ -282,17 +296,18 @@ def stop(job_id: str) -> None:
 _worker: dict = {}
 
 
-def _start_worker(units_path: str, options, quantity: int, fill_model: str, delays) -> None:
+def _start_worker(units_path: str) -> None:
     with open(units_path, "rb") as f:
         units = pickle.load(f)
-    _worker.update(units={u.key: u for u in units}, args=(options, quantity, fill_model, delays))
+    _worker.update(units={u.key: u for u in units})
 
 
-def _run(steps: list[tuple]) -> list:
-    """A batch of a search's steps (a unit under some settings), in a worker process."""
+def _run(steps: list[tuple], args: tuple | None = None) -> list:
+    """A batch of a search's steps (a unit under some settings), in a worker process. args: the search's
+    (settings, quantity, fill model, order times), sent with each batch: a worker outlives its search (main's chain)."""
     from trading import backtest
 
-    options, quantity, fill_model, delays = _worker["args"]
+    options, quantity, fill_model, delays = args or _worker["args"]
     return [backtest.run_unit(_worker["units"][key], options, values, quantity, fill_model, delays, want_trades, how[0] if how else None)
             for key, values, want_trades, *how in steps]
 
@@ -332,10 +347,11 @@ def seen_by(job_id: str | None) -> set[str] | None:
     return {u["key"] for u in units} if units else None
 
 
-def _beat(path: Path, stop: threading.Event) -> None:
+def _beat(paths: list[Path], stop: threading.Event) -> None:
+    """Touch the beat file of the search running now (paths[0]: main moves it on along its chain)."""
     while not stop.wait(BEAT_SECONDS):
         try:
-            beat_of(path).write_text(str(time.time()))
+            beat_of(paths[0]).write_text(str(time.time()))
         except OSError:
             pass
 
@@ -347,30 +363,118 @@ def workers(requested: int | None = None) -> int:
     return most if requested is None else max(1, min(most, int(requested)))
 
 
+CHAIN_SECONDS = 2 * 3600  # recordings loaded this recently are used again for the next search queued
+
+
+@dataclasses.dataclass
+class Loaded:
+    """What a search process has loaded, for the searches it runs next (main's chain): every unit of the
+    recordings read, as loaded (before any search's own filters), and the workers holding them."""
+
+    ids: set
+    units: list
+    at: float  # when they were read (epoch seconds): a market still going then is left out as in progress
+    units_path: Path
+    pool: object = None
+    size: int = 0
+
+
+def units_for(params: dict, loaded: "Loaded") -> list:
+    """A search's units, from those loaded: its groups' (and a check's sub group's), without those still
+    in progress when they were loaded if it skips them."""
+    units = loaded.units
+    if params.get("skip_in_progress", True):
+        units = finished_units(units, loaded.at)
+    if params.get("families"):
+        units = [u for u in units if u.family in params["families"]]
+    check = params.get("check")
+    if check and check.get("sub"):
+        units = [u for u in units if u.sub == check["sub"]]
+    return units
+
+
+def needs(params: dict, listed: list[dict]) -> set:
+    """The recordings a search reads."""
+    return set(params.get("recordings") or [r["id"] for r in recordings_for(listed, params.get("families"), params.get("skip_in_progress", True))])
+
+
+def take_next(loaded: "Loaded", listed: list[dict]) -> dict | None:
+    """The search first in the queue, taken on here if it can run on what's loaded: its recordings all
+    loaded, recently enough, and its workers free. Else None, and the server's pump starts it as usual."""
+    waiting = queued()
+    if not waiting or time.time() - loaded.at > CHAIN_SECONDS:
+        return None
+    body = waiting[0]  # first come, first served, as pump does
+    if not needs(body.get("params") or {}, listed) <= loaded.ids:
+        return None
+    if need_of(body) > total_workers() - used_workers():
+        return None
+    return body if claim(body["id"]) else None
+
+
 def main(path: Path) -> None:
+    """Run the search in `path`; then, while the next one queued can run on the recordings loaded for it,
+    that one too, here: its recordings aren't read again, and its workers are kept if it wants as many."""
     from app import db
-    from trading import auto_trader, backtest
+    from trading import backtest
 
     db.use_dev_database()
-    body = json.loads(path.read_text())
-    params = body["params"]
+    paths = [path]
     beating = threading.Event()
-    threading.Thread(target=_beat, args=(path, beating), daemon=True).start()
+    threading.Thread(target=_beat, args=(paths, beating), daemon=True).start()
+    loaded: Loaded | None = None
+    try:
+        body = json.loads(path.read_text())
+        while True:
+            ok, loaded = run(path, body, loaded)
+            beat_of(path).unlink(missing_ok=True)
+            if not ok or loaded is None:
+                break
+            try:
+                listed = backtest.recordings()
+                found = take_next(loaded, listed)
+            except Exception:
+                log.warning("Couldn't look for a search to run next", exc_info=True)
+                found = None
+            if found is None:
+                break
+            path = path_of(found["id"])
+            body = found | {"state": "starting", "started": time.time(), "data_from": loaded.at}
+            paths[0] = path
+            beat_of(path).write_text(str(time.time()))
+            (JOBS_DIR / f"{found['id']}.pid").write_text(str(os.getpid()))  # stopping it stops this process
+            write(path, body)
+    finally:
+        beating.set()
+        beat_of(paths[0]).unlink(missing_ok=True)
+        if loaded is not None:
+            if loaded.pool is not None:
+                loaded.pool.shutdown(cancel_futures=True)
+            loaded.units_path.unlink(missing_ok=True)
+
+
+def run(path: Path, body: dict, loaded: "Loaded | None") -> tuple[bool, "Loaded | None"]:
+    """One search (or robustness check), on `loaded` if given, else on recordings read now. Its results,
+    or its error, written to its file. (whether it finished, what's loaded now)."""
+    from concurrent.futures import ProcessPoolExecutor, as_completed
+
+    from trading import auto_trader, backtest
+
+    params = body["params"]
     try:
         fields = {f.name for f in dataclasses.fields(auto_trader.Options)}
         options = auto_trader.Options(**{k: v for k, v in body["options"].items() if k in fields})
-        write(path, body | {"state": "loading"})
-        listed = backtest.recordings()
-        skip = params.get("skip_in_progress", True)
-        ids = params.get("recordings") or [r["id"] for r in recordings_for(listed, params.get("families"), skip)]
-        units = backtest.load(ids, {r["id"]: backtest.stamp_of(r) for r in listed})
-        if skip:
-            units = finished_units(units, time.time())
-        if params.get("families"):
-            units = [u for u in units if u.family in params["families"]]
-        check = params.get("check")
-        if check and check.get("sub"):
-            units = [u for u in units if u.sub == check["sub"]]
+        if loaded is None:
+            write(path, body | {"state": "loading"})
+            listed = backtest.recordings()
+            ids = needs(params, listed)
+            at = time.time()
+            every = backtest.load(sorted(ids), {r["id"]: backtest.stamp_of(r) for r in listed})
+            units_path = JOBS_DIR / f"host-{os.getpid()}.units"  # the workers read the units from it
+            with open(units_path, "wb") as f:
+                pickle.dump(every, f, protocol=pickle.HIGHEST_PROTOCOL)
+            loaded = Loaded(ids, every, at, units_path)
+        units = units_for(params, loaded)
         if not units:
             raise ValueError("nothing recorded in the groups picked")
         keys = [k for k in params.get("keys") or [] if k in backtest.SPACE] or list(backtest.SPACE)
@@ -392,45 +496,42 @@ def main(path: Path) -> None:
                     log.warning("Couldn't write search %s's progress", path.stem, exc_info=True)
 
         quantity, fill_model = int(body["quantity"]), params.get("fill_model") or "trades"
-        units_path = path.with_suffix(".units")
-        with open(units_path, "wb") as f:
-            pickle.dump(units, f, protocol=pickle.HIGHEST_PROTOCOL)
-        from concurrent.futures import ProcessPoolExecutor, as_completed
+        size = need_of(body)
+        if loaded.pool is None or loaded.size != size:
+            if loaded.pool is not None:
+                loaded.pool.shutdown()
+            loaded.pool = ProcessPoolExecutor(size, initializer=_start_worker, initargs=(str(loaded.units_path),))
+            loaded.size = size
+        pool, args = loaded.pool, (options, quantity, fill_model, delays)
 
-        try:
-            count_workers = need_of(body)
-            with ProcessPoolExecutor(count_workers, initializer=_start_worker,
-                                     initargs=(str(units_path), options, quantity, fill_model, delays)) as pool:
-                def runner(steps: list[tuple]) -> list:
-                    """The steps' results in order, the batches spread over the workers; progress as each
-                    batch finishes, in whatever order (one slow batch doesn't hold the count back)."""
-                    size = max(1, min(64, len(steps) // (count_workers * 8)))
-                    batches = [steps[i:i + size] for i in range(0, len(steps), size)]
-                    futures = {pool.submit(_run, batch): n for n, batch in enumerate(batches)}
-                    out: list = [None] * len(batches)
-                    base, finished = body.get("done") or 0, 0
-                    for future in as_completed(futures):
-                        n = futures[future]
-                        out[n] = future.result()
-                        finished += len(batches[n])
-                        progress(base + finished, body.get("total") or 0)
-                    return [result for batch in out for result in batch]
+        def runner(steps: list[tuple]) -> list:
+            """The steps' results in order, the batches spread over the workers; progress as each
+            batch finishes, in whatever order (one slow batch doesn't hold the count back)."""
+            size_ = max(1, min(64, len(steps) // (size * 8)))
+            batches = [steps[i:i + size_] for i in range(0, len(steps), size_)]
+            futures = {pool.submit(_run, batch, args): n for n, batch in enumerate(batches)}
+            out: list = [None] * len(batches)
+            base, finished = body.get("done") or 0, 0
+            for future in as_completed(futures):
+                n = futures[future]
+                out[n] = future.result()
+                finished += len(batches[n])
+                progress(base + finished, body.get("total") or 0)
+            return [result for batch in out for result in batch]
 
-                if check:
-                    results = {"check": backtest.robustness(units, options, check.get("values") or {}, quantity, keys, fill_model, delays,
-                                                            progress, runner, seen_by(check.get("source")))}
-                else:
-                    results = backtest.search(units, options, keys, count, quantity, fill_model, delays, progress, runner)
-        finally:
-            units_path.unlink(missing_ok=True)
+        check = params.get("check")
+        if check:
+            results = {"check": backtest.robustness(units, options, check.get("values") or {}, quantity, keys, fill_model, delays,
+                                                    progress, runner, seen_by(check.get("source")))}
+        else:
+            results = backtest.search(units, options, keys, count, quantity, fill_model, delays, progress, runner)
         write(path, body | {"state": "done", "finished": time.time(), "results": results, "keys": keys,
                             "delays": dataclasses.asdict(delays)})
+        return True, loaded
     except Exception as error:
         write(path, body | {"state": "failed", "finished": time.time(), "error": f"{error.__class__.__name__}: {error}",
                             "trace": traceback.format_exc()[-2000:]})
-    finally:
-        beating.set()
-        beat_of(path).unlink(missing_ok=True)
+        return False, loaded
 
 
 if __name__ == "__main__":

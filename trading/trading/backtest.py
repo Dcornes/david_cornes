@@ -416,11 +416,25 @@ def features(market: Market, quote: resting.Quote, kalshi: dict, polymarket: dic
 @dataclass
 class Delays:
     """How long things take, in seconds: a resting order's placing reaching Polymarket (it rests from
-    then), a cancel reaching it (it can still fill until then), and a fill seen and hedged on Kalshi."""
+    then), a cancel reaching it (it can still fill until then), and a fill seen and hedged on Kalshi.
+    The defaults are the slow end of live orders, not their median (the latency tab, 2026-12-14): the slow
+    ones are those picked off. Place: Polymarket's p90 (125 ms). Cancel: its p90 (203 ms) plus a typical
+    event loop stall. Hedge: Kalshi's p90 round trip (328 ms) plus hearing of the fill."""
 
-    place: float = 0.12
-    cancel: float = 0.12
-    hedge: float = 0.25
+    place: float = 0.125
+    cancel: float = 0.3
+    hedge: float = 0.4
+
+    @staticmethod
+    def medians() -> dict:
+        """The latency tab's medians for live orders, in seconds: {place, cancel, hedge}, None where none measured."""
+        from trading import latency
+        found = latency.snapshot("live")["metrics"]
+        out = {}
+        for key, name in (("place", "rest_place:Polymarket"), ("cancel", "rest_cancel:Polymarket"), ("hedge", "round_trip:Kalshi")):
+            m = found.get(name) or {}
+            out[key] = round(m["p50"] / 1000, 3) if m.get("count") and m.get("p50") else None
+        return out
 
     @classmethod
     def measured(cls) -> "Delays":

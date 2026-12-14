@@ -81,6 +81,8 @@ export interface Job {
   results?: Record<string, FamilyResult>;
   units?: { key: string; label: string; family: string; sub: string | null; ticks: number; trades: number }[];
   running_at?: number; // when its runs began (seconds since 1970)
+  /** Run on recordings a search before it loaded, in the same process (none: read for it). */
+  data_from?: number;
   /** Each group's result in brief (the list of searches). */
   groups?: Record<string, Headline>;
   /** Its description, as written here. */
@@ -102,6 +104,8 @@ interface Overview {
   space: Record<string, (number | null)[]>;
   fill_models: string[];
   delays: { place: number; cancel: number; hedge: number };
+  /** The latency tab's medians for live orders now (shown beside the defaults). */
+  measured_delays?: { place: number | null; cancel: number | null; hedge: number | null };
   min_league_units: number;
   max_workers: number;
   /** The most workers all searches use at once (a search waits its turn past it). */
@@ -254,7 +258,7 @@ function storedWorkers(): number | null {
                     [title]="'Starts once its workers are free (' + freeWorkers() + ' of ' + cap() + ' free now); until then it waits its turn'">
               {{ startLabel() }}</button>
           </div>
-          <p class="muted small">Order times start at the latency tab's medians for live orders where it has them. Trades are recorded from Dec 14 on: older recordings only have books, which find far fewer fills.</p>
+          <p class="muted small">Order times start at the slow end of live orders (the slow ones are those picked off)@if (ov.measured_delays; as m) {@if (m.place != null || m.cancel != null || m.hedge != null) {; live orders' medians on the latency tab now: {{ msOf(m.place) }} / {{ msOf(m.cancel) }} / {{ msOf(m.hedge) }} ms}}. Trades are recorded from Dec 14 on: older recordings only have books, which find far fewer fills.</p>
           @if (error()) { <p class="error" role="alert">{{ error() }}</p> }
         </section>
         @if (ov.jobs.length) {
@@ -325,6 +329,7 @@ function storedWorkers(): number | null {
             · {{ j.done }} of {{ j.total }} runs <progress [value]="j.done" [max]="j.total"></progress>
             <span class="muted" title="At the pace so far; the last runs (the best settings again, for their fills) can take a little longer">{{ timeLeft(j) }}</span>
           }
+          @if (j.data_from) { <span class="muted small" title="The search before it had loaded them: not read again">· recordings as loaded at {{ j.data_from * 1000 | date: 'h:mm a' }}</span> }
         </div>
       }
       @if (shownCheck(); as sc) {
@@ -648,7 +653,7 @@ export class BacktestView implements OnInit, OnDestroy {
   /** Recordings still being recorded, of the groups picked. */
   protected readonly inProgress = computed(() => (this.overview()?.recordings ?? [])
     .filter((r) => r.in_progress && this.families().has(r.kind === 'btc' ? 'btc' : familyOf(r.kalshi_id) ?? '')).length);
-  protected readonly delays = signal({ place: 120, cancel: 120, hedge: 250 });
+  protected readonly delays = signal({ place: 125, cancel: 300, hedge: 400 });
   private timer?: ReturnType<typeof setTimeout>;
 
   /** Searches running or waiting their turn, the oldest first. */
@@ -972,6 +977,10 @@ export class BacktestView implements OnInit, OnDestroy {
     }
     const minutes = Math.round((j.finished - j.started) / 60);
     return minutes < 1 ? 'under a minute' : minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+  }
+
+  protected msOf(seconds: number | null): string {
+    return seconds == null ? '–' : String(Math.round(seconds * 1000));
   }
 
   protected money(x: number | null | undefined): string {

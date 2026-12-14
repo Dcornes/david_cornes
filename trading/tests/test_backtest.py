@@ -389,3 +389,37 @@ def test_a_worker_runs_a_checks_harder_steps(monkeypatch) -> None:
     monkeypatch.setattr(backtest_job, "_worker", {"units": {u.key: u}, "args": (OPTIONS, 3, "trades", Delays(0.01, 0.01, 0.01))})
     plain, slow = backtest_job._run([(u.key, {}, False), (u.key, {}, False, {"slow": 10})])
     assert plain.fills == 1 and slow.fills == 0  # 10x slower: the order hadn't reached Polymarket for the trade
+
+
+def test_a_search_that_ends_runs_the_next_queued_on_what_it_has_loaded(tmp_path, monkeypatch) -> None:
+    import time as _time
+
+    from trading import backtest_job
+    monkeypatch.setattr(backtest_job, "JOBS_DIR", tmp_path)
+    monkeypatch.setattr(backtest_job, "_running", {})
+    launched = []
+    monkeypatch.setattr(backtest_job, "launch", lambda body: launched.append(body["id"]))
+    listed = [{"id": 1, "kind": "btc", "in_progress": True}, {"id": 2, "kind": "btc"}, {"id": 3, "kind": "game"}]
+
+    def queue(job_id: str, params: dict, at: float) -> None:
+        backtest_job.write(backtest_job.path_of(job_id), {"id": job_id, "state": "queued", "params": params, "queued_at": at, "started": at})
+
+    queue("20261214-1000-aaa", {"families": ["btc"], "workers": 2}, 1)
+    queue("20261214-1001-bbb", {"families": ["football"], "workers": 2}, 2)
+    loaded = backtest_job.Loaded({1, 2}, [], _time.time(), tmp_path / "host.units")
+    found = backtest_job.take_next(loaded, listed)
+    assert found["id"] == "20261214-1000-aaa"  # Bitcoin's: both its recordings are loaded
+    assert backtest_job.pump() == ["20261214-1001-bbb"] and launched == ["20261214-1001-bbb"]  # the server doesn't start it again
+    assert backtest_job.take_next(loaded, listed) is None  # football's recordings aren't loaded (and it's started)
+    queue("20261214-1002-ccc", {"families": ["btc"], "workers": 2}, 3)
+    stale = backtest_job.Loaded({1, 2}, [], _time.time() - backtest_job.CHAIN_SECONDS - 1, tmp_path / "host.units")
+    assert backtest_job.take_next(stale, listed) is None  # loaded too long ago: read again
+
+
+def test_a_search_run_on_what_was_loaded_leaves_out_markets_going_when_it_was_loaded() -> None:
+    from trading import backtest_job
+    btc = lambda key, settles: Unit(key, key, "btc", "btc_15m", "btc_15m", T0, {key: Market(key, key, "btc_15m", "btc_15m", None, settles)}, [])  # noqa: E731
+    game = replace(unit([]), key="g")
+    loaded = backtest_job.Loaded({1}, [btc("closed", T0 + 10), btc("open", T0 + 100), game], T0 + 50, None)
+    assert [u.key for u in backtest_job.units_for({"families": ["btc"]}, loaded)] == ["closed"]  # "open" closed after the loading
+    assert [u.key for u in backtest_job.units_for({"skip_in_progress": False}, loaded)] == ["closed", "open", "g"]
