@@ -206,13 +206,23 @@ def sized(action: str, quotes: dict, options, quantity: float, kalshi_depth: dic
     return min(quantity, math.floor(depth * share + 1e-9))
 
 
-def leaning(action: str, quotes: dict, most: float | None) -> str | None:
+def leaning(action: str, quotes: dict, most: float | None, mine: "Quote | None" = None) -> str | None:
     """Why not to rest this side now, with Polymarket's book leaning against it (more than `most` times as
-    much at the top on the other side as on its own), or None."""
+    much at the top on the other side as on its own), or None. `mine`: our own order on this side: live and
+    at the top, it's in the book's size there, and isn't the market's (resting a cent inside the book, it's
+    often all there is at the top: counted, the book looked to lean against it, it was pulled, the book
+    was back to normal, it was placed again, hundreds of times a minute, on 2026-12-14). Alone at the top,
+    there's nothing to judge by: it stays."""
     if not most:
         return None
     p = quotes.get("Polymarket") or {}
     own, other = (p.get("bid_quantity"), p.get("ask_quantity")) if action == "buy" else (p.get("ask_quantity"), p.get("bid_quantity"))
+    top = p.get("bid") if action == "buy" else p.get("ask")
+    if (own and mine is not None and mine.live and mine.state in ("placing", "resting", "cancelling") and top is not None
+            and abs(top - mine.price) < 1e-9):
+        own = round(own - mine.left(), 6)
+        if own <= 1e-9:
+            return None
     if not own or not other or other / own <= most + 1e-9:
         return None
     return f"Polymarket's book leans against a {action}: {other / own:.1f}× as much {'offered' if action == 'buy' else 'bid'}"
@@ -279,7 +289,7 @@ class Rester:
                 wanted, against = quote_price(action, quotes, kalshi_rate, edge / 100, size)
             if wanted is not None:
                 wanted, against = self._depth_check(symbol, action, wanted, against, options, size, now, kalshi_depth, quote)
-            if wanted is not None and (lean := leaning(action, quotes, setting(options, "max_imbalance"))):
+            if wanted is not None and (lean := leaning(action, quotes, setting(options, "max_imbalance"), quote)):
                 wanted, against = None, lean
             if quote is not None and not why and wanted is None and str(against).startswith(DEPTH_GAPS):
                 quote.gap_since = now if quote.gap_since is None else quote.gap_since

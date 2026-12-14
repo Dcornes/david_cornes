@@ -56,6 +56,23 @@ def test_a_side_is_skipped_while_polymarkets_book_leans_against_it() -> None:
     assert set(prices(rester)) == {"sell"} and "leans against a buy: 5.0×" in note
 
 
+def test_our_own_order_at_the_top_isnt_taken_for_the_book_leaning_against_it() -> None:
+    calls = Calls()
+    rester = calls.rester()
+    rester.update("s", books(), RATE, options(max_imbalance=3), 1, live=True)
+    buy = next(q for q in calls.placed if q.action == "buy")
+    rester.placed(buy, {"status": "resting", "exchange_order_id": "b1"})
+    alone = books(p_bid=0.46)  # ours is the best bid now, alone: 1 against 50 offered
+    alone["Polymarket"] |= {"bid_quantity": 1.0, "ask_quantity": 50.0}
+    for _ in range(5):
+        rester.update("s", alone, RATE, options(max_imbalance=3), 1, live=True)
+    assert calls.cancelled == [] and buy.state == "resting"  # nothing to judge by but our own: it stays
+    joined = books(p_bid=0.46)  # someone joins us with 4: 5 bid, ours 1 of it, against 50 offered
+    joined["Polymarket"] |= {"bid_quantity": 5.0, "ask_quantity": 50.0}
+    note = rester.update("s", joined, RATE, options(max_imbalance=3), 1, live=True)
+    assert calls.cancelled == [buy] and "leans against a buy: 12.5×" in note  # 50 against their 4, not 10×
+
+
 def test_a_market_cools_down_after_a_fill() -> None:
     t = [100.0]
     rester = Calls().rester()
