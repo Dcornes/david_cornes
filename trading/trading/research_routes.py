@@ -447,6 +447,8 @@ class BacktestRequest(BaseModel):
     workers: int | None = None  # processes to run it on (backtest_job.workers); None: the most
     skip_in_progress: bool = True  # leave out games still being recorded, and Bitcoin markets not closed yet
     note: str = ""  # a description, shown in the list of searches
+    # a robustness check instead of a search: {family, sub (or None), values (over the current settings), source (the search's id)}
+    check: dict | None = None
 
 
 @router.get("/trading/backtest")
@@ -470,7 +472,8 @@ async def backtests() -> dict:
 
 @router.post("/trading/backtest")
 async def start_backtest(request: BacktestRequest) -> dict:
-    """Start a search (a process of its own, at low priority) with the settings as they are now."""
+    """Start a search (a process of its own, at low priority) with the settings as they are now; or, with
+    check, a robustness check of one set of settings (backtest.robustness)."""
     if request.fill_model not in backtest.FILL_MODELS:
         raise HTTPException(422, f"the fill model must be one of {', '.join(backtest.FILL_MODELS)}")
     delays = request.delays or vars(backtest.Delays.measured())
@@ -478,6 +481,16 @@ async def start_backtest(request: BacktestRequest) -> dict:
         raise HTTPException(422, "each order time must be 0 to 10 seconds")
     if request.workers is not None and not 1 <= request.workers <= backtest_job.workers():
         raise HTTPException(422, f"the workers must be 1 to {backtest_job.workers()}")
+    if request.check is not None:
+        check = request.check
+        values = check.get("values") or {}
+        if not isinstance(check.get("family"), str) or not isinstance(values, dict):
+            raise HTTPException(422, "a check needs its group and the settings to check")
+        if any(k not in backtest.SPACE or not (v is None or isinstance(v, (int, float))) for k, v in values.items()):
+            raise HTTPException(422, "a check's settings must be ones the search tries, each a number or off")
+        request.check = {"family": check["family"], "sub": check.get("sub") or None, "values": values,
+                         "source": str(check.get("source") or "") or None}
+        request.families = [check["family"]]
     params = request.model_dump(exclude={"note"}) | {"delays": {k: float(delays[k]) for k in ("place", "cancel", "hedge") if k in delays},
                                      "count": max(1, min(request.count, 500))}
     trader = bc.broadcaster

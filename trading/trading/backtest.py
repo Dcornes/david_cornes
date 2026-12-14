@@ -775,19 +775,25 @@ def unit_quantity(options: auto_trader.Options, unit: Unit, default: int) -> int
 
 
 def run_unit(unit: Unit, options: auto_trader.Options, values: dict, quantity: int, fill_model: str, delays: Delays,
-             want_trades: bool = False) -> Result:
-    """One unit's replay with `values` over its settings: a search's step (results add up across units)."""
+             want_trades: bool = False, how: dict | None = None) -> Result:
+    """One unit's replay with `values` over its settings: a search's step (results add up across units).
+    how (a robustness check's harder runs): {"slow": order times multiplied by it, "fill_model": another}."""
+    if how:
+        slow = float(how.get("slow") or 1)
+        delays = Delays(delays.place * slow, delays.cancel * slow, delays.hedge * slow)
+        fill_model = how.get("fill_model") or fill_model
     return simulate(unit, unit_options(options, unit, values), unit_quantity(options, unit, quantity), fill_model, delays,
                     want_trades=want_trades)
 
 
 def local_runner(units: list[Unit], options: auto_trader.Options, quantity: int, fill_model: str, delays: Delays):
-    """Runs a search's steps here, one after another (the job spreads them over processes instead)."""
+    """Runs a search's steps here, one after another (the job spreads them over processes instead). A step:
+    (unit key, values, want_trades), or with a fourth, how (run_unit)."""
     by_key = {u.key: u for u in units}
 
-    def runner(steps: list[tuple[str, dict, bool]]):
-        for key, values, want_trades in steps:
-            yield run_unit(by_key[key], options, values, quantity, fill_model, delays, want_trades)
+    def runner(steps: list[tuple]):
+        for key, values, want_trades, *how in steps:
+            yield run_unit(by_key[key], options, values, quantity, fill_model, delays, want_trades, how[0] if how else None)
     return runner
 
 
@@ -916,4 +922,157 @@ def search(units: list[Unit], options: auto_trader.Options, keys: list[str], cou
     for family, s in scopes.items():
         whole = found[family]
         out[family] |= {"findings": findings(whole.trades), "best_all": whole.summary(), "trade_prints": sum(u.trades for u in s["*"])}
+    return out
+
+
+# --- a robustness check: one set of settings, tried harder ---
+
+ROBUST_FILLS = 50  # fewer fills than this is a thin sample
+SLOWER = (2, 3)  # the order times multiplied by these
+STEADY_SHARE = 0.5  # a setting's step either side keeping this share of the net: a plateau, not a spike
+TOP_SHARE = 0.5  # more of the net than this from one market: it rests on that market
+
+
+def steps_beside(key: str, value) -> list[tuple[str, object]]:
+    """A setting's values a step below and above `value` in SPACE (None, off, counts as below the smallest).
+    A value between SPACE's: the nearest each side."""
+    space = SPACE[key]
+    if value in space:
+        i = space.index(value)
+        return [(side, space[j]) for side, j in (("below", i - 1), ("above", i + 1)) if 0 <= j < len(space)]
+    if value is None:
+        return [("above", next(v for v in space if v is not None))]
+    numbers = [v for v in space if v is not None]
+    lower = [v for v in numbers if v < value]
+    higher = [v for v in numbers if v > value]
+    found = []
+    if lower:
+        found.append(("below", lower[-1]))
+    elif None in space:
+        found.append(("below", None))
+    if higher:
+        found.append(("above", higher[0]))
+    return found
+
+
+def robustness(units: list[Unit], options: auto_trader.Options, values: dict, quantity: int, keys: list[str] | None = None,
+               fill_model: str = "trades", delays: Delays | None = None, progress=None, runner=None,
+               seen: set[str] | None = None) -> dict:
+    """How far one set of settings (`values` over the current ones) can be trusted, on every unit (none held
+    back: nothing's picked here): where its P/L comes from (market by market, and without the best one); with
+    orders SLOWER and fills only a cent past the price; with each of `keys` a step either side (steps_beside);
+    and on the units the search that suggested them never saw (`seen`: the units it had). Each a check that
+    passes or not, in words. A step either side is put on every unit, over any league's own value."""
+    delays = delays or Delays()
+    runner = runner or local_runner(units, options, quantity, fill_model, delays)
+    keys = [k for k in (keys or list(SPACE)) if k in SPACE]
+    first = unit_options(options, units[0], values)
+    variants: list[tuple[str, dict, dict | None]] = []
+    if values:
+        variants.append(("yours", {}, None))
+    variants.append(("checked", dict(values), None))
+    for slow in SLOWER:
+        variants.append((f"slow_{slow}", dict(values), {"slow": slow}))
+    if fill_model != "through":
+        variants.append(("through", dict(values), {"fill_model": "through"}))
+    beside: dict[str, list[tuple[str, object]]] = {}
+    for key in keys:
+        beside[key] = steps_beside(key, getattr(first, key))
+        for side, value in beside[key]:
+            variants.append((f"{key}:{side}", dict(values) | {key: value}, None))
+    steps = [(u.key, v, False, how) for _, v, how in variants for u in units]
+    total_steps = len(steps)
+    if progress is not None:
+        progress(0, total_steps)
+    per: dict[str, dict[str, Result]] = defaultdict(dict)
+    order = [(name, u.key) for name, _, _ in variants for u in units]
+    for done, ((name, key), result) in enumerate(zip(order, runner(steps)), start=1):
+        per[name][key] = result
+        if progress is not None:
+            progress(done, total_steps)
+
+    def whole(name: str, among: list[Unit] | None = None) -> Result:
+        found = Result()
+        for u in among if among is not None else units:
+            found.add(per[name][u.key])
+        return found
+
+    def brief(result: Result) -> dict:
+        return result.summary() | {"score": score(result)}
+
+    checked = whole("checked")
+    net = checked.net
+    stress = [{"name": name, "summary": brief(whole(name))} for name, _, _ in variants
+              if name in ("yours", "checked", "through") or name.startswith("slow_")]
+    markets = sorted(({"key": u.key, "label": u.label, "sub": u.sub, "start": u.start, "seen": seen is None or u.key in seen,
+                       "net": round(per["checked"][u.key].net, 4), "fills": per["checked"][u.key].fills,
+                       "unhedged": round(per["checked"][u.key].unhedged, 2),
+                       "yours": round(per["yours"][u.key].net, 4) if values else None} for u in units),
+                     key=lambda m: -m["net"])
+    top = markets[0]["net"] if markets else 0.0
+    steps_out = []
+    for key in keys:
+        found = {}
+        for side, value in beside[key]:
+            r = whole(f"{key}:{side}")
+            found[side] = {"value": value, "net": round(r.net, 4), "fills": r.fills, "score": score(r)}
+        nets = [s["net"] for s in found.values()]
+        if net <= 1e-9 or not nets:
+            verdict = None
+        elif any(n < -1e-9 for n in nets):
+            verdict = "fragile"
+        elif all(n >= STEADY_SHARE * net for n in nets):
+            verdict = "steady"
+        else:
+            verdict = "sensitive"
+        steps_out.append({"key": key, "value": getattr(first, key), "below": found.get("below"), "above": found.get("above"),
+                          "verdict": verdict})
+    unseen = [u for u in units if seen is not None and u.key not in seen]
+    checks = robust_checks(checked, markets, top, {s["name"]: s["summary"] for s in stress}, steps_out,
+                           brief(whole("checked", unseen)) if unseen else None, len(unseen), seen is not None)
+    return {"units": len(units), "values": values, "fill_model": fill_model, "delays": vars(delays), "keys": keys,
+            "summary": brief(checked), "stress": stress, "markets": markets, "steps": steps_out, "checks": checks,
+            "unseen": {"units": len(unseen), "summary": brief(whole("checked", unseen)) if unseen else None,
+                       "yours": brief(whole("yours", unseen)) if unseen and values else None}}
+
+
+def robust_checks(checked: Result, markets: list[dict], top: float, stress: dict, steps: list[dict],
+                  unseen: dict | None, unseen_count: int, had_source: bool) -> list[dict]:
+    """The check's verdicts: {name, ok (True, False, or None: nothing to judge), text}."""
+    money = lambda x: ("-$" if x < 0 else "$") + f"{abs(x):.2f}"  # noqa: E731
+    net = checked.net
+    out = []
+    if net <= 1e-9:
+        out.append({"name": "Profit", "ok": False, "text": f"It doesn't make money on these recordings ({money(net)}): nothing below makes it safe."})
+    out.append({"name": "Fills", "ok": checked.fills >= ROBUST_FILLS,
+                "text": f"{checked.fills} fills" + ("." if checked.fills >= ROBUST_FILLS else f": under {ROBUST_FILLS}, a thin sample, where luck can decide the result.")})
+    if net > 1e-9 and markets:
+        rest = net - top
+        share = top / net
+        ok = rest > 1e-9 and share <= TOP_SHARE
+        winners = sum(1 for m in markets if m["net"] > 1e-9)
+        out.append({"name": "Spread across markets", "ok": ok,
+                    "text": f"The best market ({markets[0]['label']}) made {money(top)}, {share:.0%} of the net; without it, {money(rest)}. "
+                            f"{winners} of {len(markets)} markets made money."})
+        for name, summary in stress.items():
+            if name.startswith("slow_"):
+                times = name.split("_")[1]
+                out.append({"name": f"Orders {times}x slower", "ok": summary["net"] > 1e-9,
+                            "text": f"{money(summary['net'])} with every order time {times} times as long ({summary['fills']} fills)."})
+            elif name == "through":
+                out.append({"name": "Harder fills", "ok": summary["net"] > 1e-9,
+                            "text": f"{money(summary['net'])} filling only once the book trades a cent past the price ({summary['fills']} fills)."})
+        fragile = [s["key"] for s in steps if s["verdict"] == "fragile"]
+        sensitive = [s["key"] for s in steps if s["verdict"] == "sensitive"]
+        if steps:
+            out.append({"name": "Settings a step either side", "ok": not fragile,
+                        "text": (f"Loses money a step away on {len(fragile)}: " + ", ".join(fragile) + "." if fragile
+                                 else "Still makes money a step either side on every setting.")
+                                + (f" Gives up more than half on {len(sensitive)}: " + ", ".join(sensitive) + "." if sensitive else "")})
+    if had_source:
+        if unseen:
+            out.append({"name": "Recordings the search never saw", "ok": unseen["net"] > 1e-9,
+                        "text": f"{money(unseen['net'])} on {unseen_count} recorded since the search ({unseen['fills']} fills)."})
+        else:
+            out.append({"name": "Recordings the search never saw", "ok": None, "text": "None yet: run this again once more are recorded."})
     return out

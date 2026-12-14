@@ -49,6 +49,26 @@ export interface FamilyResult extends ScopeResult {
   trade_prints: number;
 }
 
+/** A robustness check's result (backtest.robustness): one set of settings, tried harder. */
+export interface CheckResult {
+  units: number;
+  values: Record<string, number | null>;
+  fill_model: string;
+  delays: { place: number; cancel: number; hedge: number };
+  keys: string[];
+  summary: Summary & { score: number };
+  stress: { name: string; summary: Summary & { score: number } }[];
+  markets: { key: string; label: string; sub: string | null; start: number; seen: boolean; net: number; fills: number; unhedged: number; yours: number | null }[];
+  steps: { key: string; value: number | null; below: Step | null; above: Step | null; verdict: 'steady' | 'sensitive' | 'fragile' | null }[];
+  checks: { name: string; ok: boolean | null; text: string }[];
+  unseen: { units: number; summary: (Summary & { score: number }) | null; yours: (Summary & { score: number }) | null };
+}
+
+interface Step { value: number | null; net: number; fills: number; score: number }
+
+/** What a robustness check was asked: the group (and sub group), the settings over yours, the search they came from. */
+export interface CheckAsk { family: string; sub: string | null; values: Record<string, number | null>; source: string | null }
+
 export interface Job {
   id: string;
   state: 'queued' | 'starting' | 'loading' | 'running' | 'done' | 'failed';
@@ -56,7 +76,7 @@ export interface Job {
   finished?: number;
   done: number;
   total: number | null;
-  params: { families: string[] | null; keys: string[] | null; count: number; fill_model: string; delays: Record<string, number>; workers?: number | null };
+  params: { families: string[] | null; keys: string[] | null; count: number; fill_model: string; delays: Record<string, number>; workers?: number | null; check?: CheckAsk | null };
   error?: string;
   results?: Record<string, FamilyResult>;
   units?: { key: string; label: string; family: string; sub: string | null; ticks: number; trades: number }[];
@@ -65,6 +85,8 @@ export interface Job {
   groups?: Record<string, Headline>;
   /** Its description, as written here. */
   note?: string;
+  /** A robustness check's result in brief (the list). */
+  check?: { net: number | null; fills: number | null; passed: number; judged: number } | null;
 }
 
 /** A group's result in brief: the current settings' and the suggestion's net and fills where searched. */
@@ -258,11 +280,15 @@ function storedWorkers(): number | null {
                       }
                     </td>
                     <td>{{ groupsOf(j) }}</td>
-                    <td>{{ j.params.count }}</td>
+                    <td>{{ j.params.check ? '–' : j.params.count }}</td>
                     <td>{{ j.params.workers ?? ov.max_workers }}</td>
                     <td>{{ took(j) }}</td>
                     <td [class.neg]="j.state === 'failed'" [title]="j.error ?? ''">{{ j.state === 'running' && j.total ? 'running, ' + (j.done / j.total * 100 | number: '1.0-0') + '%' : j.state === 'queued' ? 'queued, ' + queuePlace(j) : j.state }}@if (j.state === 'failed' && j.error) {<span class="muted small">: {{ j.error.length > 60 ? j.error.slice(0, 60) + '…' : j.error }}</span>}</td>
                     <td class="heads">
+                      @if (j.check; as c) {
+                        <span class="head">Robustness: <span [class]="tone(c.net)">{{ money(c.net) }}</span><span class="muted">&nbsp;({{ c.fills }} fills)</span>
+                          · {{ c.passed }} of {{ c.judged }} checks passed</span>
+                      }
                       @for (h of headlines(j); track h.family) {
                         <span class="head">{{ familyName(h.family) }}:
                           <span [class]="tone(h.h.current_net)">{{ money(h.h.current_net) }}</span>
@@ -272,11 +298,11 @@ function storedWorkers(): number | null {
                       }
                     </td>
                     <td class="actions">
-                      @if (j.state === 'done') { <button type="button" (click)="view(j)">View</button> }
+                      @if (j.state === 'done') { <button type="button" (click)="j.params.check ? showCheck(j.id) : view(j)">View</button> }
                       @if (isGoing(j)) {
                         <button type="button" (click)="stop(j.id)">{{ j.state === 'queued' ? 'Cancel' : 'Stop' }}</button>
                       } @else {
-                        <button type="button" class="remove" [disabled]="busy()" [attr.aria-label]="'Remove the search of ' + (j.started * 1000 | date: 'MMM d, h:mm a')" (click)="remove(j)">Remove</button>
+                        <button type="button" class="remove" [disabled]="busy()" [attr.aria-label]="'Remove the ' + (j.params.check ? 'check' : 'search') + ' of ' + (j.started * 1000 | date: 'MMM d, h:mm a')" (click)="remove(j)">Remove</button>
                       }
                     </td>
                   </tr>
@@ -294,12 +320,89 @@ function storedWorkers(): number | null {
       @for (j of going(); track j.id) {
         <div class="progress" role="status">
           <strong>{{ groupsOf(j) }}</strong> ·
-          {{ j.state === 'queued' ? 'Waiting for ' + workersOf(j) + ' workers (' + queuePlace(j) + ')' : j.state === 'running' ? 'Searching' : j.state === 'loading' ? 'Loading the recordings' : 'Starting' }}
+          {{ j.state === 'queued' ? 'Waiting for ' + workersOf(j) + ' workers (' + queuePlace(j) + ')' : j.state === 'running' ? (j.params.check ? 'Checking' : 'Searching') : j.state === 'loading' ? 'Loading the recordings' : 'Starting' }}
           @if (j.state === 'running' && j.total) {
             · {{ j.done }} of {{ j.total }} runs <progress [value]="j.done" [max]="j.total"></progress>
             <span class="muted" title="At the pace so far; the last runs (the best settings again, for their fills) can take a little longer">{{ timeLeft(j) }}</span>
           }
         </div>
+      }
+      @if (shownCheck(); as sc) {
+        <section class="check" aria-labelledby="bt-check">
+          <div class="card-head">
+            <h3 id="bt-check">Robustness check · {{ checkName(sc.job) }}</h3>
+            <span class="muted small">{{ sc.job.started * 1000 | date: 'MMM d, h:mm a' }}</span>
+            <button type="button" class="link" (click)="checkShown.set(null)">Close</button>
+          </div>
+          @if (sc.result; as cr) {
+            <p class="muted small">{{ cr.units }} recorded, all of them (nothing held back: nothing is picked here) ·
+              order times {{ cr.delays.place * 1000 | number: '1.0-0' }} / {{ cr.delays.cancel * 1000 | number: '1.0-0' }} / {{ cr.delays.hedge * 1000 | number: '1.0-0' }} ms</p>
+            <p>
+              @for (c of changed(cr.values); track c.key) { <span class="pill">{{ settingName(c.key) }} {{ shown(c.value) }}</span> }
+              @empty { <span class="muted">Your settings as they were when the check started.</span> }
+            </p>
+            <ul class="checks">
+              @for (c of cr.checks; track c.name) {
+                <li [class]="c.ok === true ? 'ok' : c.ok === false ? 'bad' : 'none'">
+                  <span class="mark" aria-hidden="true">{{ c.ok === true ? '✓' : c.ok === false ? '✗' : '–' }}</span>
+                  <strong>{{ c.name }}</strong> <span class="sr-only">{{ c.ok === true ? '(passed)' : c.ok === false ? '(failed)' : '(not judged)' }}</span>: {{ c.text }}
+                </li>
+              }
+            </ul>
+            <h4>Under harder conditions</h4>
+            <table class="sheet stress">
+              <thead><tr><th scope="col" class="name"></th><th scope="col">Net $</th><th scope="col">Fills</th><th scope="col">Left unhedged</th><th scope="col">Worst drawdown $</th><th scope="col">Score</th></tr></thead>
+              <tbody>
+                @for (s of cr.stress; track s.name) {
+                  <tr [class.best]="s.name === 'checked'">
+                    <th scope="row" class="name">{{ stressName(s.name) }}</th>
+                    <td [class]="tone(s.summary.net)">{{ s.summary.net | number: '1.2-2' }}</td><td>{{ s.summary.fills }}</td>
+                    <td>{{ s.summary.unhedged | number: '1.0-0' }}</td><td>{{ s.summary.max_drawdown | number: '1.2-2' }}</td><td>{{ s.summary.score | number: '1.2-2' }}</td>
+                  </tr>
+                }
+              </tbody>
+            </table>
+            @if (cr.steps.length) {
+              <h4>Each setting a step either side <span class="muted small">(the others as checked)</span></h4>
+              <table class="sheet steps">
+                <thead><tr><th scope="col" class="name">Setting</th><th scope="col">Checked at</th><th scope="col">A step below: net $ (fills)</th><th scope="col">A step above: net $ (fills)</th><th scope="col">Verdict</th></tr></thead>
+                <tbody>
+                  @for (st of cr.steps; track st.key) {
+                    <tr>
+                      <th scope="row" class="name">{{ settingName(st.key) }}</th>
+                      <td>{{ shown(st.value) }}</td>
+                      <td>@if (st.below; as b) { {{ shown(b.value) }}: <span [class]="tone(b.net)">{{ money(b.net) }}</span><span class="muted">&nbsp;({{ b.fills }})</span> } @else { <span class="muted">–</span> }</td>
+                      <td>@if (st.above; as a) { {{ shown(a.value) }}: <span [class]="tone(a.net)">{{ money(a.net) }}</span><span class="muted">&nbsp;({{ a.fills }})</span> } @else { <span class="muted">–</span> }</td>
+                      <td [class]="st.verdict === 'fragile' ? 'neg' : st.verdict === 'steady' ? 'pos' : ''" [title]="verdictHelp(st.verdict)">{{ st.verdict ?? '–' }}</td>
+                    </tr>
+                  }
+                </tbody>
+              </table>
+            }
+            <details class="more">
+              <summary>Market by market ({{ cr.markets.length }}), best first</summary>
+              <table class="sheet markets">
+                <thead><tr><th scope="col" class="name">Recording</th><th scope="col">Net $</th><th scope="col">Fills</th><th scope="col">Left unhedged</th>
+                  @if (changed(cr.values).length) { <th scope="col">Yours, net $</th> }
+                  <th scope="col" title="Whether the search that suggested these settings had this recording">Searched</th></tr></thead>
+                <tbody>
+                  @for (m of cr.markets; track m.key) {
+                    <tr>
+                      <th scope="row" class="name">{{ m.label }}</th>
+                      <td [class]="tone(m.net)">{{ m.net | number: '1.2-2' }}</td><td>{{ m.fills }}</td><td>{{ m.unhedged | number: '1.0-0' }}</td>
+                      @if (changed(cr.values).length) { <td [class]="tone(m.yours)">{{ m.yours == null ? '–' : (m.yours | number: '1.2-2') }}</td> }
+                      <td>{{ m.seen ? 'yes' : 'new' }}</td>
+                    </tr>
+                  }
+                </tbody>
+              </table>
+            </details>
+          } @else if (sc.job.state === 'failed') {
+            <p class="error">It failed: {{ sc.job.error }}</p>
+          } @else {
+            <p class="muted">Loading its results…</p>
+          }
+        </section>
       }
       @if (cards().length) {
           <details class="guide">
@@ -392,6 +495,8 @@ function storedWorkers(): number | null {
                   @if (own.length) {
                     <button type="button" class="apply-sub" (click)="applySub(l.id, l.r.best!.values)"
                             [title]="'Puts these on ' + subName(l.id) + ' alone on the settings tab, unsaved'">Apply to {{ subName(l.id) }}</button>
+                    <button type="button" class="robust-sub" [disabled]="busy()" [title]="checkHelp"
+                            (click)="startCheck({ family: r.family, sub: l.id, values: l.r.best!.values, source: r.id })">Robustness check on {{ subName(l.id) }}</button>
                   } @else if (changes.length && l.r.best) {
                     <button type="button" class="apply-sub" (click)="applySub(l.id, res.best.values)"
                             [title]="groupToSubTitle(r.family, l.id)">
@@ -404,6 +509,8 @@ function storedWorkers(): number | null {
               <button type="button" class="apply" (click)="applyFamily(r.family, res)">Apply to the settings tab</button>
               <span class="muted small">Puts these on the settings tab, unsaved, to look over and Submit.</span>
             }
+            <button type="button" class="robust" [disabled]="busy()" (click)="startCheck({ family: r.family, sub: null, values: res.best.values, source: r.id })"
+                    [title]="checkHelp">{{ changes.length ? 'Robustness check of the suggestion' : 'Robustness check of your settings' }}</button>
             <details class="more">
               <summary>Details: searched on and held back, with the score</summary>
               <table class="sheet compare">
@@ -494,6 +601,18 @@ function storedWorkers(): number | null {
     .league { margin: 0.2rem 0; }
     .apply { font-weight: 700; margin-right: 0.5rem; }
     .apply-sub { margin-left: 0.4rem; font-size: 0.8rem; }
+    .robust { margin-left: 0.5rem; }
+    .robust-sub { margin-left: 0.4rem; font-size: 0.8rem; }
+    .check { border: 1px solid var(--line, var(--border)); border-radius: 6px; padding: 0.6rem 0.8rem; }
+    .check h4 { margin: 0.6rem 0 0.2rem; font-size: 0.9rem; }
+    .check table { width: auto; }
+    .checks { list-style: none; padding: 0; margin: 0.3rem 0; max-width: 70rem; }
+    .checks li { margin: 0.2rem 0; }
+    .checks .mark { display: inline-block; width: 1.1rem; font-weight: 700; }
+    .checks .ok .mark { color: #00a36c; }
+    .checks .bad .mark { color: #e5484d; }
+    .checks .none .mark { color: var(--muted, #888); }
+    .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
     .findings { margin-top: 0.5rem; }
     .guide { border: 1px solid var(--line, var(--border)); border-radius: 6px; padding: 0.4rem 0.8rem; }
     .guide summary { cursor: pointer; font-weight: 600; }
@@ -570,11 +689,33 @@ export class BacktestView implements OnInit, OnDestroy {
     });
   });
 
+  /** The robustness check shown (its id), if any. */
+  protected readonly checkShown = signal<string | null>(null);
+  /** The check shown: as listed, and its result once read. */
+  protected readonly shownCheck = computed(() => {
+    const id = this.checkShown();
+    const job = (this.overview()?.jobs ?? []).find((j) => j.id === id);
+    if (!job) {
+      return null;
+    }
+    const full = this.loaded()[job.id];
+    return { job, result: (full?.results as unknown as { check?: CheckResult } | undefined)?.check ?? null };
+  });
+
+  protected readonly checkHelp = 'Runs these settings on every recording of the group, then again with orders 2 and 3 times slower, '
+    + 'with fills only a cent past the price, and with each ticked setting under "Settings to search" a step either side; '
+    + 'and shows the P/L market by market, and on recordings the search never saw. Uses the Workers, fill and order time boxes above.';
+
   constructor() {
-    effect(() => { // read the searches the cards show
-      for (const card of this.cards()) {
-        if (!untracked(() => this.loaded()[card.id]) && !this.fetching.has(card.id)) {
-          void this.fetchJob(card.id);
+    effect(() => { // read the searches the cards show, and the check shown
+      const ids = this.cards().map((c) => c.id);
+      const check = this.shownCheck();
+      if (check && check.job.state === 'done') {
+        ids.push(check.job.id);
+      }
+      for (const id of ids) {
+        if (!untracked(() => this.loaded()[id]) && !this.fetching.has(id)) {
+          void this.fetchJob(id);
         }
       }
     });
@@ -634,6 +775,9 @@ export class BacktestView implements OnInit, OnDestroy {
   private finished(ov: Overview): void {
     const picked = { ...this.picked() };
     for (const j of ov.jobs) {
+      if (this.wasGoing.has(j.id) && j.params.check && ['done', 'failed'].includes(j.state)) {
+        this.checkShown.set(j.id); // a check just ended: show it
+      }
       if (this.wasGoing.has(j.id) && j.state === 'done') {
         for (const f of this.familiesOf(j)) {
           delete picked[f];
@@ -682,6 +826,61 @@ export class BacktestView implements OnInit, OnDestroy {
     } finally {
       this.busy.set(false);
     }
+  }
+
+  /** Start (or queue) a robustness check of one set of settings, with the boxes above's workers, fills and order times. */
+  protected async startCheck(ask: CheckAsk): Promise<void> {
+    this.busy.set(true);
+    this.error.set('');
+    try {
+      const d = this.delays();
+      const what = Object.keys(ask.values).length ? 'suggestion' : 'your settings';
+      const response = await fetch('/api/predictions/trading/backtest', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ families: [ask.family], keys: [...this.searched()], fill_model: this.fillModel(),
+          workers: this.workers() == null ? null : Math.min(this.workers()!, this.overview()?.max_workers ?? this.workers()!),
+          skip_in_progress: this.skipInProgress(),
+          note: `Robustness check: ${ask.sub ? this.subName(ask.sub) : this.familyName(ask.family)} ${what}`,
+          delays: { place: d.place / 1000, cancel: d.cancel / 1000, hedge: d.hedge / 1000 },
+          check: ask }),
+      });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        this.error.set(typeof body.detail === 'string' ? body.detail : `Not started (HTTP ${response.status})`);
+        return;
+      }
+      await this.load();
+      setTimeout(() => document.querySelector('app-backtest-view .runs')?.scrollIntoView({ block: 'start', behavior: 'smooth' }));
+    } finally {
+      this.busy.set(false);
+    }
+  }
+
+  protected showCheck(id: string): void {
+    this.checkShown.set(id);
+    setTimeout(() => document.querySelector('app-backtest-view .check')?.scrollIntoView({ block: 'start', behavior: 'smooth' }));
+  }
+
+  /** What a check checked, in words: "BTC 15 minute suggestion". */
+  protected checkName(j: Job): string {
+    const c = j.params.check;
+    if (!c) {
+      return '';
+    }
+    return `${c.sub ? this.subName(c.sub) : this.familyName(c.family)} ${Object.keys(c.values).length ? 'suggestion' : 'your settings'}`;
+  }
+
+  protected stressName(name: string): string {
+    const names: Record<string, string> = { yours: 'Your settings', checked: 'Checked, as recorded', through: 'Fills only a cent past the price' };
+    return names[name] ?? (name.startsWith('slow_') ? `Orders ${name.slice(5)}× slower` : name);
+  }
+
+  protected verdictHelp(v: string | null): string {
+    return v === 'steady' ? 'Keeps at least half the net a step either side: a plateau, not a spike'
+      : v === 'sensitive' ? 'Still makes money a step away, but gives up more than half'
+        : v === 'fragile' ? 'Loses money a step away: the value may have been picked by luck'
+          : 'Nothing to judge: the checked settings make no money';
   }
 
   protected editNote(id: string): void {
@@ -756,6 +955,9 @@ export class BacktestView implements OnInit, OnDestroy {
   }
 
   protected groupsOf(j: Job): string {
+    if (j.params.check) {
+      return this.checkName(j) + ' (check)';
+    }
     const f = j.params.families;
     return f && f.length ? f.map((x) => this.familyName(x)).join(', ') : 'All';
   }

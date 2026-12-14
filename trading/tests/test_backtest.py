@@ -337,3 +337,55 @@ def test_a_search_can_be_described_and_the_description_goes_with_it(tmp_path, mo
     backtest_job.set_note(job["id"], "kept till removed")
     backtest_job.remove(job["id"])
     assert list(tmp_path.iterdir()) == []
+
+
+def test_a_settings_steps_either_side_come_from_what_the_search_tries() -> None:
+    assert backtest.steps_beside("rest_edge_cents", 2) == [("below", 1.5), ("above", 3)]
+    assert backtest.steps_beside("rest_edge_cents", 1) == [("above", 1.5)]  # the smallest: nothing below
+    assert backtest.steps_beside("rest_hold_cents", 1) == [("below", None), ("above", 2)]  # off is below the smallest
+    assert backtest.steps_beside("rest_hold_cents", None) == [("above", 1)]
+    assert backtest.steps_beside("rest_edge_cents", 2.5) == [("below", 2), ("above", 3)]  # between: the nearest each side
+
+
+def test_a_robustness_check_tries_the_settings_harder_and_says_which_checks_pass() -> None:
+    games = [replace(unit([(0, K, P), trade(1, 0.50, 5, "sell"), (3, K, P)]), key=str(i), label=f"game {i}", start=T0 + i)
+             for i in range(4)]
+    seen = []
+    found = backtest.robustness(games, OPTIONS, {"worst_hedge_cents": 3}, 3, ["rest_edge_cents"], "trades", Delays(0, 0, 0),
+                                progress=lambda d, t: seen.append((d, t)), seen={"0", "1"})
+    # yours, checked, 2x and 3x slower, harder fills, and the edge a step above (1 is its smallest): 6 runs of 4 games
+    assert seen[0] == (0, 24) and seen[-1] == (24, 24)
+    assert [s["name"] for s in found["stress"]] == ["yours", "checked", "slow_2", "slow_3", "through"]
+    assert found["summary"]["fills"] == 4 and found["summary"]["net"] > 0
+    assert [m["label"] for m in found["markets"]][:1] and {m["seen"] for m in found["markets"]} == {True, False}
+    edge = found["steps"][0]
+    assert edge["key"] == "rest_edge_cents" and edge["value"] == 1 and edge["below"] is None and edge["above"]["value"] == 1.5
+    assert found["unseen"]["units"] == 2 and found["unseen"]["summary"]["fills"] == 2
+    checks = {c["name"]: c for c in found["checks"]}
+    assert checks["Fills"]["ok"] is False  # 4 fills: thin
+    assert checks["Spread across markets"]["ok"] is True  # 4 games make the same: a quarter each
+    assert checks["Orders 2x slower"]["ok"] is True  # no delays to start with: still nothing to slow
+    assert checks["Recordings the search never saw"]["ok"] is True
+
+
+def test_a_robustness_check_is_listed_in_brief_and_isnt_a_search(tmp_path, monkeypatch) -> None:
+    from trading import backtest_job
+    monkeypatch.setattr(backtest_job, "JOBS_DIR", tmp_path)
+    monkeypatch.setattr(backtest_job, "_running", {})
+    body = {"id": "20261214-0900-ccc", "state": "done", "started": 1, "units": [{"key": "a"}, {"key": "b"}],
+            "params": {"families": ["btc"], "check": {"family": "btc", "values": {"rest_edge_cents": 2}, "source": None}},
+            "results": {"check": {"summary": {"net": 3.5, "fills": 60},
+                                  "checks": [{"ok": True}, {"ok": False}, {"ok": None}, {"ok": True}]}}}
+    backtest_job.path_of(body["id"]).write_text(json.dumps(body))
+    listed = backtest_job.jobs()[0]
+    assert listed["groups"] == {} and listed["check"] == {"net": 3.5, "fills": 60, "passed": 2, "judged": 3}
+    assert backtest_job.seen_by("20261214-0900-ccc") == {"a", "b"}
+    assert backtest_job.seen_by("20261214-0000-none") is None and backtest_job.seen_by(None) is None
+
+
+def test_a_worker_runs_a_checks_harder_steps(monkeypatch) -> None:
+    from trading import backtest_job
+    u = unit([(0, K, P), trade(0.05, 0.50, 5, "sell"), (1, K, P)])
+    monkeypatch.setattr(backtest_job, "_worker", {"units": {u.key: u}, "args": (OPTIONS, 3, "trades", Delays(0.01, 0.01, 0.01))})
+    plain, slow = backtest_job._run([(u.key, {}, False), (u.key, {}, False, {"slow": 10})])
+    assert plain.fills == 1 and slow.fills == 0  # 10x slower: the order hadn't reached Polymarket for the trade

@@ -210,6 +210,13 @@ def read(job_id: str) -> dict:
 SHOWN_JOBS = 100
 
 
+def check_brief(result: dict) -> dict:
+    """A robustness check in brief, for the list: the settings' net and fills, and its checks passed."""
+    judged = [c for c in result.get("checks") or [] if c.get("ok") is not None]
+    summary = result.get("summary") or {}
+    return {"net": summary.get("net"), "fills": summary.get("fills"), "passed": sum(1 for c in judged if c["ok"]), "judged": len(judged)}
+
+
 def headline(result: dict) -> dict:
     """A group's result in brief, for the list of searches: the current settings' and the suggestion's
     net and fills where searched, and how many settings the suggestion changes."""
@@ -229,7 +236,11 @@ def jobs() -> list[dict]:
         except (KeyError, ValueError, OSError):
             continue
         brief = {k: body.get(k) for k in ("id", "state", "started", "finished", "done", "total", "params", "error", "running_at", "queued_at")}
-        brief["groups"] = {family: headline(r) for family, r in (body.get("results") or {}).items()}
+        if (body.get("params") or {}).get("check"):
+            brief["groups"] = {}  # not a search: no cards
+            brief["check"] = check_brief((body.get("results") or {}).get("check") or {}) if body.get("results") else None
+        else:
+            brief["groups"] = {family: headline(r) for family, r in (body.get("results") or {}).items()}
         brief["note"] = note_of(path.stem)
         found.append(brief)
     return found
@@ -282,8 +293,8 @@ def _run(steps: list[tuple]) -> list:
     from trading import backtest
 
     options, quantity, fill_model, delays = _worker["args"]
-    return [backtest.run_unit(_worker["units"][key], options, values, quantity, fill_model, delays, want_trades)
-            for key, values, want_trades in steps]
+    return [backtest.run_unit(_worker["units"][key], options, values, quantity, fill_model, delays, want_trades, how[0] if how else None)
+            for key, values, want_trades, *how in steps]
 
 
 def recordings_for(found: list[dict], families: list[str] | None, skip_in_progress: bool = False) -> list[dict]:
@@ -308,6 +319,17 @@ def finished_units(units: list, now: float) -> list:
 
     return [u for u in units if u.family != auto_trader.BTC_FAMILY
             or all(m.settles is not None and m.settles <= now for m in u.markets.values())]
+
+
+def seen_by(job_id: str | None) -> set[str] | None:
+    """The units a search ran on (None: no such search, or no search given)."""
+    if not job_id:
+        return None
+    try:
+        units = read(job_id).get("units")
+    except (KeyError, ValueError, OSError):
+        return None
+    return {u["key"] for u in units} if units else None
 
 
 def _beat(path: Path, stop: threading.Event) -> None:
@@ -346,6 +368,9 @@ def main(path: Path) -> None:
             units = finished_units(units, time.time())
         if params.get("families"):
             units = [u for u in units if u.family in params["families"]]
+        check = params.get("check")
+        if check and check.get("sub"):
+            units = [u for u in units if u.sub == check["sub"]]
         if not units:
             raise ValueError("nothing recorded in the groups picked")
         keys = [k for k in params.get("keys") or [] if k in backtest.SPACE] or list(backtest.SPACE)
@@ -391,7 +416,11 @@ def main(path: Path) -> None:
                         progress(base + finished, body.get("total") or 0)
                     return [result for batch in out for result in batch]
 
-                results = backtest.search(units, options, keys, count, quantity, fill_model, delays, progress, runner)
+                if check:
+                    results = {"check": backtest.robustness(units, options, check.get("values") or {}, quantity, keys, fill_model, delays,
+                                                            progress, runner, seen_by(check.get("source")))}
+                else:
+                    results = backtest.search(units, options, keys, count, quantity, fill_model, delays, progress, runner)
         finally:
             units_path.unlink(missing_ok=True)
         write(path, body | {"state": "done", "finished": time.time(), "results": results, "keys": keys,

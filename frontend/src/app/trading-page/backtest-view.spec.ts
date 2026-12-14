@@ -1,6 +1,6 @@
 import { TestBed } from '@angular/core/testing';
 import { vi } from 'vitest';
-import { BacktestView, estimateLeft, FamilyResult, Job, Suggestion, verdictOf } from './backtest-view';
+import { BacktestView, CheckResult, estimateLeft, FamilyResult, Job, Suggestion, verdictOf } from './backtest-view';
 
 describe('BacktestView', () => {
   const summary = (net: number) => ({ net, fees: 0.1, fills: 4, contracts: 12, unhedged: 0, unhedged_pnl: 0, max_drawdown: 0.2, placed: 300, pulled: 296 });
@@ -258,5 +258,55 @@ describe('BacktestView', () => {
     await fixture.whenStable();
     const sent = fetchMock.mock.calls.find(([, init]) => init?.method === 'POST' && !(init.body as string).includes('"note":"New"'));
     expect(JSON.parse(sent![1]!.body as string).note).toBe('Bitcoin, wider hedge');
+  });
+
+  it('starts a robustness check of a suggestion, lists it in brief, and shows its checks', async () => {
+    const s = (net: number, fills: number) => ({ ...summary(net), fills, score: net });
+    const check: CheckResult = {
+      units: 6, values: { rest_edge_cents: 2 }, fill_model: 'trades', delays: { place: 0.15, cancel: 0.11, hedge: 0.3 }, keys: ['rest_edge_cents'],
+      summary: s(3, 60), stress: [{ name: 'yours', summary: s(1, 40) }, { name: 'checked', summary: s(3, 60) }, { name: 'slow_2', summary: s(-0.5, 50) }],
+      markets: [{ key: 'a', label: 'Bills at Packers', sub: 'football.nfl', start: 1, seen: false, net: 2, fills: 30, unhedged: 0, yours: 0.5 }],
+      steps: [{ key: 'rest_edge_cents', value: 2, below: { value: 1, net: -1, fills: 80, score: -1 }, above: { value: 3, net: 2.5, fills: 40, score: 2.5 }, verdict: 'fragile' }],
+      checks: [{ name: 'Fills', ok: true, text: '60 fills.' }, { name: 'Orders 2x slower', ok: false, text: '-$0.50 with every order time 2 times as long (50 fills).' },
+        { name: 'Recordings the search never saw', ok: null, text: 'None yet: run this again once more are recorded.' }],
+      unseen: { units: 0, summary: null, yours: null },
+    };
+    const checkJob: Job = { id: 'c1', state: 'done', started: 1_797_300_000, done: 12, total: 12, groups: {},
+      params: { families: ['football'], keys: null, count: 60, fill_model: 'trades', delays: {}, check: { family: 'football', sub: null, values: { rest_edge_cents: 2 }, source: 'j1' } },
+      check: { net: 3, fills: 60, passed: 1, judged: 2 }, results: { check } as unknown as Record<string, FamilyResult> };
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => Promise.resolve({ ok: true, status: 200,
+      json: () => Promise.resolve(init?.method === 'POST' ? { ...checkJob, state: 'queued', results: undefined }
+        : url.endsWith('/backtest') ? { ...overview, jobs: [checkJob, job] } : url.endsWith('/c1') ? checkJob : job) }));
+    vi.stubGlobal('fetch', fetchMock);
+    const fixture = await render();
+    const el = fixture.nativeElement as HTMLElement;
+    expect(el.querySelectorAll('.family').length).toBe(1); // a check is no search: no card of its own
+    const row = el.querySelector('.runs-table tbody tr')!;
+    expect(row.textContent).toContain('Football suggestion (check)');
+    expect(row.querySelector('.heads')!.textContent!.replace(/\s+/g, ' ')).toContain('Robustness: $3.00 (60 fills) · 1 of 2 checks passed');
+
+    (el.querySelector('.family .robust') as HTMLButtonElement).click();
+    await fixture.whenStable();
+    const post = fetchMock.mock.calls.find(([, i]) => i?.method === 'POST')!;
+    const sent = JSON.parse(post[1]!.body as string);
+    expect(sent.check).toEqual({ family: 'football', sub: null, values: { rest_edge_cents: 2, fast_move_cents: null }, source: 'j1' });
+    expect(sent.families).toEqual(['football']);
+    expect(sent.note).toBe('Robustness check: Football suggestion');
+
+    [...row.querySelectorAll('button')].find((b) => b.textContent === 'View')!.click();
+    for (let i = 0; i < 2; i++) {
+      fixture.detectChanges();
+      await fixture.whenStable();
+      await new Promise((r) => setTimeout(r));
+    }
+    fixture.detectChanges();
+    const panel = el.querySelector('.check')!;
+    expect(panel.querySelector('h3')!.textContent).toContain('Robustness check · Football suggestion');
+    expect([...panel.querySelectorAll('.checks li')].map((li) => li.className)).toEqual(['ok', 'bad', 'none']);
+    expect([...panel.querySelectorAll('.stress tbody th')].map((t) => t.textContent)).toEqual(['Your settings', 'Checked, as recorded', 'Orders 2× slower']);
+    const step = panel.querySelector('.steps tbody tr')!;
+    expect([...step.querySelectorAll('th, td')].map((c) => c.textContent!.replace(/\s+/g, ' ').trim()))
+      .toEqual(['Edge ¢', '2', '1: −$1.00 (80)', '3: $2.50 (40)', 'fragile']);
+    expect(panel.querySelector('.markets tbody tr')!.textContent).toContain('new');
   });
 });
