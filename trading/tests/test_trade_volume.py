@@ -69,9 +69,11 @@ def test_kalshi_trades_come_from_one_subscription_for_every_market(monkeypatch) 
     ])
     monkeypatch.setattr(trade_volume.websockets, "connect", lambda *a, **k: socket)
     trades: list = []
-    asyncio.run(trade_volume.kalshi_trades(Key(), lambda m, c: trades.append((m, c))))
+    prints: list = []
+    asyncio.run(trade_volume.kalshi_trades(Key(), lambda m, c: trades.append((m, c)), on_print=lambda *p: prints.append(p)))
     assert socket.sent == [{"id": 1, "cmd": "subscribe", "params": {"channels": ["trade"]}}]  # no markets named: all
     assert trades == [("KXBTC15M-X", 136.0), ("KXNFLGAME-Y", 2.5)]
+    assert prints == [("Kalshi", "KXBTC15M-X", 0.36, 136.0, "sell")]  # the taker bought NO: sold YES (one with no price: no print)
 
 
 def test_a_kalshi_error_ends_the_feed(monkeypatch) -> None:
@@ -86,22 +88,25 @@ def test_polymarket_trades_are_subscribed_in_batches(monkeypatch) -> None:
     socket = FakeSocket([
         {"requestId": "trades-0", "subscriptionType": "SUBSCRIPTION_TYPE_TRADE",
          "trade": {"marketSlug": "m-3", "price": {"value": "0.555", "currency": "USD"},
-                   "quantity": {"value": "40", "currency": "USD"}, "tradeTime": "2026-12-11T18:00:00Z"}},
+                   "quantity": {"value": "40", "currency": "USD"}, "tradeTime": "2026-12-11T18:00:00Z",
+                   "maker": {"side": "ORDER_SIDE_BUY"}, "taker": {"side": "ORDER_SIDE_SELL"}}},
         {"marketData": {"marketSlug": "m-3"}},  # not a trade
     ])
     monkeypatch.setattr(trade_volume.websockets, "connect", lambda *a, **k: socket)
     trades: list = []
     markets = [f"m-{i}" for i in range(150)]
-    asyncio.run(trade_volume.polymarket_trades(Key(), markets, lambda m, c: trades.append((m, c))))
+    prints: list = []
+    asyncio.run(trade_volume.polymarket_trades(Key(), markets, lambda m, c: trades.append((m, c)), on_print=lambda *p: prints.append(p)))
     assert [s["subscribe"]["marketSlugs"] for s in socket.sent] == [markets[:100], markets[100:]]
     assert {s["subscribe"]["subscriptionType"] for s in socket.sent} == {"SUBSCRIPTION_TYPE_TRADE"}
     assert trades == [("m-3", 40.0)]
+    assert prints == [("Polymarket", "m-3", 0.555, 40.0, "sell")]
 
 
 def test_polymarket_is_subscribed_again_when_its_markets_change(monkeypatch) -> None:
     subscribed: list = []
 
-    async def trades(key, markets, on_trade, url=None) -> None:
+    async def trades(key, markets, on_trade, url=None, on_print=None) -> None:
         subscribed.append(markets)
         await asyncio.sleep(10)
 
@@ -124,7 +129,7 @@ def test_polymarket_is_subscribed_again_when_its_markets_change(monkeypatch) -> 
 def test_more_markets_than_a_connection_takes_get_more_connections(monkeypatch) -> None:
     subscribed: list = []
 
-    async def trades(key, markets, on_trade, url=None) -> None:
+    async def trades(key, markets, on_trade, url=None, on_print=None) -> None:
         subscribed.append(markets)
         await asyncio.sleep(10)
 

@@ -25,6 +25,7 @@ import { SettingsView } from './settings-view';
 import { GroupPicker, picked } from './group-picker';
 import { LatencyView } from './latency-view';
 import { RecorderView } from './recorder-view';
+import { BacktestView, Suggestion } from './backtest-view';
 import { dayKey, fillGroups } from './analytics-stats';
 import { XYChart, XYPoint } from './xy-chart';
 import { CandleSeries, ChartLevel, ChartOrder, LineSeries, TimeChart } from './time-chart';
@@ -126,7 +127,7 @@ interface Ticket {
  * platform's paper account. Nothing is sent to either platform.
  */
 @Component({
-  imports: [AutoTraderView, DatePipe, DecimalPipe, DepthLadder, FormsModule, LatencyView, MarketPicker, RecorderView, OrdersSent, OutrightLadder, ExchangeOrdersView, TradesView, PositionsView, RouterLink, SettingsView, GroupPicker, SiteNav, SprayTable, TimeChart, TimeZonePipe, TradeAnalytics, XYChart],
+  imports: [AutoTraderView, BacktestView, DatePipe, DecimalPipe, DepthLadder, FormsModule, LatencyView, MarketPicker, RecorderView, OrdersSent, OutrightLadder, ExchangeOrdersView, TradesView, PositionsView, RouterLink, SettingsView, GroupPicker, SiteNav, SprayTable, TimeChart, TimeZonePipe, TradeAnalytics, XYChart],
   providers: [MarketStream],
   selector: 'app-trading-page',
   styleUrls: ['../shared/markets/markets.css', './trading-page.css'],
@@ -296,7 +297,7 @@ export class TradingPage implements OnInit, OnDestroy {
   }
 
   /** The screen's view: the trading panels, the spray table, or the analytics of the fills. */
-  protected readonly view = signal<'trading' | 'spray' | 'trades' | 'orders' | 'analytics' | 'auto' | 'positions' | 'latency' | 'settings' | 'recorder'>('auto');
+  protected readonly view = signal<'trading' | 'spray' | 'trades' | 'orders' | 'analytics' | 'auto' | 'positions' | 'latency' | 'settings' | 'recorder' | 'backtest'>('auto');
   /** The markets still trading, for the positions tab: the games on show and every extra market listed in the market
    * picker or streamed (not the expired ones). */
   protected readonly liveMarkets = computed(() => {
@@ -774,6 +775,14 @@ export class TradingPage implements OnInit, OnDestroy {
 
   protected columnTrack(index: number, column: ColumnLayout): string {
     return column.panels.map((p) => p.id).join(',') || String(index);
+  }
+
+  /** A backtest's suggested settings, put on the settings tab (unsaved) by its Apply button. */
+  protected readonly suggestion = signal<{ values: Suggestion; at: number } | null>(null);
+
+  protected applySuggestion(values: Suggestion): void {
+    this.suggestion.set({ values, at: Date.now() });
+    this.view.set('settings');
   }
 
   /** The outright ladder's books: each platform's, for the contract on show. */

@@ -208,6 +208,20 @@ class GameBroadcaster(Listings, RestingOrders, AutoExecution, OrderFlow, QuoteBr
             if pair.symbol not in self.extras:
                 self.watch(pair)
 
+    def trade_print(self, platform: str, market: str, price: float, quantity: float, taker: str | None) -> None:
+        """A trade on either platform: saved with the books if its market is being recorded (in the
+        recorded market's terms: a Polymarket market that's the other team's YES turned around)."""
+        rec = recorder.RECORDER
+        if book_history.HISTORY.broken or not rec.markets:
+            return
+        for info in list(rec.markets.values()):
+            if platform == "Kalshi" and info.get("kalshi_ticker") == market:
+                book_history.HISTORY.record_trade(info, platform, price, quantity, taker)
+            elif platform == "Polymarket" and info.get("polymarket_market") == market:
+                if info.get("polymarket_is_yes") is False:
+                    price, taker = round(1 - price, 4), {"buy": "sell", "sell": "buy"}.get(taker or "")
+                book_history.HISTORY.record_trade(info, platform, price, quantity, taker)
+
     def history_market(self, symbol: str) -> dict | None:
         """What a market is, if a recording on the recorder tab is saving its books (trading/book_history.py)."""
         rec = recorder.RECORDER

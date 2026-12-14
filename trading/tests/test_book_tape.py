@@ -108,14 +108,17 @@ def test_whole_games_books_are_kept_on_every_change_with_what_each_market_is() -
     history.record(market, depth | deeper)  # only deeper down, 0.3 s on: not yet
     clock[0] += 1.0
     history.record(market, depth | deeper)  # a second on: kept
-    markets, books = history.take()
+    history.record_trade(market, "Polymarket", 0.515, 3.0, "sell")
+    markets, books, trades = history.take()
+    assert trades == [(market["kalshi_ticker"], "Polymarket", trades[0][2], 0.515, 3.0, "sell", market.get("recording_id"))]
     assert markets == [market] and len(books) == 4  # described once, a row per change kept
     assert books[0][0] == market["kalshi_ticker"] and books[0][2].obj == {"bids": [[0.5, 10.0]], "asks": [[0.52, 4.0]]}
     assert books[1][2].obj["bids"] == [[0.51, 1.0]] and books[1][3].obj == {"bids": [[0.49, 3.0]], "asks": []}
     assert books[2][2].obj["bids"] == [[0.51, 2.0]] and books[3][2].obj["bids"] == [[0.51, 2.0], [0.49, 5.0]]
     off = book_history.History(enabled=lambda: False)
     off.record(market, depth)
-    assert off.take() == ([], [])
+    off.record_trade(market, "Kalshi", 0.5, 1.0, "buy")
+    assert off.take() == ([], [], [])
 
 
 

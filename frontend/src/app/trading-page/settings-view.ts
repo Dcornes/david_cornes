@@ -1,5 +1,5 @@
 import { NgTemplateOutlet } from '@angular/common';
-import { Component, computed, effect, input, output, signal } from '@angular/core';
+import { Component, computed, effect, input, output, signal, untracked } from '@angular/core';
 import { PaperState, RestingState, TradingOptions } from '../predictions-page/paper';
 
 /** The server's limits (trading/trading/auto_trader.py MAX_DELAY_MS, live_orders.py MAX_CUSHION_CENTS). */
@@ -409,6 +409,11 @@ export class SettingsView {
   readonly live = input(false);
   /** The auto trader's resting orders, shown with their settings. */
   readonly resting = input<RestingState | null>(null);
+  /** A backtest's suggestion (the Backtest tab's Apply): its values put in the grid as unsaved changes, once each. */
+  readonly suggestion = input<{ values: Record<string, Record<string, number | null>>; at: number } | null>(null);
+  private suggested = 0;
+  /** The suggestion is in the grid (so it isn't put there again when the tab is opened again). */
+  readonly suggestionUsed = output<void>();
   /** The groups whose leagues (Bitcoin: kinds) are folded away, kept on this computer. */
   protected readonly folded = signal<Set<string>>(new Set(readFolded()));
 
@@ -541,6 +546,28 @@ export class SettingsView {
   ];
 
   constructor() {
+    effect(() => {
+      const s = this.suggestion();
+      if (!s || s.at === this.suggested || !this.options()) {
+        return;
+      }
+      this.suggested = s.at;
+      untracked(() => {
+        for (const [scope, values] of Object.entries(s.values)) {
+          for (const [key, value] of Object.entries(values)) {
+            this.editGroup(scope, key as GroupKey, value === null ? 'off' : String(value));
+            // a league's own value would hide the group's: the backtest found the group's best for its leagues
+            // without their own (unless it suggests a league's own), so theirs are cleared to follow it
+            for (const sub of this.families.find((f) => f.id === scope)?.subs ?? []) {
+              if (!(key in (s.values[sub.id] ?? {})) && this.groupValue(this.shown()!, sub.id, key as GroupKey) !== undefined) {
+                this.editGroup(sub.id, key as GroupKey, '');
+              }
+            }
+          }
+        }
+        this.suggestionUsed.emit();
+      });
+    });
     // the leagues come with the settings (the server's auto_trader.SUBGROUPS)
     effect(() => {
       const subs = this.options()?.subgroups ?? {};

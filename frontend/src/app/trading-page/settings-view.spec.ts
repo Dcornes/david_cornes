@@ -134,6 +134,24 @@ describe('SettingsView', () => {
     expect(sent(fetchMock).group_options).toEqual({ football: { quantity: 2 }, 'football.nfl': { quantity: 5 }, 'soccer.epl': { fast_move_cents: null }, btc: { quantity: 4 } });
   });
 
+  it("puts a backtest's suggestion in the grid unsaved, once", async () => {
+    const fetchMock = saving();
+    // college football's own fast move would hide the group's suggested one: cleared; its own edge stays
+    const fixture = render({ ...options, group_options: { 'football.college': { fast_move_cents: 4, rest_edge_cents: 2 } } });
+    let used = 0;
+    fixture.componentInstance.suggestionUsed.subscribe(() => used++);
+    fixture.componentRef.setInput('suggestion', { at: 1, values: { football: { quantity: 4, fast_move_cents: null }, 'football.nfl': { quantity: 6 } } });
+    fixture.detectChanges();
+    expect(used).toBe(1);
+    const el = fixture.nativeElement as HTMLElement;
+    expect((el.querySelector('[aria-label="Quantity, Football · NFL"]') as HTMLInputElement).value).toBe('6');
+    expect(el.textContent).toContain('unsaved change');
+    expect(fetchMock).not.toHaveBeenCalled();
+    await submit(fixture);
+    expect(sent(fetchMock).group_options).toEqual({ football: { quantity: 4, fast_move_cents: null }, 'football.nfl': { quantity: 6 },
+      'football.college': { rest_edge_cents: 2 } });
+  });
+
   it('switches a group, a league and one of Bitcoin\'s kinds off, keeping the rest on', async () => {
     const fetchMock = saving();
     const fixture = render();

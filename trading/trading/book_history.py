@@ -40,6 +40,8 @@ UPSERT_MARKET = """
         market_group = EXCLUDED.market_group, kind = EXCLUDED.kind, title = EXCLUDED.title, start = EXCLUDED.start, last_at = now()
 """
 PRUNE = "DELETE FROM book_history WHERE at < now() - make_interval(days => %s)"
+INSERT_TRADE = "INSERT INTO trade_history (kalshi_ticker, platform, at, price, quantity, taker, recording_id) VALUES (%s, %s, %s, %s, %s, %s, %s)"
+PRUNE_TRADES = "DELETE FROM trade_history WHERE at < now() - make_interval(days => %s)"
 
 
 def side(book: dict | None):
@@ -99,41 +101,52 @@ class History:
         self._put("book", (ticker, datetime.fromtimestamp(now, timezone.utc),
                            side(depth.get("Kalshi")), side(depth.get("Polymarket")), market.get("recording_id")))
 
+    def record_trade(self, market: dict, platform: str, price: float, quantity: float, taker: str | None) -> None:
+        """A trade in a recorded market (its price and taker's side, buy or sell, in the market's terms): queue it."""
+        ticker = market.get("kalshi_ticker")
+        if self.broken or not ticker or not self.enabled():
+            return
+        self._put("trade", (ticker, platform, datetime.fromtimestamp(self.clock(), timezone.utc), round(price, 4), quantity, taker,
+                            market.get("recording_id")))
+
     def _put(self, kind: str, row) -> None:
         self.waiting.put((kind, row))
         if self._thread is None:
             self._thread = threading.Thread(target=self._write_loop, name="book-history", daemon=True)
             self._thread.start()
 
-    def take(self) -> tuple[list, list]:
-        markets, books = [], []
+    def take(self) -> tuple[list, list, list]:
+        found: dict[str, list] = {"market": [], "book": [], "trade": []}
         while True:
             try:
                 kind, row = self.waiting.get_nowait()
             except queue.Empty:
-                return markets, books
-            (markets if kind == "market" else books).append(row)
+                return found["market"], found["book"], found["trade"]
+            found[kind].append(row)
 
-    def write(self, markets: list, books: list) -> None:
+    def write(self, markets: list, books: list, trades: list | None = None) -> None:
         with db.pooled_connection() as connection:
             with connection.cursor() as cursor:
                 if markets:
                     cursor.executemany(UPSERT_MARKET, markets)
                 if books:
                     cursor.executemany(INSERT, books)
+                if trades:
+                    cursor.executemany(INSERT_TRADE, trades)
 
     def _write_loop(self) -> None:
         pruned = 0.0
         while True:
             time.sleep(FLUSH_SECONDS)
-            markets, books = self.take()
+            markets, books, trades = self.take()
             try:
                 if time.monotonic() - pruned > PRUNE_SECONDS:
                     pruned = time.monotonic()
                     with db.pooled_connection() as connection:
                         connection.execute(PRUNE, (KEEP_DAYS,))
-                if markets or books:
-                    self.write(markets, books)
+                        connection.execute(PRUNE_TRADES, (KEEP_DAYS,))
+                if markets or books or trades:
+                    self.write(markets, books, trades)
             except Exception as error:
                 if "book_history" in str(error):
                     self.broken = True

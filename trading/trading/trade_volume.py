@@ -67,8 +67,11 @@ class RecentVolume:
             self.get(market)
 
 
+Print = Callable[[str, str, float, float, str | None], None]  # (platform, market, YES price, contracts, taker buy/sell of YES)
+
+
 async def kalshi_trades(key: kalshi_ws.KalshiKey, on_trade: Callable[[str, float], None],
-                        url: str = kalshi_ws.URL) -> None:
+                        url: str = kalshi_ws.URL, on_print: Print | None = None) -> None:
     """Call on_trade(market ticker, contracts) for every trade on Kalshi. Returns or raises when the
     connection ends (the caller reconnects)."""
     async with websockets.connect(url, additional_headers=key.headers(), ssl=tls.context()) as ws:
@@ -80,10 +83,14 @@ async def kalshi_trades(key: kalshi_ws.KalshiKey, on_trade: Callable[[str, float
                 raise RuntimeError(f"Kalshi error {body.get('code')}: {body.get('msg')}")
             if kind == "trade" and body.get("market_ticker"):
                 on_trade(body["market_ticker"], float(body.get("count_fp") or 0))
+                if on_print is not None and body.get("yes_price_dollars") is not None:
+                    side = body.get("taker_side")
+                    on_print("Kalshi", body["market_ticker"], float(body["yes_price_dollars"]), float(body.get("count_fp") or 0),
+                             "buy" if side == "yes" else "sell" if side == "no" else None)
 
 
 async def polymarket_trades(key: pm_us.PolymarketUSKey, markets: list[str], on_trade: Callable[[str, float], None],
-                            url: str = pm_us.MARKETS_WS) -> None:
+                            url: str = pm_us.MARKETS_WS, on_print: Print | None = None) -> None:
     """Call on_trade(market slug, contracts) for every trade in `markets` on Polymarket US. Returns
     or raises when the connection ends (the caller reconnects)."""
     async with websockets.connect(url, additional_headers=key.signed("GET", pm_us.MARKETS_PATH), ssl=tls.context()) as ws:
@@ -98,6 +105,15 @@ async def polymarket_trades(key: pm_us.PolymarketUSKey, markets: list[str], on_t
             trade = message.get("trade")
             if trade and trade.get("marketSlug") and trade.get("quantity") is not None:
                 on_trade(trade["marketSlug"], pm_us.amount(trade["quantity"]))
+                if on_print is not None and trade.get("price") is not None:
+                    on_print("Polymarket", trade["marketSlug"], pm_us.amount(trade["price"]), pm_us.amount(trade["quantity"]),
+                             taker_side(trade))
+
+
+def taker_side(trade: dict) -> str | None:
+    """A Polymarket US trade's taker: buying or selling YES (None if it doesn't say)."""
+    side = (trade.get("taker") or {}).get("side") or ""  # the YES book's side (its maker's is the other)
+    return "buy" if side == "ORDER_SIDE_BUY" else "sell" if side == "ORDER_SIDE_SELL" else None
 
 
 async def reconnecting(platform: str, connect, sleep=asyncio.sleep) -> None:
@@ -118,7 +134,8 @@ async def reconnecting(platform: str, connect, sleep=asyncio.sleep) -> None:
 
 
 async def follow_polymarket(key: pm_us.PolymarketUSKey, markets: Callable[[], list[str]],
-                            on_trade: Callable[[str, float], None], check: float = MARKETS_CHECK_SECONDS) -> None:
+                            on_trade: Callable[[str, float], None], check: float = MARKETS_CHECK_SECONDS,
+                            on_print: Print | None = None) -> None:
     """Polymarket US's trades for markets(), subscribed again when they change. Until cancelled."""
     while True:
         wanted = sorted(set(markets()))
@@ -126,7 +143,7 @@ async def follow_polymarket(key: pm_us.PolymarketUSKey, markets: Callable[[], li
             await asyncio.sleep(check)
             continue
         per = POLYMARKET_BATCH * POLYMARKET_SUBSCRIPTIONS  # markets a connection can follow
-        feeds = [asyncio.create_task(reconnecting("Polymarket", lambda part=wanted[i:i + per]: polymarket_trades(key, part, on_trade)))
+        feeds = [asyncio.create_task(reconnecting("Polymarket", lambda part=wanted[i:i + per]: polymarket_trades(key, part, on_trade, on_print=on_print)))
                  for i in range(0, len(wanted), per)]
         try:
             while sorted(set(markets())) == wanted:
@@ -138,13 +155,14 @@ async def follow_polymarket(key: pm_us.PolymarketUSKey, markets: Callable[[], li
 
 
 async def keep_counting(kalshi: RecentVolume, polymarket: RecentVolume, polymarket_markets: Callable[[], list[str]],
-                        prune_every: float = 60) -> None:
-    """Count both platforms' trades (each needs its API key: the websockets sign in). Until cancelled."""
+                        prune_every: float = 60, on_print: Print | None = None) -> None:
+    """Count both platforms' trades (each needs its API key: the websockets sign in), and hand each
+    to on_print (the recorder's markets' trades are saved). Until cancelled."""
     jobs = []
     if key := common.kalshi_key():
-        jobs.append(reconnecting("Kalshi", lambda: kalshi_trades(key, kalshi.add)))
+        jobs.append(reconnecting("Kalshi", lambda: kalshi_trades(key, kalshi.add, on_print=on_print)))
     if pm_key := polymarket_us.key():
-        jobs.append(follow_polymarket(pm_key, polymarket_markets, polymarket.add))
+        jobs.append(follow_polymarket(pm_key, polymarket_markets, polymarket.add, on_print=on_print))
     if not jobs:
         return
 

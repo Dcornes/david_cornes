@@ -341,8 +341,9 @@ class AutoExecution:
     def volume_markets(self) -> list[str]:
         """The Polymarket markets whose trades are counted (trading/trade_volume.py): those of the
         markets the auto trader can pick, in the instrument groups on."""
+        recorded = [m.get("polymarket_market") for m in list(recorder.RECORDER.markets.values())]  # their trades are saved
         return [m["polymarket_market"] for m in self.tradeable()
-                if m["polymarket_market"] and auto_trader.tradeable_in(self.options, m)]
+                if m["polymarket_market"] and auto_trader.tradeable_in(self.options, m)] + [m for m in recorded if m]
 
     def auto_select(self, markets: list[dict] | None = None, trade: bool = True) -> None:
         """Pick the auto trader's markets again (from `markets`, else the tradeable ones), stream

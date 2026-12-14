@@ -14,7 +14,7 @@ from pydantic import BaseModel
 
 from app import rate_limits
 
-from trading import broadcaster as bc, order_store, paper_trading, spread_history
+from trading import auto_trader, backtest, backtest_job, broadcaster as bc, order_store, paper_trading, spread_history
 from trading.broadcaster import paper_trader
 from trading.common import describe, MATCH_DEPTH
 
@@ -435,3 +435,61 @@ def flip_game(request: WatchRequest) -> dict:
         if back is not None:
             return compare.game_info(back, bc.broadcaster.kalshi_rates) | {"volume": back.kalshi.volume}
     raise HTTPException(422, "Only a game on show can be flipped")
+
+
+class BacktestRequest(BaseModel):
+    recordings: list[int] | None = None  # None: every recording
+    families: list[str] | None = None  # football, basketball, ..., btc; None: all
+    keys: list[str] | None = None  # the settings searched (backtest.SPACE); None: all
+    count: int = 60  # settings tried per group (and league), besides the current ones
+    fill_model: str = "trades"
+    delays: dict[str, float] | None = None  # {place, cancel, hedge} seconds; None: measured, else defaults
+
+
+@router.get("/trading/backtest")
+async def backtests() -> dict:
+    """The Backtest tab: the recordings to search on, the settings it can search and their values, the
+    order times it would use, and the searches run."""
+    paper_trader()
+    try:
+        found = await asyncio.to_thread(backtest.recordings)
+    except Exception as error:
+        raise HTTPException(503, f"Couldn't read the recordings ({describe(error)})") from error
+    return {"recordings": found, "space": backtest.SPACE, "fill_models": backtest.FILL_MODELS,
+            "delays": vars(backtest.Delays.measured()), "min_league_units": backtest.MIN_LEAGUE_UNITS,
+            "families": [auto_trader.BTC_FAMILY if g in auto_trader.BTC_GROUP_IDS else g for g in auto_trader.INSTRUMENT_GROUPS
+                         if g not in auto_trader.BTC_GROUP_IDS[1:]],
+            "jobs": await asyncio.to_thread(backtest_job.jobs)}
+
+
+@router.post("/trading/backtest")
+async def start_backtest(request: BacktestRequest) -> dict:
+    """Start a search (a process of its own, at low priority) with the settings as they are now."""
+    if request.fill_model not in backtest.FILL_MODELS:
+        raise HTTPException(422, f"the fill model must be one of {', '.join(backtest.FILL_MODELS)}")
+    if any(j["state"] in ("starting", "loading", "running") for j in backtest_job.jobs()):
+        raise HTTPException(409, "A search is running already: wait for it, or stop it")
+    delays = request.delays or vars(backtest.Delays.measured())
+    if any(not 0 <= float(delays.get(k, 0)) <= 10 for k in ("place", "cancel", "hedge")):
+        raise HTTPException(422, "each order time must be 0 to 10 seconds")
+    params = request.model_dump() | {"delays": {k: float(delays[k]) for k in ("place", "cancel", "hedge") if k in delays},
+                                     "count": max(1, min(request.count, 500))}
+    trader = bc.broadcaster
+    return backtest_job.start(params, trader.options, trader.auto.settings.quantity)
+
+
+@router.get("/trading/backtest/{job_id}")
+async def backtest_result(job_id: str) -> dict:
+    try:
+        return await asyncio.to_thread(backtest_job.read, job_id)
+    except (KeyError, ValueError) as error:
+        raise HTTPException(404, "No search with that id") from error
+
+
+@router.delete("/trading/backtest/{job_id}")
+async def stop_backtest(job_id: str) -> dict:
+    try:
+        backtest_job.stop(job_id)
+    except ValueError as error:
+        raise HTTPException(404, "No search with that id") from error
+    return {"stopped": job_id}

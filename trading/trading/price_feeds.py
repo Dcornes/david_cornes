@@ -352,7 +352,7 @@ async def keep_orders(source: GameBroadcaster = bc.broadcaster, every: float = C
             frozen = asyncio.create_task(source.watch_frozen())  # a platform connected but not trading
             suggesting = asyncio.create_task(keep_suggestions())  # the spray table's suggested pool, kept ready
             counting = asyncio.create_task(trade_volume.keep_counting(  # each market's last 5 minutes' trades
-                source.traded_5m["Kalshi"], source.traded_5m["Polymarket"], source.volume_markets))
+                source.traded_5m["Kalshi"], source.traded_5m["Polymarket"], source.volume_markets, on_print=source.trade_print))
             picking = asyncio.create_task(keep_picking(source))  # ranked by 5-minute volume: picked again
             sweeping = asyncio.create_task(source.keep_orphans_swept())  # the bot's resting orders left by an earlier run
             while True:

@@ -165,6 +165,7 @@
       Settings@if (!isLive() && paper()?.options?.paper_delay_on) { <span class="auto-on" title="Paper latency is on">{{ paper()!.options!.paper_delay_ms }} ms</span> }
     </button>
     <button type="button" role="tab" [attr.aria-selected]="view() === 'recorder'" (click)="view.set('recorder')">Recorder</button>
+    <button type="button" role="tab" [attr.aria-selected]="view() === 'backtest'" (click)="view.set('backtest')">Backtest</button>
     <button type="button" role="tab" [attr.aria-selected]="view() === 'spray'" (click)="view.set('spray')">Spray table</button>
     <button type="button" role="tab" [attr.aria-selected]="view() === 'trading'" (click)="view.set('trading')">Trading</button>
   </nav>
@@ -189,10 +190,12 @@
                      [fills]="markedFills()" (open)="viewMarket($event)" />
   } @else if (view() === 'recorder') {
     <app-recorder-view />
+  } @else if (view() === 'backtest') {
+    <app-backtest-view (apply)="applySuggestion($event)" />
   } @else if (view() === 'latency') {
     <app-latency-view [live]="isLive()" />
   } @else if (view() === 'settings') {
-    <app-settings-view [options]="settingsOptions()" [live]="isLive()" [resting]="paper()?.resting ?? null" (changed)="paper.set($event)" />
+    <app-settings-view [suggestion]="suggestion()" (suggestionUsed)="suggestion.set(null)" [options]="settingsOptions()" [live]="isLive()" [resting]="paper()?.resting ?? null" (changed)="paper.set($event)" />
   } @else if (view() === 'positions') {
     <app-positions-view [fills]="fills()" [settlements]="paper()?.settlements ?? []" [live]="isLive()" [markets]="liveMarkets()" [snapshots]="snapshots()" (open)="viewMarket($event)" />
   }
