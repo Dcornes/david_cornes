@@ -457,6 +457,8 @@ async def backtests() -> dict:
         found = await asyncio.to_thread(backtest.recordings)
     except Exception as error:
         raise HTTPException(503, f"Couldn't read the recordings ({describe(error)})") from error
+    if await asyncio.to_thread(backtest_job.queued):
+        keep_pumping()  # after a restart, the queue's waiting with nothing to start it
     return {"recordings": found, "space": backtest.SPACE, "fill_models": backtest.FILL_MODELS,
             "delays": vars(backtest.Delays.measured()), "min_league_units": backtest.MIN_LEAGUE_UNITS,
             "max_workers": backtest_job.workers(),
@@ -470,8 +472,6 @@ async def start_backtest(request: BacktestRequest) -> dict:
     """Start a search (a process of its own, at low priority) with the settings as they are now."""
     if request.fill_model not in backtest.FILL_MODELS:
         raise HTTPException(422, f"the fill model must be one of {', '.join(backtest.FILL_MODELS)}")
-    if any(j["state"] in ("starting", "loading", "running") for j in backtest_job.jobs()):
-        raise HTTPException(409, "A search is running already: wait for it, or stop it")
     delays = request.delays or vars(backtest.Delays.measured())
     if any(not 0 <= float(delays.get(k, 0)) <= 10 for k in ("place", "cancel", "hedge")):
         raise HTTPException(422, "each order time must be 0 to 10 seconds")
@@ -480,7 +480,25 @@ async def start_backtest(request: BacktestRequest) -> dict:
     params = request.model_dump() | {"delays": {k: float(delays[k]) for k in ("place", "cancel", "hedge") if k in delays},
                                      "count": max(1, min(request.count, 500))}
     trader = bc.broadcaster
-    return backtest_job.start(params, trader.options, trader.auto.settings.quantity)
+    body = await asyncio.to_thread(backtest_job.start, params, trader.options, trader.auto.settings.quantity)
+    keep_pumping()
+    return body
+
+
+_pumping: asyncio.Task | None = None
+
+
+def keep_pumping() -> None:
+    """While searches are queued: start them as workers free up (every few seconds, as a search ends)."""
+    global _pumping
+    if _pumping is not None and not _pumping.done():
+        return
+
+    async def run() -> None:
+        while await asyncio.to_thread(backtest_job.queued):
+            await asyncio.to_thread(backtest_job.pump)
+            await asyncio.sleep(3.0)
+    _pumping = asyncio.get_running_loop().create_task(run())
 
 
 @router.get("/trading/backtest/{job_id}")

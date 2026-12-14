@@ -231,3 +231,33 @@ def test_a_search_can_skip_recordings_still_in_progress() -> None:
              Unit("1:B", "b", "btc", "btc_15m", "btc_15m", 1900.0, {"KXBTC-B": open_}, []),
              unit([])]  # a game: kept
     assert [u.key for u in backtest_job.finished_units(units, now=1500.0)] == ["1:A", "1"]
+
+
+def test_searches_queue_for_workers_and_start_in_order_as_they_free_up(tmp_path, monkeypatch) -> None:
+    from trading import auto_trader, backtest_job
+    monkeypatch.setattr(backtest_job, "JOBS_DIR", tmp_path)
+    monkeypatch.setattr(backtest_job, "_running", {})
+    monkeypatch.setattr(backtest_job.os, "cpu_count", lambda: 24)  # 8 workers at most
+    running: set[str] = set()
+    monkeypatch.setattr(backtest_job, "alive", lambda job_id: job_id in running)
+
+    def launch(body):  # as if its process started
+        backtest_job.write(backtest_job.path_of(body["id"]), body | {"state": "running"})
+        running.add(body["id"])
+    monkeypatch.setattr(backtest_job, "launch", launch)
+    ask = lambda n: backtest_job.start({"families": ["btc"], "workers": n}, auto_trader.Options(), 3)["id"]
+    a = ask(6)
+    b = ask(4)  # 2 free: waits
+    c = ask(1)  # would fit, but waits behind b (first come, first served)
+    states = lambda: {j["id"]: j["state"] for j in backtest_job.jobs()}
+    assert states() == {a: "running", b: "queued", c: "queued"}
+    assert backtest_job.used_workers() == 6
+    backtest_job.write(backtest_job.path_of(a), {**backtest_job.read(a), "state": "done"})  # a finished
+    running.discard(a)
+    assert backtest_job.pump() == [b, c]  # 4 + 1 of the 8
+    assert states() == {a: "done", b: "running", c: "running"}
+    d = ask(None)  # the most (8): waits for all of them
+    backtest_job.stop(d)
+    assert backtest_job.read(d)["error"] == "taken off the queue"
+    with pytest.raises(ValueError, match="still running or queued"):
+        backtest_job.remove(b)

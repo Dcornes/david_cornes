@@ -39,22 +39,79 @@ def write(path: Path, body: dict) -> None:
     os.replace(tmp, path)
 
 
+ACTIVE = ("starting", "loading", "running")
+_pump_lock = threading.Lock()
+
+
 def start(params: dict, options, quantity: int) -> dict:
-    """Start a search: `params` {recordings (ids, or None: all), families (or None), keys, count,
-    fill_model, delays {place, cancel, hedge}}, with the settings and quantity as they are now."""
+    """Ask for a search: `params` {recordings (ids, or None: all), families (or None), keys, count,
+    fill_model, delays {place, cancel, hedge}, workers}, with the settings and quantity as they are now.
+    It starts at once if its workers are free; else it's queued (state "queued") and pump starts it once
+    they are, in the order asked for. Returns it as kept."""
     JOBS_DIR.mkdir(parents=True, exist_ok=True)
     job_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
+    now = time.time()
+    body = {"id": job_id, "state": "queued", "params": params, "options": dataclasses.asdict(options), "quantity": quantity,
+            "queued_at": now, "started": now, "done": 0, "total": None}
+    write(path_of(job_id), body)
+    pump()
+    return read(job_id)
+
+
+def used_workers() -> int:
+    """The workers the searches going now hold (each its own number, or the most)."""
+    used = 0
+    for path in JOBS_DIR.glob("*.json") if JOBS_DIR.exists() else []:
+        try:
+            body = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if body.get("state") in ACTIVE and alive(body["id"]):
+            used += workers((body.get("params") or {}).get("workers"))
+    return used
+
+
+def queued() -> list[dict]:
+    """The searches waiting for workers, oldest first."""
+    found = []
+    for path in JOBS_DIR.glob("*.json") if JOBS_DIR.exists() else []:
+        try:
+            body = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if body.get("state") == "queued":
+            found.append(body)
+    return sorted(found, key=lambda b: (b.get("queued_at") or 0, b["id"]))
+
+
+def pump() -> list[str]:
+    """Start the queued searches whose workers are free, in the order asked for: one that doesn't fit
+    yet waits, and those behind it with it (first come, first served: a big search is never passed over
+    for good). All of them share workers() (the most at once). Returns the ids started."""
+    with _pump_lock:
+        free = workers() - used_workers()
+        started = []
+        for body in queued():
+            need = workers((body.get("params") or {}).get("workers"))
+            if need > free:
+                break
+            launch(body)
+            free -= need
+            started.append(body["id"])
+        return started
+
+
+def launch(body: dict) -> None:
+    """Run a search: its own process, at a low priority."""
+    job_id = body["id"]
     path = path_of(job_id)
-    body = {"id": job_id, "state": "starting", "params": params, "options": dataclasses.asdict(options), "quantity": quantity,
-            "started": time.time(), "done": 0, "total": None}
-    write(path, body)
+    write(path, body | {"state": "starting", "started": time.time()})
     env = os.environ | {"PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
     flags = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
     beat_of(path).write_text(str(time.time()))  # alive while it starts up
     process = _running[job_id] = subprocess.Popen([sys.executable, "-m", "trading.backtest_job", str(path)], env=env,
                                                   creationflags=flags, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     (JOBS_DIR / f"{job_id}.pid").write_text(str(process.pid))  # to stop it after a server restart
-    return body
 
 
 def beat_of(path: Path) -> Path:
@@ -75,7 +132,7 @@ def read(job_id: str) -> dict:
     if not path.exists():
         raise KeyError(job_id)
     body = json.loads(path.read_text())
-    if body.get("state") in ("starting", "loading", "running") and not alive(job_id):
+    if body.get("state") in ACTIVE and not alive(job_id):
         body["state"] = "failed"
         body.setdefault("error", "the search stopped before it finished (the server restarted, or it was stopped)")
     return body
@@ -102,7 +159,7 @@ def jobs() -> list[dict]:
             body = read(path.stem)
         except (KeyError, ValueError, json.JSONDecodeError):
             continue
-        brief = {k: body.get(k) for k in ("id", "state", "started", "finished", "done", "total", "params", "error", "running_at")}
+        brief = {k: body.get(k) for k in ("id", "state", "started", "finished", "done", "total", "params", "error", "running_at", "queued_at")}
         brief["groups"] = {family: headline(r) for family, r in (body.get("results") or {}).items()}
         found.append(brief)
     return found
@@ -114,8 +171,8 @@ def remove(job_id: str) -> None:
     path = path_of(job_id)
     if not path.exists():
         raise KeyError(job_id)
-    if read(job_id).get("state") in ("starting", "loading", "running"):
-        raise ValueError("It's still running: stop it first")
+    if read(job_id).get("state") in ACTIVE + ("queued",):
+        raise ValueError("It's still running or queued: stop it first")
     for suffix in (".json", ".beat", ".pid", ".units", ".tmp"):
         path.with_suffix(suffix).unlink(missing_ok=True)
     _running.pop(job_id, None)
@@ -138,8 +195,8 @@ def stop(job_id: str) -> None:
     if path.exists():
         body = json.loads(path.read_text())
         if body.get("state") not in ("done", "failed"):
-            write(path, body | {"state": "failed", "error": "stopped"})
-
+            write(path, body | {"state": "failed", "error": "taken off the queue" if body.get("state") == "queued" else "stopped"})
+    pump()  # its workers are free
 
 _worker: dict = {}
 

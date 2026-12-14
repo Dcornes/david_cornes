@@ -50,7 +50,7 @@ export interface FamilyResult extends ScopeResult {
 
 export interface Job {
   id: string;
-  state: 'starting' | 'loading' | 'running' | 'done' | 'failed';
+  state: 'queued' | 'starting' | 'loading' | 'running' | 'done' | 'failed';
   started: number;
   finished?: number;
   done: number;
@@ -208,8 +208,9 @@ function storedWorkers(): number | null {
             <label title="A resting order's placing reaching Polymarket">Place ms <input type="number" min="0" max="10000" [value]="delays().place" (change)="setDelay('place', $any($event.target).value)" /></label>
             <label title="A cancel reaching Polymarket (the order can fill until then)">Cancel ms <input type="number" min="0" max="10000" [value]="delays().cancel" (change)="setDelay('cancel', $any($event.target).value)" /></label>
             <label title="A fill seen and its hedge reaching Kalshi">Hedge ms <input type="number" min="0" max="10000" [value]="delays().hedge" (change)="setDelay('hedge', $any($event.target).value)" /></label>
-            <button type="button" class="start" [disabled]="busy() || running() || !families().size" (click)="start()">Start search</button>
-            @if (running(); as j) { <button type="button" (click)="stop(j.id)">Stop</button> }
+            <button type="button" class="start" [disabled]="busy() || !families().size" (click)="start()"
+                    [title]="'Starts once its workers are free (' + freeWorkers() + ' of ' + ov.max_workers + ' free now); until then it waits its turn'">
+              {{ startLabel() }}</button>
           </div>
           <p class="muted small">Order times start at the latency tab's medians for live orders where it has them. Trades are recorded from Dec 14 on: older recordings only have books, which find far fewer fills.</p>
           @if (error()) { <p class="error" role="alert">{{ error() }}</p> }
@@ -231,7 +232,7 @@ function storedWorkers(): number | null {
                     <td>{{ j.params.count }}</td>
                     <td>{{ j.params.workers ?? ov.max_workers }}</td>
                     <td>{{ took(j) }}</td>
-                    <td [class.neg]="j.state === 'failed'" [title]="j.error ?? ''">{{ j.state === 'running' && j.total ? 'running, ' + (j.done / j.total * 100 | number: '1.0-0') + '%' : j.state }}@if (j.state === 'failed' && j.error) {<span class="muted small">: {{ j.error.length > 60 ? j.error.slice(0, 60) + '…' : j.error }}</span>}</td>
+                    <td [class.neg]="j.state === 'failed'" [title]="j.error ?? ''">{{ j.state === 'running' && j.total ? 'running, ' + (j.done / j.total * 100 | number: '1.0-0') + '%' : j.state === 'queued' ? 'queued, ' + queuePlace(j) : j.state }}@if (j.state === 'failed' && j.error) {<span class="muted small">: {{ j.error.length > 60 ? j.error.slice(0, 60) + '…' : j.error }}</span>}</td>
                     <td class="heads">
                       @for (h of headlines(j); track h.family) {
                         <span class="head">{{ familyName(h.family) }}:
@@ -243,9 +244,8 @@ function storedWorkers(): number | null {
                     </td>
                     <td class="actions">
                       @if (j.state === 'done') { <button type="button" (click)="view(j)">View</button> }
-                      @if (['starting', 'loading', 'running'].includes(j.state)) {
-                        <button type="button" (click)="open(j.id)">Progress</button>
-                        <button type="button" (click)="stop(j.id)">Stop</button>
+                      @if (isGoing(j)) {
+                        <button type="button" (click)="stop(j.id)">{{ j.state === 'queued' ? 'Cancel' : 'Stop' }}</button>
                       } @else {
                         <button type="button" class="remove" [disabled]="busy()" [attr.aria-label]="'Remove the search of ' + (j.started * 1000 | date: 'MMM d, h:mm a')" (click)="remove(j)">Remove</button>
                       }
@@ -262,18 +262,15 @@ function storedWorkers(): number | null {
         <p class="muted">Loading…</p>
       }
 
-      @if (job(); as j) {
-        @if (j.state !== 'done') {
-          <div class="progress" role="status">
-            {{ j.state === 'failed' ? 'Failed: ' + j.error : j.state === 'running' ? 'Searching' : j.state === 'loading' ? 'Loading the recordings' : 'Starting' }}
-            @if (j.total) {
-              · {{ j.done }} of {{ j.total }} runs <progress [value]="j.done" [max]="j.total"></progress>
-              @if (j.state === 'running') {
-                <span class="muted" title="At the pace so far; the last runs (the best settings again, for their fills) can take a little longer">{{ timeLeft(j) }}</span>
-              }
-            }
-          </div>
-        }
+      @for (j of going(); track j.id) {
+        <div class="progress" role="status">
+          <strong>{{ groupsOf(j) }}</strong> ·
+          {{ j.state === 'queued' ? 'Waiting for ' + workersOf(j) + ' workers (' + queuePlace(j) + ')' : j.state === 'running' ? 'Searching' : j.state === 'loading' ? 'Loading the recordings' : 'Starting' }}
+          @if (j.state === 'running' && j.total) {
+            · {{ j.done }} of {{ j.total }} runs <progress [value]="j.done" [max]="j.total"></progress>
+            <span class="muted" title="At the pace so far; the last runs (the best settings again, for their fills) can take a little longer">{{ timeLeft(j) }}</span>
+          }
+        </div>
       }
       @if (cards().length) {
           <details class="guide">
@@ -480,7 +477,6 @@ export class BacktestView implements OnInit, OnDestroy {
   readonly apply = output<Suggestion>();
 
   protected readonly overview = signal<Overview | null>(null);
-  protected readonly job = signal<Job | null>(null);
   protected readonly error = signal('');
   protected readonly busy = signal(false);
   protected readonly families = signal(new Set<string>());
@@ -494,11 +490,16 @@ export class BacktestView implements OnInit, OnDestroy {
   protected readonly inProgress = computed(() => (this.overview()?.recordings ?? [])
     .filter((r) => r.in_progress && this.families().has(r.kind === 'btc' ? 'btc' : familyOf(r.kalshi_id) ?? '')).length);
   protected readonly delays = signal({ place: 120, cancel: 120, hedge: 250 });
-  private timer?: ReturnType<typeof setInterval>;
+  private timer?: ReturnType<typeof setTimeout>;
 
-  protected readonly running = computed(() => {
-    const j = this.job();
-    return j && ['starting', 'loading', 'running'].includes(j.state) ? j : null;
+  /** Searches running or waiting their turn, the oldest first. */
+  protected readonly going = computed(() => (this.overview()?.jobs ?? []).filter((j) => this.isGoing(j)).reverse());
+  /** Workers not held by a search going now. */
+  protected readonly freeWorkers = computed(() => Math.max(0, (this.overview()?.max_workers ?? 0)
+    - this.going().filter((j) => j.state !== 'queued').reduce((n, j) => n + this.workersOf(j), 0)));
+  protected readonly startLabel = computed(() => {
+    const want = this.workers() ?? this.overview()?.max_workers ?? 0;
+    return this.going().some((j) => j.state === 'queued') || want > this.freeWorkers() ? 'Queue search' : 'Start search';
   });
   /** Recordings by family (games; Bitcoin's recordings), for the group boxes. */
   protected readonly recorded = computed(() => {
@@ -557,7 +558,7 @@ export class BacktestView implements OnInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
-    clearInterval(this.timer);
+    clearTimeout(this.timer);
   }
 
   async load(): Promise<void> {
@@ -574,47 +575,45 @@ export class BacktestView implements OnInit, OnDestroy {
         this.families.set(new Set(ov.families.filter((f) => this.recorded()[f])));
         this.searched.set(new Set(Object.keys(ov.space)));
         this.delays.set({ place: Math.round(ov.delays.place * 1000), cancel: Math.round(ov.delays.cancel * 1000), hedge: Math.round(ov.delays.hedge * 1000) });
-        const going = ov.jobs.find((j) => ['starting', 'loading', 'running'].includes(j.state));
-        if (going) {
-          await this.open(going.id);
-        }
+      }
+      this.finished(body as Overview);
+      clearTimeout(this.timer);
+      if (this.going().length) { // follow them till they end
+        this.timer = setTimeout(() => void this.load(), 2000);
       }
     } catch (error) {
       this.error.set(`Couldn't read the backtests (${(error as Error).message})`);
     }
   }
 
-  protected async open(id: string): Promise<void> {
-    clearInterval(this.timer);
-    await this.read(id);
-    if (this.running()) {
-      this.timer = setInterval(() => void this.read(id), 2000);
-    }
-  }
+  private wasGoing = new Set<string>();
 
-  private async read(id: string): Promise<void> {
-    try {
-      const response = await fetch(`/api/predictions/trading/backtest/${encodeURIComponent(id)}`);
-      if (response.ok) {
-        const job = (await response.json()) as Job;
-        const was = this.job();
-        this.job.set(job);
-        if (!this.running()) {
-          clearInterval(this.timer);
-          if (job.state === 'done') {
-            this.loaded.set({ ...this.loaded(), [job.id]: job });
-            if (was?.id === job.id && was.state !== 'done') { // just finished: its groups' cards show it
-              const picked = { ...this.picked() };
-              for (const f of Object.keys(job.results ?? {})) {
-                delete picked[f];
-              }
-              this.picked.set(picked);
-            }
-          }
-          void this.load();
+  /** A search that just finished goes on its groups' cards. */
+  private finished(ov: Overview): void {
+    const picked = { ...this.picked() };
+    for (const j of ov.jobs) {
+      if (this.wasGoing.has(j.id) && j.state === 'done') {
+        for (const f of this.familiesOf(j)) {
+          delete picked[f];
         }
       }
-    } catch { /* tried again shortly */ }
+    }
+    this.picked.set(picked);
+    this.wasGoing = new Set(ov.jobs.filter((j) => this.isGoing(j)).map((j) => j.id));
+  }
+
+  protected isGoing(j: Job): boolean {
+    return ['queued', 'starting', 'loading', 'running'].includes(j.state);
+  }
+
+  protected workersOf(j: Job): number {
+    return j.params.workers ?? this.overview()?.max_workers ?? 1;
+  }
+
+  /** Its place in the queue: "next", or how many wait ahead of it. */
+  protected queuePlace(j: Job): string {
+    const ahead = this.going().filter((g) => g.state === 'queued').findIndex((g) => g.id === j.id);
+    return ahead <= 0 ? 'next' : `${ahead} ahead`;
   }
 
   protected async start(): Promise<void> {
@@ -636,7 +635,6 @@ export class BacktestView implements OnInit, OnDestroy {
         return;
       }
       await this.load();
-      await this.open((body as Job).id);
     } finally {
       this.busy.set(false);
     }
@@ -679,9 +677,6 @@ export class BacktestView implements OnInit, OnDestroy {
       const loaded = { ...this.loaded() };
       delete loaded[j.id];
       this.loaded.set(loaded);
-      if (this.job()?.id === j.id) {
-        this.job.set(null);
-      }
       await this.load();
     } finally {
       this.busy.set(false);
@@ -750,7 +745,7 @@ export class BacktestView implements OnInit, OnDestroy {
 
   protected async stop(id: string): Promise<void> {
     await fetch(`/api/predictions/trading/backtest/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => null);
-    await this.read(id);
+    await this.load();
   }
 
   protected toggle(set: ReturnType<typeof signal<Set<string>>>, value: string): void {

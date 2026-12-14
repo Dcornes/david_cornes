@@ -180,4 +180,19 @@ describe('BacktestView', () => {
     expect([...subs[1].querySelectorAll('.headline tbody th')].map((t) => t.textContent)).toEqual(['Your settings', 'Its suggestion']);
     expect(subs[1].querySelector('.apply-sub')!.textContent!.trim()).toBe('Apply to BTC hourly');
   });
+
+  it('shows each search going: one running, one queued for its workers, and queues the next', async () => {
+    const run: Job = { ...job, id: 'r1', state: 'running', done: 30, total: 100, running_at: Date.now() / 1000 - 60, results: undefined,
+      params: { ...job.params, families: ['btc'], workers: 6 } };
+    const wait: Job = { ...job, id: 'q1', state: 'queued', done: 0, total: 0, results: undefined, params: { ...job.params, workers: 4 } };
+    vi.stubGlobal('fetch', vi.fn((url: string) => Promise.resolve({ ok: true, status: 200,
+      json: () => Promise.resolve(url.endsWith('/backtest') ? { ...overview, jobs: [wait, run, job] } : job) })));
+    const el = (await render()).nativeElement as HTMLElement;
+    const lines = [...el.querySelectorAll('.progress')].map((p) => p.textContent!.replace(/\s+/g, ' ').trim());
+    expect(lines[0]).toContain('BTC · Searching · 30 of 100 runs');
+    expect(lines[1]).toBe('Football · Waiting for 4 workers (next)');
+    expect(el.querySelector('.start')!.textContent!.trim()).toBe('Queue search'); // one waits already
+    expect(el.querySelector('.runs-table tbody tr')!.textContent).toContain('queued, next');
+    expect([...el.querySelectorAll('.runs-table tbody tr')][0].querySelector('.actions button')!.textContent!.trim()).toBe('Cancel');
+  });
 });
