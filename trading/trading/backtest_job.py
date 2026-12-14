@@ -159,16 +159,28 @@ def _run(steps: list[tuple]) -> list:
             for key, values, want_trades in steps]
 
 
-def recordings_for(found: list[dict], families: list[str] | None) -> list[dict]:
+def recordings_for(found: list[dict], families: list[str] | None, skip_in_progress: bool = False) -> list[dict]:
     """The recordings a search on `families` needs (None: all): Bitcoin's only if Bitcoin is searched,
-    the games' only if a sport is (loading Bitcoin's millions of rows for a football search took minutes)."""
+    the games' only if a sport is (loading Bitcoin's millions of rows for a football search took minutes).
+    skip_in_progress: not a game still being recorded (Bitcoin's are kept: finished_units drops its open markets)."""
+    from trading import auto_trader
+
+    if skip_in_progress:
+        found = [r for r in found if r["kind"] == "btc" or not r.get("in_progress")]
     if not families:
         return found
-    from trading import auto_trader
 
     btc = auto_trader.BTC_FAMILY in families
     games = any(f != auto_trader.BTC_FAMILY for f in families)
     return [r for r in found if (btc if r["kind"] == "btc" else games)]
+
+
+def finished_units(units: list, now: float) -> list:
+    """Without Bitcoin markets that haven't closed yet (half recorded, on a recording still going)."""
+    from trading import auto_trader
+
+    return [u for u in units if u.family != auto_trader.BTC_FAMILY
+            or all(m.settles is not None and m.settles <= now for m in u.markets.values())]
 
 
 def _beat(path: Path, stop: threading.Event) -> None:
@@ -200,8 +212,11 @@ def main(path: Path) -> None:
         options = auto_trader.Options(**{k: v for k, v in body["options"].items() if k in fields})
         write(path, body | {"state": "loading"})
         listed = backtest.recordings()
-        ids = params.get("recordings") or [r["id"] for r in recordings_for(listed, params.get("families"))]
+        skip = params.get("skip_in_progress", True)
+        ids = params.get("recordings") or [r["id"] for r in recordings_for(listed, params.get("families"), skip)]
         units = backtest.load(ids, {r["id"]: backtest.stamp_of(r) for r in listed})
+        if skip:
+            units = finished_units(units, time.time())
         if params.get("families"):
             units = [u for u in units if u.family in params["families"]]
         if not units:

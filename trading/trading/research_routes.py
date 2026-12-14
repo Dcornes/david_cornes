@@ -445,6 +445,7 @@ class BacktestRequest(BaseModel):
     fill_model: str = "trades"
     delays: dict[str, float] | None = None  # {place, cancel, hedge} seconds; None: measured, else defaults
     workers: int | None = None  # processes to run it on (backtest_job.workers); None: the most
+    skip_in_progress: bool = True  # leave out games still being recorded, and Bitcoin markets not closed yet
 
 
 @router.get("/trading/backtest")

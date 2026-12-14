@@ -60,7 +60,7 @@ LOAD_TRADES = """
     WHERE recording_id = %s ORDER BY at
 """
 LIST = """
-    SELECT r.id, r.kind, r.kalshi_id, r.label, min(b.at), max(b.at), count(*)
+    SELECT r.id, r.kind, r.kalshi_id, r.label, min(b.at), max(b.at), count(*), (r.stopped_at IS NULL AND r.ended_at IS NULL)
     FROM recordings r JOIN book_history b ON b.recording_id = r.id GROUP BY r.id ORDER BY r.id
 """
 
@@ -120,10 +120,10 @@ def describe(ticker: str, symbol: str, market_group: str | None, kind: str | Non
 
 
 def recordings() -> list[dict]:
-    """The recordings with data: {id, kind, kalshi_id, label, first, last, rows}."""
+    """The recordings with data: {id, kind, kalshi_id, label, first, last, rows, in_progress (still recording)}."""
     with db.pooled_connection() as connection:
         rows = connection.execute(LIST).fetchall()
-    return [{"id": r[0], "kind": r[1], "kalshi_id": r[2], "label": r[3], "first": r[4].isoformat(), "last": r[5].isoformat(), "rows": r[6]}
+    return [{"id": r[0], "kind": r[1], "kalshi_id": r[2], "label": r[3], "first": r[4].isoformat(), "last": r[5].isoformat(), "rows": r[6], "in_progress": bool(r[7])}
             for r in rows]
 
 

@@ -73,7 +73,7 @@ describe('BacktestView', () => {
     await fixture.whenStable();
     const post = fetchMock.mock.calls.find(([, init]) => init?.method === 'POST')!;
     expect(JSON.parse(post[1]!.body as string)).toEqual({ families: ['football', 'btc'], keys: ['rest_edge_cents', 'fast_move_cents'], count: 60,
-      fill_model: 'trades', delays: { place: 0.15, cancel: 0.11, hedge: 0.3 }, workers: null }); // null: the most
+      fill_model: 'trades', delays: { place: 0.15, cancel: 0.11, hedge: 0.3 }, workers: null, skip_in_progress: true }); // null: the most
   });
 
   it('runs a search on the workers picked, and remembers them', async () => {

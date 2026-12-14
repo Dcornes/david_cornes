@@ -216,3 +216,18 @@ def test_searches_are_listed_with_each_groups_headline_and_a_finished_one_can_be
     assert [j["id"] for j in backtest_job.jobs()] == ["20261214-0800-bbb"]
     with pytest.raises(KeyError):
         backtest_job.remove("20261214-0700-aaa")
+
+
+def test_a_search_can_skip_recordings_still_in_progress() -> None:
+    from trading import backtest_job
+    found = [{"id": 1, "kind": "btc", "in_progress": True}, {"id": 2, "kind": "game", "in_progress": True},
+             {"id": 3, "kind": "game", "in_progress": False}]
+    assert [r["id"] for r in backtest_job.recordings_for(found, None, skip_in_progress=True)] == [1, 3]  # Bitcoin's: its closed markets
+    assert [r["id"] for r in backtest_job.recordings_for(found, ["football"], skip_in_progress=True)] == [3]
+    assert [r["id"] for r in backtest_job.recordings_for(found, None)] == [1, 2, 3]
+    closed = Market("KXBTC-A", "BTC up", "btc_15m", "btc_15m", "BTC up", 1000.0)
+    open_ = Market("KXBTC-B", "BTC up", "btc_15m", "btc_15m", "BTC up", 2000.0)
+    units = [Unit("1:A", "a", "btc", "btc_15m", "btc_15m", 900.0, {"KXBTC-A": closed}, []),
+             Unit("1:B", "b", "btc", "btc_15m", "btc_15m", 1900.0, {"KXBTC-B": open_}, []),
+             unit([])]  # a game: kept
+    assert [u.key for u in backtest_job.finished_units(units, now=1500.0)] == ["1:A", "1"]

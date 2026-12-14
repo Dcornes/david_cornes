@@ -73,7 +73,7 @@ export interface Headline {
 }
 
 interface Overview {
-  recordings: { id: number; kind: string; kalshi_id: string; label: string | null; first: string; last: string; rows: number }[];
+  recordings: { id: number; kind: string; kalshi_id: string; label: string | null; first: string; last: string; rows: number; in_progress?: boolean }[];
   space: Record<string, (number | null)[]>;
   fill_models: string[];
   delays: { place: number; cancel: number; hedge: number };
@@ -193,6 +193,10 @@ function storedWorkers(): number | null {
             <label title="Processes the search runs on, each holding every recording (about 2 GB each with Bitcoin's). Fewer: slower, but more CPU and memory left for the auto trader: try 2 or 3 while trading live.">
               Workers <input type="number" min="1" [max]="ov.max_workers" [value]="workers() ?? ov.max_workers" (change)="setWorkers(+$any($event.target).value, ov.max_workers)" />
               <span class="muted small">of {{ ov.max_workers }}</span>
+            </label>
+            <label title="Leaves out games still being recorded, and Bitcoin markets that haven't closed yet: half-recorded ones would land among the newest, held back, and sway the pick">
+              <input type="checkbox" [checked]="skipInProgress()" (change)="skipInProgress.set($any($event.target).checked)" /> Skip recordings still in progress
+              @if (inProgress()) { <span class="muted small">({{ inProgress() }} now)</span> }
             </label>
             <label title="How a resting order is judged filled">Fills from
               <select [value]="fillModel()" (change)="fillModel.set($any($event.target).value)">
@@ -485,6 +489,10 @@ export class BacktestView implements OnInit, OnDestroy {
   /** Processes a search runs on (null: the most); kept in the browser. */
   protected readonly workers = signal<number | null>(storedWorkers());
   protected readonly fillModel = signal('trades');
+  protected readonly skipInProgress = signal(true);
+  /** Recordings still being recorded, of the groups picked. */
+  protected readonly inProgress = computed(() => (this.overview()?.recordings ?? [])
+    .filter((r) => r.in_progress && this.families().has(r.kind === 'btc' ? 'btc' : familyOf(r.kalshi_id) ?? '')).length);
   protected readonly delays = signal({ place: 120, cancel: 120, hedge: 250 });
   private timer?: ReturnType<typeof setInterval>;
 
@@ -619,6 +627,7 @@ export class BacktestView implements OnInit, OnDestroy {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ families: [...this.families()], keys: [...this.searched()], count: this.count(), fill_model: this.fillModel(),
           workers: this.workers() == null ? null : Math.min(this.workers()!, this.overview()?.max_workers ?? this.workers()!),
+          skip_in_progress: this.skipInProgress(),
           delays: { place: d.place / 1000, cancel: d.cancel / 1000, hedge: d.hedge / 1000 } }),
       });
       const body = await response.json().catch(() => ({}));
