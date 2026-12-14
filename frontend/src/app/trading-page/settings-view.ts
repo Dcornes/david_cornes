@@ -1,5 +1,5 @@
 import { NgTemplateOutlet } from '@angular/common';
-import { Component, computed, effect, input, output, signal, untracked } from '@angular/core';
+import { Component, computed, effect, ElementRef, input, output, signal, untracked, viewChild } from '@angular/core';
 import { PaperState, RestingState, TradingOptions } from '../predictions-page/paper';
 
 /** The server's limits (trading/trading/auto_trader.py MAX_DELAY_MS, live_orders.py MAX_CUSHION_CENTS). */
@@ -24,6 +24,26 @@ export type GroupKey = 'rest_edge_cents' | 'worst_hedge_cents' | 'hedge_step_cen
 /** Those that can be off (null). */
 const NULLABLE: string[] = ['rest_hold_cents', 'rest_min_depth', 'market_hedge_cents', 'fast_move_cents', 'max_past_cents', 'min_bid_cents', 'max_ask_cents',
   'skip_mid_from_cents', 'skip_mid_to_cents', 'skip_mid2_from_cents', 'skip_mid2_to_cents'];
+
+/** Where the window's top is covered at `x` by a bar that stays put (the trading page's sticky
+ * accounts bar): the bottom of it, or 0. */
+function coveredTop(box: HTMLElement, x: number): number {
+  for (const hit of document.elementsFromPoint(x, 1)) {  // every layer there, top first: the grid's own headers skipped
+    if (box.contains(hit)) {
+      continue;
+    }
+    for (let e: Element | null = hit; e && e !== document.body; e = e.parentElement) {
+      if (e.contains(box)) {
+        break;
+      }
+      const position = getComputedStyle(e).position;
+      if (position === 'sticky' || position === 'fixed') {
+        return Math.max(0, e.getBoundingClientRect().bottom);
+      }
+    }
+  }
+  return 0;
+}
 
 /** The groups the auto trader can be active in (the backend's auto_trader.INSTRUMENT_GROUPS). */
 export const INSTRUMENT_GROUPS = [
@@ -173,7 +193,7 @@ function readFolded(): string[] {
             @if (!anyOn(o)) {
               <p class="error">No group is on: the auto trader has no markets to trade.</p>
             }
-            <div class="grid-scroll">
+            <div class="grid-scroll" #gridScroll [style.--page-shift]="pageShift() + 'px'" [style.--sec-h]="sectionHeight()">
               <table class="grid">
                 <thead>
                   <tr class="sections">
@@ -327,12 +347,13 @@ function readFolded(): string[] {
     .settings-tab { display: grid; gap: 1rem; padding: 0.5rem 0; }
     .grid-wrap { display: grid; gap: 0.4rem; }
     .grid-wrap h3 { margin: 0.4rem 0 0; font-size: 0.95rem; }
-    .grid-scroll { overflow: auto; max-height: 75vh; border: 1px solid var(--line); border-radius: 6px; }
+    .grid-scroll { overflow: auto; max-height: calc(100vh - 4rem); border: 1px solid var(--line); border-radius: 6px; }
     table.grid { border-collapse: separate; border-spacing: 0; font-size: 0.78rem; font-variant-numeric: tabular-nums; }
     table.grid th, table.grid td { padding: 0.25rem 0.35rem; border-bottom: 1px solid var(--line); border-right: 1px solid var(--line); white-space: nowrap; text-align: center; background: var(--bg); }
     table.grid thead th { position: sticky; z-index: 2; background: var(--surface); color: var(--muted); font-weight: 600; font-size: 0.72rem; }
-    table.grid thead tr.sections th { top: 0; }
-    table.grid thead tr:not(.sections) th { top: 1.7rem; }
+    /* the headers stay at the top of the box, and of the window when the page has scrolled past the box's top (--page-shift) */
+    table.grid thead tr.sections th { top: var(--page-shift, 0px); }
+    table.grid thead tr:not(.sections) th { top: calc(var(--page-shift, 0px) + var(--sec-h, 1.7rem)); }
     table.grid thead th.sec { color: var(--text); text-align: center; }
     table.grid .inst { position: sticky; left: 0; z-index: 1; text-align: left; min-width: 9rem; font-weight: 600; }
     table.grid thead .inst { z-index: 3; }
@@ -405,8 +426,33 @@ function readFolded(): string[] {
     .resting th { color: var(--muted); font-weight: 500; }
     .error { color: var(--down); }
   `,
+  host: { '(window:scroll)': 'followPage()', '(window:resize)': 'followPage()' },
 })
 export class SettingsView {
+  private readonly gridScroll = viewChild<ElementRef<HTMLElement>>('gridScroll');
+  /** How far the page has scrolled past the grid's top: its header rows are moved down that much, to stay in view. */
+  protected readonly pageShift = signal(0);
+  /** The header's first row's height, which the second row sits under (measured: it wraps on narrow screens). */
+  protected readonly sectionHeight = signal<string | null>(null);
+
+  /** Keep the grid's column headers at the top of the window as the page scrolls. (Sticky alone keeps
+   * them at the top of the grid's own scroll box, which the page scrolls away: the box scrolls sideways,
+   * so it can't leave its headers to the page.) */
+  protected followPage(): void {
+    const box = this.gridScroll()?.nativeElement;
+    if (!box) {
+      return;
+    }
+    const rect = box.getBoundingClientRect();
+    const head = box.querySelector('thead')?.getBoundingClientRect().height ?? 0;
+    const top = coveredTop(box, rect.left + Math.min(rect.width, window.innerWidth - rect.left) / 2);
+    this.pageShift.set(Math.round(Math.max(0, Math.min(top - rect.top, rect.height - head * 2))));
+    const first = box.querySelector('thead tr.sections')?.getBoundingClientRect().height;
+    if (first) {
+      this.sectionHeight.set(`${Math.round(first)}px`);
+    }
+  }
+
   readonly options = input<TradingOptions | null>(null);
   /** Live mode shows the live cushion; paper mode, the paper latency. */
   readonly live = input(false);
