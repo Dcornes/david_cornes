@@ -122,7 +122,7 @@ def test_whole_games_books_are_kept_on_every_change_with_what_each_market_is() -
 
 
 
-def test_history_builds_books_only_when_best_prices_move_or_every_quarter_second():
+def test_history_builds_books_only_when_best_prices_move_or_every_size_seconds():
     from trading import book_history
     clock = [100.0]
     history = book_history.History(enabled=lambda: True, clock=lambda: clock[0])
@@ -130,6 +130,59 @@ def test_history_builds_books_only_when_best_prices_move_or_every_quarter_second
     assert history.due("T", top)
     assert not history.due("T", {**top, "Kalshi": {"bids": [[0.40, 99]], "asks": [[0.42, 5]]}})  # only a size: wait
     assert history.due("T", {**top, "Kalshi": {"bids": [[0.41, 10]], "asks": [[0.42, 5]]}})  # a best price moved
-    clock[0] += book_history.SIZE_SECONDS
-    assert history.due("T", {**top, "Kalshi": {"bids": [[0.41, 10]], "asks": [[0.42, 5]]}})  # a quarter second on
+    clock[0] += book_history.SIZE_SECONDS + 1e-6
+    assert history.due("T", {**top, "Kalshi": {"bids": [[0.41, 10]], "asks": [[0.42, 5]]}})  # SIZE_SECONDS on
     assert not history.due(None, top)
+
+
+def test_recorded_books_keep_every_best_size_change_and_both_platforms_own_times():
+    from datetime import datetime, timezone
+
+    from prediction_markets.kalshi_ws import YesBook
+    from prediction_markets.polymarket_us import MarketBook, TeamBook
+
+    from trading import book_history
+    assert book_history.SIZE_SECONDS <= 0.05  # a best size, kept up to 20 times a second
+    clock = [1_000.0]
+    history = book_history.History(enabled=lambda: True, clock=lambda: clock[0])
+    history._thread = object()
+    market = {"kalshi_ticker": "KXBTC15M-X", "symbol": "BTC up", "group": "btc_15m"}
+    kalshi, poly = YesBook(), MarketBook()
+    kalshi.at_ms = 1_797_294_575_803
+    poly.at = "2026-12-15T00:29:36.737347717Z"
+    books = {"Kalshi": kalshi, "Polymarket": TeamBook(poly, True)}
+    depth = {"Kalshi": {"bids": [(0.5, 10.0)], "asks": [(0.52, 4.0)]}}
+    history.record(market, depth, books)
+    clock[0] += 0.06
+    history.record(market, {"Kalshi": {"bids": [(0.5, 9.0)], "asks": [(0.52, 4.0)]}}, books)  # a best size, 60 ms on: kept
+    _, rows, _ = history.take()
+    assert len(rows) == 2
+    assert rows[0][5] == datetime(2026, 12, 15, 0, 29, 35, 803000, tzinfo=timezone.utc)  # Kalshi's ts_ms
+    assert rows[0][6] == datetime(2026, 12, 15, 0, 29, 36, 737347, tzinfo=timezone.utc)  # Polymarket's, to the microsecond
+    assert book_history.exchange_time(None) is None and book_history.exchange_time(TeamBook(MarketBook(), True)) is None
+
+
+def test_bitcoins_spot_is_recorded_while_its_markets_are_and_each_price_move_kept():
+    from trading import spot_history
+    clock, rows, started = [500.0], [], []
+    spot = spot_history.Spot(put=rows.append, clock=lambda: clock[0], enabled=lambda: True)
+    spot._run = lambda: started.append(clock[0])  # no feed in a test
+    spot.wanted({"group": "KXNFLGAME-X", "kalshi_ticker": "KXNFLGAME-X-HOU"})
+    assert not started  # not a Bitcoin market
+    assert spot_history.is_bitcoin({"group": "BTC"}) and spot_history.is_bitcoin({"kalshi_ticker": "KXBTCD-26DEC1420-T41799.99"})
+    spot.wanted({"group": "BTC", "kalshi_ticker": "KXBTC15M-X"})
+    spot._thread.join(1)
+    assert started and not spot.idle()
+    tick = lambda price, bid: {"type": "ticker", "product_id": "BTC-USD", "price": price, "best_bid": bid, "best_ask": "42001.00",
+                               "time": "2026-12-15T00:29:36.123456Z"}  # noqa: E731
+    spot.take(tick("42000.50", "42000.00"))
+    spot.take(tick("42000.50", "42000.10"))  # the same price at once: not kept
+    clock[0] += 0.05
+    spot.take(tick("42001.00", "42000.20"))  # it moved: kept
+    clock[0] += spot_history.SPOT_SECONDS
+    spot.take(tick("42001.00", "42000.30"))  # the same price, SPOT_SECONDS on: kept
+    spot.take({"type": "subscriptions"})
+    assert [(r[4], r[5]) for r in rows] == [(42000.5, 42000.0), (42001.0, 42000.2), (42001.0, 42000.3)]
+    assert rows[0][:2] == ("coinbase", "BTC-USD") and rows[0][3].microsecond == 123456
+    clock[0] += spot_history.IDLE_SECONDS + 1
+    assert spot.idle()  # no Bitcoin book recorded in a minute: it stops

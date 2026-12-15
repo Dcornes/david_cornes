@@ -31,7 +31,7 @@ from prediction_markets import compare, extras, kalshi
 
 from app.streaming import price_changed, QuoteBroadcaster, sse
 
-from trading import auto_trader, book_history, book_tape, game_scores, latency, paper_trading, recorder, rest_log, resting, trade_volume
+from trading import auto_trader, book_history, book_tape, game_scores, latency, paper_trading, recorder, rest_log, resting, spot_history, trade_volume  # noqa: F401 (spot_history: hooks itself to the recorder)
 from trading.auto_execution import AutoExecution
 from trading.common import describe, GAMES, PLATFORMS, SEARCH_RETRY_SECONDS
 from trading.listings import Listings
@@ -186,7 +186,7 @@ class GameBroadcaster(Listings, RestingOrders, AutoExecution, OrderFlow, QuoteBr
             if taped:
                 tape.record(symbol, depth)
             if market:
-                book_history.HISTORY.record(market, depth)
+                book_history.HISTORY.record(market, depth, self.books.get(symbol))
         except Exception:
             log.exception("Couldn't keep %s's books", symbol)
 

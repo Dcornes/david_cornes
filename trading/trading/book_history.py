@@ -1,8 +1,10 @@
 """Order books for backtesting, of the markets the recorder tab's recordings record (trading/recorder.py):
 both platforms' best LEVELS bids and asks (Kalshi's YES terms; Polymarket's as the symbol's side), on
 every change of either platform's best bid or ask price at once, on a change of a best price's size at
-most every SIZE_SECONDS, and on a change only further down at most every DEEP_SECONDS (Kalshi's sizes
-change hundreds of times a second in a busy market: keeping each would be gigabytes an hour). Saved in
+most every SIZE_SECONDS (each, nearly: what's about to be eaten), and on a change only further down at
+most every DEEP_SECONDS (Kalshi's sizes change hundreds of times a second in a busy market). With each,
+both platforms' own time on their book's last change (kalshi_at, polymarket_at: Kalshi's ts_ms,
+Polymarket's transactTime), beside `at`, this computer's when it arrived. Saved in
 book_history with the recording's id, and what each market is in book_history_markets (by Kalshi
 ticker). Unlike the book tape (trading/book_tape.py) it isn't tied to trades.
 
@@ -26,12 +28,15 @@ log = logging.getLogger(__name__)
 
 FLUSH_SECONDS = 1.0
 LEVELS = 5  # price levels a side, per platform
-SIZE_SECONDS = 0.25  # a change of a best bid's or ask's size (not its price): kept at most this often per market
+# a change of a best bid's or ask's size (not its price): kept at most this often per market. Not for the
+# disk (2026-12-14: ~3 GB a day): looking at the books on every change held the event loop for seconds
+SIZE_SECONDS = float(os.environ.get("BOOK_SIZE_SECONDS") or 0.05)
 DEEP_SECONDS = 1.0  # a change below the best bid and ask only: kept at most this often per market
 KEEP_DAYS = int(os.environ.get("BOOK_HISTORY_DAYS") or 90)
 PRUNE_SECONDS = 24 * 3600
 
-INSERT = "INSERT INTO book_history (kalshi_ticker, at, kalshi, polymarket, recording_id) VALUES (%s, %s, %s, %s, %s)"
+INSERT = ("INSERT INTO book_history (kalshi_ticker, at, kalshi, polymarket, recording_id, kalshi_at, polymarket_at) "
+          "VALUES (%s, %s, %s, %s, %s, %s, %s)")
 UPSERT_MARKET = """
     INSERT INTO book_history_markets (kalshi_ticker, symbol, polymarket_market, polymarket_is_yes, market_group, kind, title, start)
     VALUES (%(kalshi_ticker)s, %(symbol)s, %(polymarket_market)s, %(polymarket_is_yes)s, %(group)s, %(kind)s, %(title)s, %(start)s)
@@ -42,6 +47,24 @@ UPSERT_MARKET = """
 PRUNE = "DELETE FROM book_history WHERE at < now() - make_interval(days => %s)"
 INSERT_TRADE = "INSERT INTO trade_history (kalshi_ticker, platform, at, price, quantity, taker, recording_id) VALUES (%s, %s, %s, %s, %s, %s, %s)"
 PRUNE_TRADES = "DELETE FROM trade_history WHERE at < now() - make_interval(days => %s)"
+INSERT_SPOT = "INSERT INTO spot_history (source, symbol, at, exchange_at, price, bid, ask) VALUES (%s, %s, %s, %s, %s, %s, %s)"
+PRUNE_SPOT = "DELETE FROM spot_history WHERE at < now() - make_interval(days => %s)"
+
+
+def exchange_time(book) -> datetime | None:
+    """A live book's own time on its last change, if its platform sends one: Kalshi's (YesBook.at_ms), or
+    Polymarket's transactTime (MarketBook.at, through a TeamBook), an ISO time to the nanosecond."""
+    ms = getattr(book, "at_ms", None)
+    if ms:
+        return datetime.fromtimestamp(ms / 1000, timezone.utc)
+    stamp = getattr(getattr(book, "book", book), "at", None)
+    if not isinstance(stamp, str) or "T" not in stamp:
+        return None
+    try:
+        whole, _, rest = stamp.rstrip("Z").partition(".")
+        return datetime.fromisoformat(f"{whole}.{(rest[:6] or '0').ljust(6, '0')}+00:00")
+    except ValueError:
+        return None
 
 
 def side(book: dict | None):
@@ -59,6 +82,8 @@ class History:
         self.waiting: queue.SimpleQueue = queue.SimpleQueue()  # ("market" | "book", row)
         self._thread: threading.Thread | None = None
         self.broken = False  # the tables aren't there (the migration hasn't run): stop trying
+        self.spots: list = []  # the spot prices take() found waiting, for the write that follows
+        self.on_book = None  # told of each market whose books are queued (spot_history: Bitcoin's spot while they're kept)
 
     def due(self, ticker: str | None, top: dict) -> bool:
         """Worth building a market's books to look at? Yes when a best price moved (from `top`, each
@@ -76,9 +101,10 @@ class History:
         self.checked[ticker] = (prices, now)
         return True
 
-    def record(self, market: dict, depth: dict) -> None:
+    def record(self, market: dict, depth: dict, books: dict | None = None) -> None:
         """A market's books changed: queue them if they differ from the last kept. `market`: its
-        kalshi_ticker, symbol, polymarket_market, polymarket_is_yes, group, kind, title, start."""
+        kalshi_ticker, symbol, polymarket_market, polymarket_is_yes, group, kind, title, start. `books`:
+        platform -> its live book, for the platform's own time on it (exchange_time)."""
         ticker = market.get("kalshi_ticker")
         if self.broken or not ticker or not self.enabled():
             return
@@ -98,8 +124,12 @@ class History:
         if ticker not in self.described:
             self.described.add(ticker)
             self._put("market", {k: v for k, v in market.items() if k != "recording_id"})
+        books = books or {}
         self._put("book", (ticker, datetime.fromtimestamp(now, timezone.utc),
-                           side(depth.get("Kalshi")), side(depth.get("Polymarket")), market.get("recording_id")))
+                           side(depth.get("Kalshi")), side(depth.get("Polymarket")), market.get("recording_id"),
+                           exchange_time(books.get("Kalshi")), exchange_time(books.get("Polymarket"))))
+        if self.on_book is not None:
+            self.on_book(market)
 
     def record_trade(self, market: dict, platform: str, price: float, quantity: float, taker: str | None) -> None:
         """A trade in a recorded market (its price and taker's side, buy or sell, in the market's terms): queue it."""
@@ -116,15 +146,16 @@ class History:
             self._thread.start()
 
     def take(self) -> tuple[list, list, list]:
-        found: dict[str, list] = {"market": [], "book": [], "trade": []}
+        found: dict[str, list] = {"market": [], "book": [], "trade": [], "spot": []}
         while True:
             try:
                 kind, row = self.waiting.get_nowait()
             except queue.Empty:
+                self.spots = found["spot"]
                 return found["market"], found["book"], found["trade"]
             found[kind].append(row)
 
-    def write(self, markets: list, books: list, trades: list | None = None) -> None:
+    def write(self, markets: list, books: list, trades: list | None = None, spots: list | None = None) -> None:
         with db.pooled_connection() as connection:
             with connection.cursor() as cursor:
                 if markets:
@@ -133,22 +164,26 @@ class History:
                     cursor.executemany(INSERT, books)
                 if trades:
                     cursor.executemany(INSERT_TRADE, trades)
+                if spots:
+                    cursor.executemany(INSERT_SPOT, spots)
 
     def _write_loop(self) -> None:
         pruned = 0.0
         while True:
             time.sleep(FLUSH_SECONDS)
             markets, books, trades = self.take()
+            spots = self.spots
             try:
                 if time.monotonic() - pruned > PRUNE_SECONDS:
                     pruned = time.monotonic()
                     with db.pooled_connection() as connection:
                         connection.execute(PRUNE, (KEEP_DAYS,))
                         connection.execute(PRUNE_TRADES, (KEEP_DAYS,))
-                if markets or books or trades:
-                    self.write(markets, books, trades)
+                        connection.execute(PRUNE_SPOT, (KEEP_DAYS,))
+                if markets or books or trades or spots:
+                    self.write(markets, books, trades, spots)
             except Exception as error:
-                if "book_history" in str(error):
+                if "book_history" in str(error) or "spot_history" in str(error) or "kalshi_at" in str(error):
                     self.broken = True
                     log.error("book_history isn't in the database (restart the server to run its migration): %s", error)
                     return

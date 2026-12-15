@@ -70,6 +70,7 @@ class YesBook:
 
     def __init__(self) -> None:
         self.yes, self.no = Levels(), Levels()
+        self.at_ms: int | None = None  # Kalshi's own time on the book's last change (ts_ms), epoch ms
 
     def quote(self) -> dict:
         """The yes contract's best bid and ask (the ask is 1 minus the best no bid)."""
@@ -113,6 +114,7 @@ async def stream(key: KalshiKey, tickers: list[str], on_quote: Callable[[str, di
                 book.no.replace(body.get("no_dollars_fp") or [])
             else:
                 (book.yes if body["side"] == "yes" else book.no).add(body["price_dollars"], body["delta_fp"])
+            book.at_ms = body.get("ts_ms") or book.at_ms
             on_quote(ticker, {**book.quote(), "book": book})
             # let everything else run between messages: with several waiting, the loop above would
             # otherwise handle a whole burst in one go, cancels and order replies waiting behind it
