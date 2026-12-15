@@ -211,9 +211,11 @@ class GameBroadcaster(Listings, RestingOrders, AutoExecution, OrderFlow, QuoteBr
                 asyncio.get_running_loop().create_task(add())
             except RuntimeError:
                 rec.add_due(due)
-        for pair in rec.to_stream:
-            if pair.symbol not in self.extras:
-                self.watch(pair)
+        added = [pair for pair in rec.to_stream if pair.symbol not in self.extras]
+        for pair in added:
+            self.watch(pair, publish=False)
+        if added:
+            self.publish_extras()  # once for the batch, not once per market
 
     def trade_print(self, platform: str, market: str, price: float, quantity: float, taker: str | None) -> None:
         """A trade on either platform: saved with the books if its market is being recorded (in the

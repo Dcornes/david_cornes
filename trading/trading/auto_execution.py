@@ -358,13 +358,17 @@ class AutoExecution:
         """Pick the auto trader's markets again (from `markets`, else the tradeable ones), stream
         them, and (`trade`) trade any past their threshold."""
         changed = self.pick_auto_markets(self.tradeable() if markets is None else markets)
+        added = False
         for symbol in self.auto.selected:
             pair = self.known_pairs.get(symbol)
             if pair is not None and symbol not in self.extras:
-                self.watch(pair)
+                self.watch(pair, publish=False)
+                added = True
             latest = self.latest.get(symbol)
             if trade and latest and self.auto.on:
                 self.auto_go(symbol, latest)
+        if added:
+            self.publish_extras()  # once for the batch, not once per market
         self.watch_history()  # whole games' history: soccer's games on now and Bitcoin's 15-minute market
         if changed:
             self.publish_paper()  # screens show which markets it trades

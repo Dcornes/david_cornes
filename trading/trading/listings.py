@@ -14,6 +14,7 @@ from prediction_markets import compare, extras
 
 from app.streaming import sse
 
+from trading import recorder
 from trading.common import describe, list_seconds
 
 log = logging.getLogger(__name__)
@@ -179,20 +180,25 @@ class Listings:
             links=(("Kalshi", k.url), ("Polymarket", p.url)),
             kalshi_rate=info["fees"]["Kalshi"], polymarket_rate=info["fees"]["Polymarket"])
 
-    def watch(self, pair: extras.Pair) -> None:
+    def watch(self, pair: extras.Pair, publish: bool = True) -> None:
         """Stream an extra market (picked on the trading screen), dropping the oldest picked
-        beyond MAX_EXTRAS that have no open orders, contracts held or auto trader rule on."""
+        beyond MAX_EXTRAS that have no open orders, contracts held, auto trader rule on or recording.
+        Those kept can take it past MAX_EXTRAS: a recording's markets were once dropped and picked
+        again every pass (more Bitcoin markets recorded than MAX_EXTRAS), half a second's stall each
+        time and gaps in the recording. publish=False: the caller sends the list once, after a batch."""
         if pair.symbol in self.extras:
             return
         self.extras[pair.symbol] = pair
-        auto = set(self.auto.selected)
-        for symbol in list(self.extras):
-            if len(self.extras) <= MAX_EXTRAS:
-                break
-            if symbol != pair.symbol and not self.paper.needs_prices(symbol) and symbol not in auto:
-                self.unwatch(symbol)
+        if len(self.extras) > MAX_EXTRAS:
+            keep = set(self.auto.selected) | set(recorder.RECORDER.markets)
+            for symbol in list(self.extras):
+                if len(self.extras) <= MAX_EXTRAS:
+                    break
+                if symbol != pair.symbol and not self.paper.needs_prices(symbol) and symbol not in keep:
+                    self.unwatch(symbol)
         self.extras_changed.set()
-        self.publish_extras()
+        if publish:
+            self.publish_extras()
 
     def unwatch(self, symbol: str) -> None:
         if self.extras.pop(symbol, None):

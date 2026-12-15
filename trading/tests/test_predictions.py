@@ -658,3 +658,32 @@ def test_soccer_is_one_group_listed_by_its_own_listing(monkeypatch) -> None:
     assert asyncio.run(source.list_pairs(None, extras.SOCCER_GROUP)) == [pair]  # not marked expired: no game to be on show
     assert source.known_pairs["FUL-BRE Draw"] is pair
 
+
+
+def test_recorded_markets_past_the_extras_cap_stay_streamed_and_are_sent_once(monkeypatch) -> None:
+    """More markets recorded than MAX_EXTRAS: once each dropped the one before, was picked again next
+    pass and re-sent the whole list every time (half-second stalls, gaps in the recordings)."""
+    from prediction_markets import extras
+    from trading import listings, recorder
+    from trading.paper_trading import PaperTrader
+    source = bc.GameBroadcaster()
+    source.paper = PaperTrader()
+    sent = []
+    monkeypatch.setattr(source, "_broadcast", sent.append)
+    monkeypatch.setattr(source, "remove", lambda symbol, ticker=None: None)
+    monkeypatch.setattr(listings, "MAX_EXTRAS", 2)
+
+    def pair(symbol: str) -> extras.Pair:
+        return extras.Pair(symbol=symbol, group="BTC", kind="Bitcoin", title=symbol, kalshi_series="KXBTCD",
+                           kalshi_ticker=f"KXBTCD-{symbol}", polymarket_market=symbol, polymarket_is_yes=True,
+                           volume=1, start=None, links=())
+    picked = pair("picked")
+    source.watch(picked)  # one picked by hand on the screen: the one dropped
+    recorded = [pair(f"rec{i}") for i in range(4)]
+    monkeypatch.setattr(recorder.RECORDER, "markets", {p.symbol: {} for p in recorded})
+    sent.clear()
+    for p in recorded:
+        source.watch(p, publish=False)
+    assert set(source.extras) == {p.symbol for p in recorded} and sent == []
+    source.publish_extras()
+    assert len(sent) == 1
