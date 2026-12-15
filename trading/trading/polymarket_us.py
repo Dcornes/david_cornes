@@ -54,6 +54,9 @@ def key() -> PolymarketUSKey | None:
         return _cache[0][1]
     try:
         found = PolymarketUSKey.from_env()
+        if found is not None:
+            from trading import presign
+            found = presign.wrap(found, presign.POLYMARKET_PATHS)  # order placements signed ahead
     except ValueError:
         log.exception("Polymarket US's secret key couldn't be read")
         found = None

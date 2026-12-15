@@ -35,6 +35,9 @@ def kalshi_key() -> kalshi_ws.KalshiKey | None:
         return _kalshi_cache[0][1]
     try:
         key = kalshi_ws.KalshiKey.from_env()
+        if key is not None:
+            from trading import presign
+            key = presign.wrap(key, presign.KALSHI_PATHS)  # order placements signed ahead
     except ValueError:
         log.exception("Kalshi's private key couldn't be read; polling Kalshi's prices instead")
         key = None

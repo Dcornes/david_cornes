@@ -2,6 +2,8 @@
 
 #include <cstring>
 
+#include "json_util.hpp"
+
 namespace engine {
 
 Quote YesBook::quote() const {
@@ -18,25 +20,9 @@ std::vector<Level> YesBook::asks(std::size_t count) const {
 
 namespace {
 
+using json::decimal_text;
 using simdjson::ondemand::json_type;
 using simdjson::ondemand::value;
-
-// A decimal that Kalshi sends as a string ("0.40") or, possibly, as a bare number.
-std::optional<std::string_view> decimal_text(value v) {
-    json_type t;
-    if (v.type().get(t)) return std::nullopt;
-    if (t == json_type::string) {
-        std::string_view s;
-        if (v.get_string().get(s)) return std::nullopt;
-        return s;
-    }
-    if (t == json_type::number) {
-        std::string_view raw = v.raw_json_token();
-        while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\n' || raw.back() == '\r' || raw.back() == '\t')) raw.remove_suffix(1);
-        return raw;
-    }
-    return std::nullopt;
-}
 
 // [["0.40", "5"], ...] into levels; false if it isn't that shape.
 bool read_levels(value v, std::vector<Level>& out) {
@@ -71,11 +57,9 @@ bool read_levels(value v, std::vector<Level>& out) {
 
 KalshiBookFeed::Outcome KalshiBookFeed::on_message(std::string_view raw) {
     Outcome out;
-    // simdjson reads up to SIMDJSON_PADDING bytes past the message: the buffer must have them spare
-    if (buffer_.size() < raw.size() + simdjson::SIMDJSON_PADDING) buffer_ = simdjson::padded_string(raw.size() * 2 + simdjson::SIMDJSON_PADDING);
-    std::memcpy(buffer_.data(), raw.data(), raw.size());
+    const char* text = json::padded(buffer_, raw);
     simdjson::ondemand::document doc;
-    if (parser_.iterate(buffer_.data(), raw.size(), buffer_.size()).get(doc)) {
+    if (parser_.iterate(text, raw.size(), buffer_.size()).get(doc)) {
         out.result = Result::Malformed;
         out.detail = "not JSON";
         return out;
