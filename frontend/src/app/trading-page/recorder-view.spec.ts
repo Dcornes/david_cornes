@@ -42,6 +42,26 @@ describe('RecorderView', () => {
     expect(JSON.parse(init.body)).toEqual({ kind: 'game', kalshi: 'KXNFLGAME-26DEC14CLENYG', polymarket: 'nfl-cle-nyg-2026-12-14' });
   });
 
+  it('orders the recordings by a column, and the other way on a second click', async () => {
+    const make = (id: number, label: string, rows: number, last: string | null) => ({ ...state.recordings[0], id, label, rows, last_at: last,
+      created_at: `2026-12-1${id}T10:00:00Z` });
+    const many = { ...state, recordings: [make(3, 'b game', 50, null), make(2, 'C game', 900, '2026-12-13T20:05:00Z'), make(1, 'a game', 5, '2026-12-13T21:00:00Z')] };
+    const fixture = await render(vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve(many) }));
+    const el = fixture.nativeElement as HTMLElement;
+    const names = () => [...el.querySelectorAll('section[aria-labelledby="recordings-title"] tbody tr td:first-child')].map((td) => td.textContent!.trim());
+    expect(names()).toEqual(['b game', 'C game', 'a game']); // newest added first
+    const click = (label: string) => { (el.querySelector(`button[aria-label="Order by ${label}"]`) as HTMLButtonElement).click(); fixture.detectChanges(); };
+    click('Rows saved');
+    expect(names()).toEqual(['C game', 'b game', 'a game']); // most first
+    expect(el.querySelector('th[aria-sort="descending"]')!.textContent).toContain('Rows saved');
+    click('Rows saved');
+    expect(names()).toEqual(['a game', 'b game', 'C game']);
+    click('What');
+    expect(names()).toEqual(['a game', 'b game', 'C game']); // A to Z, whatever the case
+    click('Last saved');
+    expect(names()).toEqual(['a game', 'C game', 'b game']); // newest first; never saved to, last
+  });
+
   it('stops a recording from its list', async () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve(state) });
     const fixture = await render(fetchMock);

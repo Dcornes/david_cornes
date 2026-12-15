@@ -49,6 +49,31 @@ export interface RecorderState {
 }
 
 const REFRESH_MS = 10_000;
+
+/** A column the recordings can be ordered by. */
+export type RecordingSort = 'what' | 'status' | 'markets' | 'rows' | 'last' | 'added';
+
+/** The columns, each with its heading and what it orders by. */
+export const RECORDING_COLUMNS: { key: RecordingSort; label: string; value: (r: Recording) => string | number }[] = [
+  { key: 'what', label: 'What', value: (r) => (r.label || r.kalshi_id || r.polymarket_id || '').toLowerCase() },
+  { key: 'status', label: 'Status', value: (r) => r.status },
+  { key: 'markets', label: 'Markets now', value: (r) => r.markets.length },
+  { key: 'rows', label: 'Rows saved', value: (r) => r.rows },
+  { key: 'last', label: 'Last saved', value: (r) => r.last_at ?? '' },
+  { key: 'added', label: 'Added', value: (r) => r.created_at },
+];
+
+/** The recordings ordered by a column (ties: newest added first); those never saved to (no time) last either way for times. */
+export function sortRecordings(list: Recording[], key: RecordingSort, descending: boolean): Recording[] {
+  const column = RECORDING_COLUMNS.find((c) => c.key === key) ?? RECORDING_COLUMNS[5];
+  return [...list].sort((a, b) => {
+    const x = column.value(a), y = column.value(b);
+    if (x === '' && y !== '') return 1;
+    if (y === '' && x !== '') return -1;
+    const order = typeof x === 'number' && typeof y === 'number' ? x - y : String(x).localeCompare(String(y));
+    return (descending ? -order : order) || b.id - a.id;
+  });
+}
 const URL = '/api/predictions/trading/recordings';
 
 /** "starts 2026-12-14T18:00:00+00:00" → "starts Dec 14, 12:00 PM" (local time); other statuses as they are. */
@@ -89,15 +114,24 @@ export function statusText(status: string): string {
         <h3 id="recordings-title">Recordings</h3>
         @if (recordings().length) {
           <table class="list">
-            <thead><tr><th scope="col">What</th><th scope="col">Status</th><th scope="col">Markets now</th><th scope="col">Rows saved</th><th scope="col">Last saved</th><th scope="col"></th></tr></thead>
+            <thead><tr>
+              @for (c of columns; track c.key) {
+                <th scope="col" [attr.aria-sort]="sortKey() === c.key ? (descending() ? 'descending' : 'ascending') : null">
+                  <button type="button" class="sort" [class.sorted]="sortKey() === c.key" (click)="sortBy(c.key)"
+                          [attr.aria-label]="'Order by ' + c.label">{{ c.label }}<span class="arrow" aria-hidden="true">{{ sortKey() === c.key ? (descending() ? '▼' : '▲') : '' }}</span></button>
+                </th>
+              }
+              <th scope="col"></th>
+            </tr></thead>
             <tbody>
               @for (r of recordings(); track r.id) {
                 <tr [class.finished]="!!(r.stopped_at || r.ended_at)">
                   <td>{{ r.label || r.kalshi_id || r.polymarket_id }}@if (r.auto) { <span class="tag">auto</span> }</td>
-                  <td [class.on]="r.status === 'recording'">{{ status(r.status) }}</td>
+                  <td [class.on]="r.status === 'recording'" [class.warn]="r.status === 'ended, nothing recorded'">{{ status(r.status) }}</td>
                   <td [title]="r.markets.join(', ')">{{ r.markets.length }}</td>
                   <td>{{ r.rows | number }}</td>
                   <td>{{ r.last_at ? (r.last_at | date: 'MMM d, h:mm:ss a') + ' ' + (r.last_at | timeZone) : '–' }}</td>
+                  <td class="when">{{ (r.created_at | date: 'MMM d, h:mm a') + ' ' + (r.created_at | timeZone) }}</td>
                   <td>
                     @if (!r.stopped_at && !r.ended_at) {
                       <button type="button" class="stop" [disabled]="busy()" (click)="stop(r)" [attr.aria-label]="'Stop recording ' + (r.label || r.kalshi_id)">Stop</button>
@@ -115,8 +149,8 @@ export function statusText(status: string): string {
       <section aria-labelledby="upcoming-title">
         <h3 id="upcoming-title">Events in the next 2 days</h3>
         <p class="muted">A game's winner markets (and the draw, in soccer) are recorded on both platforms from its start until it's over;
-          a Bitcoin group, each of its markets as it opens, until stopped. Only changes are saved: each best price at once, sizes at most
-          4 times a second, deeper levels once a second.</p>
+          a Bitcoin group, each of its markets as it opens, until stopped. Only changes are saved: each best price at once, its size at most
+          20 times a second, deeper levels once a second; with Bitcoin's spot price beside Bitcoin's, and each game's score and play beside a game's.</p>
         @for (g of grouped(); track g.group) {
           <h4>{{ g.name }}</h4>
           <table class="list">
@@ -158,6 +192,10 @@ export function statusText(status: string): string {
     .tag { font-size: 0.68rem; color: var(--muted); border: 1px solid var(--outline); border-radius: 4px; padding: 0 0.3rem; margin-left: 0.4rem; }
     .muted { color: var(--muted); font-size: 0.78rem; margin: 0.2rem 0; }
     .error { color: var(--warn); }
+    button.sort { font: inherit; font-weight: 600; background: none; border: 0; padding: 0; cursor: pointer; color: inherit; white-space: nowrap; }
+    button.sort.sorted { color: var(--accent); }
+    .arrow { font-size: 0.65rem; margin-left: 0.25rem; }
+    td.warn { color: var(--warn); }
     button.record, button.stop { font: inherit; font-size: 0.75rem; padding: 0.15rem 0.6rem; cursor: pointer; }
   `,
 })
@@ -166,7 +204,10 @@ export class RecorderView {
   protected readonly loaded = computed(() => this.state() !== null);
   protected readonly busy = signal(false);
   protected readonly error = signal('');
-  protected readonly recordings = computed(() => this.state()?.recordings ?? []);
+  protected readonly columns = RECORDING_COLUMNS;
+  protected readonly sortKey = signal<RecordingSort>('added');
+  protected readonly descending = signal(true);
+  protected readonly recordings = computed(() => sortRecordings(this.state()?.recordings ?? [], this.sortKey(), this.descending()));
   /** The upcoming events by instrument group, in the server's order. */
   protected readonly grouped = computed(() => {
     const groups: { group: string; name: string; events: UpcomingEvent[] }[] = [];
@@ -196,6 +237,16 @@ export class RecorderView {
       }
     } catch {
       // the next refresh tries again
+    }
+  }
+
+  /** Order by a column; again, the other way. Numbers and times start biggest/newest first, names A to Z. */
+  protected sortBy(key: RecordingSort): void {
+    if (this.sortKey() === key) {
+      this.descending.update((d) => !d);
+    } else {
+      this.sortKey.set(key);
+      this.descending.set(key !== 'what' && key !== 'status');
     }
   }
 

@@ -36,6 +36,7 @@ INSERT = """
 """
 STOP = "UPDATE recordings SET stopped_at = now() WHERE id = %s AND stopped_at IS NULL AND ended_at IS NULL"
 END = "UPDATE recordings SET ended_at = %s WHERE id = %s AND ended_at IS NULL"
+SET_START = "UPDATE recordings SET start_at = %s WHERE id = %s AND start_at IS NULL"
 COUNTS = "SELECT recording_id, count(*), max(at) FROM book_history WHERE recording_id = ANY(%s) GROUP BY recording_id"
 LOAD_AUTO = "SELECT group_name FROM recording_auto"
 AUTO_ON = "INSERT INTO recording_auto (group_name) VALUES (%s) ON CONFLICT DO NOTHING"
@@ -43,6 +44,7 @@ AUTO_OFF = "DELETE FROM recording_auto WHERE group_name = %s"
 AUTO_LEAD_MINUTES = 60  # an automatic game recording starts this long before the game (its pregame book too)
 MISSING_MINUTES = 5  # a game whose markets have been gone this long (after its start) is over
 LONGEST_GAME_HOURS = 6  # and one this long past its start is over, listed or not (markets stay until settled)
+UNKNOWN_START_DAYS = 2  # a game whose start was never seen ends this long after it was added (not by LONGEST_GAME_HOURS)
 SHOWN_DAYS = 7  # finished recordings stay on the list this long
 UPCOMING_HOURS = 48  # the events listed: starting within this long
 UNDER_WAY_HOURS = 4  # and those that started up to this long ago
@@ -284,14 +286,23 @@ class Recorder:
             found, start, label = find(source, recording, now, groups)
             if label and not recording.label:
                 recording.label = label
-            begins = recording.start_at or (parse_time(start) if start else None) or recording.created_at
+            known = recording.start_at or (parse_time(start) if start else None)
+            if recording.kind == "game" and recording.start_at is None and known is not None:
+                recording.start_at = known  # the game's start: kept, so a restart (its markets not listed yet) knows it
+                self._save(SET_START, (known, recording.id))
+            begins = known or recording.created_at
             if found:
                 self.found_at[recording.id] = now
             gone = (recording.id in self.seen and not found
                     and now - self.found_at.get(recording.id, now) >= timedelta(minutes=MISSING_MINUTES))
-            if recording.kind == "game" and now >= begins and (gone or now - begins >= timedelta(hours=LONGEST_GAME_HOURS)):
+            # a game's start unknown (its markets not listed yet, as just after a restart): the time it was added
+            # isn't its start, so it isn't over by LONGEST_GAME_HOURS (2026-12-14: tonight's games ended at a
+            # restart, 6 hours after they were added, with nothing recorded)
+            too_long = (now - known >= timedelta(hours=LONGEST_GAME_HOURS) if known is not None
+                        else now - recording.created_at >= timedelta(days=UNKNOWN_START_DAYS))
+            if recording.kind == "game" and now >= begins and (gone or too_long):
                 recording.ended_at = now
-                self._save_end(recording)
+                self._save(END, (now, recording.id))
                 self.status[recording.id] = "done"
                 continue
             if not found:
@@ -311,13 +322,16 @@ class Recorder:
                     to_stream.append(pair)
         self.markets, self.to_stream = markets, to_stream
 
-    def _save_end(self, recording: Recording) -> None:
+    def _save(self, sql: str, values: tuple) -> None:
+        """Save a change to a recording, off the event loop when there is one."""
         def save() -> None:
+            if not self.enabled():
+                return
             try:
                 with db.pooled_connection() as connection:
-                    connection.execute(END, (recording.ended_at, recording.id))
+                    connection.execute(sql, values)
             except Exception:
-                log.exception("Couldn't save that recording %s ended", recording.id)
+                log.exception("Couldn't save a change to recording %s", values[-1])
         try:
             import asyncio
             asyncio.get_running_loop().run_in_executor(None, save)
@@ -372,7 +386,8 @@ class Recorder:
                           "label": r.label, "start_at": r.start_at.isoformat() if r.start_at else None,
                           "created_at": r.created_at.isoformat(), "stopped_at": r.stopped_at.isoformat() if r.stopped_at else None,
                           "ended_at": r.ended_at.isoformat() if r.ended_at else None,
-                          "status": self.status.get(r.id, "starting"), "rows": rows, "auto": r.auto,
+                          "status": "ended, nothing recorded" if r.ended_at and not rows else self.status.get(r.id, "starting"),
+                          "rows": rows, "auto": r.auto,
                           "last_at": last.isoformat() if last else None,
                           "markets": sorted(m["symbol"] for m in self.markets.values() if m.get("recording_id") == r.id)})
         return shown

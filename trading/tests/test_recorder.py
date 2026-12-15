@@ -69,14 +69,31 @@ def test_a_game_records_both_teams_winners_and_soccer_its_three_from_their_start
 
 
 def test_a_game_long_past_its_start_ends_even_if_its_end_was_missed() -> None:
-    rec = recorder.Recorder(enabled=lambda: False)  # a restart after the game: its markets were never seen this run
+    rec = recorder.Recorder(enabled=lambda: False)
     rec.recordings = {2: recording("game", "KXEPLGAME-26DEC13CRYMUN", id=2)}
+    rec.refresh(source(), NOW)
+    assert rec.recordings[2].start_at == datetime(2026, 12, 13, 19, 0, tzinfo=timezone.utc)  # its start, seen once: kept
+    restarted = recorder.Recorder(enabled=lambda: False)  # a restart after the game: its markets never seen this run
+    restarted.recordings = rec.recordings
     src = source()
     src.known_pairs = {k: v for k, v in src.known_pairs.items() if not k.startswith("CRY-MUN")}
-    rec.refresh(src, NOW)
-    assert rec.status[2] == "not found yet"
-    rec.refresh(src, NOW + timedelta(hours=recorder.LONGEST_GAME_HOURS))  # 19:00 start + 6 h, and more
-    assert rec.status[2] == "done"
+    restarted.refresh(src, NOW)
+    assert restarted.status[2] == "not found yet"
+    restarted.refresh(src, NOW + timedelta(hours=recorder.LONGEST_GAME_HOURS))  # 19:00 start + 6 h, and more
+    assert restarted.status[2] == "done"
+
+
+def test_a_game_whose_start_isnt_known_yet_isnt_ended_by_when_it_was_added() -> None:
+    """2026-12-14: games added in the morning ended at an evening restart (their markets not listed yet), 6
+    hours after they were added, before they'd started: nothing recorded."""
+    rec = recorder.Recorder(enabled=lambda: False)
+    rec.recordings = {1: recording("game", "KXNBAGAME-26DEC14NYKHOU")}  # not listed (yet)
+    rec.refresh(source(), NOW + timedelta(hours=recorder.LONGEST_GAME_HOURS + 1))
+    assert rec.status[1] == "not found yet" and rec.recordings[1].ended_at is None
+    rec.refresh(source(), NOW + timedelta(days=recorder.UNKNOWN_START_DAYS))  # never seen in 2 days: over
+    assert rec.recordings[1].ended_at is not None
+    shown = rec.state({}, NOW + timedelta(days=recorder.UNKNOWN_START_DAYS))
+    assert shown[0]["status"] == "ended, nothing recorded"  # not "done": no rows were saved
 
 
 def test_the_ticked_groups_games_are_recorded_from_a_little_before_their_start_once() -> None:
