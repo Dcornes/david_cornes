@@ -247,7 +247,7 @@ def jobs() -> list[dict]:
             body = read(path.stem)
         except (KeyError, ValueError, OSError):
             continue
-        brief = {k: body.get(k) for k in ("id", "state", "started", "finished", "done", "total", "params", "error", "running_at", "queued_at", "data_from")}
+        brief = {k: body.get(k) for k in ("id", "state", "started", "finished", "done", "total", "params", "error", "running_at", "queued_at", "data_from", "stage")}
         if (body.get("params") or {}).get("check"):
             brief["groups"] = {}  # not a search: no cards
             brief["check"] = check_brief((body.get("results") or {}).get("check") or {}) if body.get("results") else None
@@ -504,7 +504,7 @@ def run(path: Path, body: dict, loaded: "Loaded | None") -> tuple[bool, "Loaded 
             loaded.size = size
         pool, args = loaded.pool, (options, quantity, fill_model, delays)
 
-        def runner(steps: list[tuple]) -> list:
+        def runner(steps: list[tuple], args: tuple = args) -> list:
             """The steps' results in order, the batches spread over the workers; progress as each
             batch finishes, in whatever order (one slow batch doesn't hold the count back)."""
             size_ = max(1, min(64, len(steps) // (size * 8)))
@@ -519,14 +519,26 @@ def run(path: Path, body: dict, loaded: "Loaded | None") -> tuple[bool, "Loaded 
                 progress(base + finished, body.get("total") or 0)
             return [result for batch in out for result in batch]
 
-        check = params.get("check")
-        if check:
+        check, mega = params.get("check"), params.get("mega")
+        extra: dict = {}
+        if mega:
+            def stage(info: dict) -> None:
+                body.update(stage=info | {"of": len(mega["sections"]) * int(mega.get("passes") or backtest.MEGA_PASSES) + 2},
+                            done=0, total=None, running_at=time.time())  # each stage counts, and times, its own
+                write(path, body)
+
+            results, log = backtest.mega(
+                units, options, mega["sections"], count, quantity, fill_model, delays, progress,
+                lambda o: (lambda steps: runner(steps, (o, quantity, fill_model, delays))),
+                int(mega.get("passes") or backtest.MEGA_PASSES), stage)
+            extra = {"mega": log}
+        elif check:
             results = {"check": backtest.robustness(units, options, check.get("values") or {}, quantity, keys, fill_model, delays,
                                                     progress, runner, seen_by(check.get("source")))}
         else:
             results = backtest.search(units, options, keys, count, quantity, fill_model, delays, progress, runner)
         write(path, body | {"state": "done", "finished": time.time(), "results": results, "keys": keys,
-                            "delays": dataclasses.asdict(delays)})
+                            "delays": dataclasses.asdict(delays)} | extra)
         return True, loaded
     except Exception as error:
         write(path, body | {"state": "failed", "finished": time.time(), "error": f"{error.__class__.__name__}: {error}",

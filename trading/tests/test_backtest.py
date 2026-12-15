@@ -423,3 +423,76 @@ def test_a_search_run_on_what_was_loaded_leaves_out_markets_going_when_it_was_lo
     loaded = backtest_job.Loaded({1}, [btc("closed", T0 + 10), btc("open", T0 + 100), game], T0 + 50, None)
     assert [u.key for u in backtest_job.units_for({"families": ["btc"]}, loaded)] == ["closed"]  # "open" closed after the loading
     assert [u.key for u in backtest_job.units_for({"skip_in_progress": False}, loaded)] == ["closed", "open", "g"]
+
+
+def test_a_mega_search_keeps_a_sections_change_only_if_it_beats_what_it_has_and_starts_the_next_from_it(monkeypatch) -> None:
+    units = [replace(unit([(0, K, P), trade(1, 0.50, 5, "sell")]), key=str(i), start=T0 + i) for i in range(10)]
+    searched, kept = backtest.set_aside(units)
+    assert [u.key for u in kept] == ["8", "9"] and len(searched) == 8  # the newest 15%, kept out of every stage
+    asked = []
+
+    def search(units_, options, keys, count, quantity, fill_model, delays, progress, runner, spaces=None):
+        edge = backtest.own_value(options, "football", "rest_edge_cents")
+        asked.append((tuple(keys), edge, spaces))
+        tried = lambda values, test: {"values": values, "train": {"fills": 20}, "train_score": test, "test_score": test}
+        if keys == ["rest_edge_cents"] and edge != 3:
+            best = tried({"rest_edge_cents": 3}, 5.0)  # well ahead of 1: kept
+        elif keys == ["worst_hedge_cents"]:
+            best = tried({"worst_hedge_cents": 3}, 1.04)  # ahead by less than the margin: not kept
+        else:
+            best = tried({}, 1.0)
+        return {"football": {"current": tried({}, 1.0), "best": best, "leagues": {}}}
+
+    monkeypatch.setattr(backtest, "search", search)
+    stages = []
+    sections = [{"name": "Edge", "keys": ["rest_edge_cents"]}, {"name": "Hedge", "keys": ["worst_hedge_cents"]}]
+    found, log = backtest.mega(units, OPTIONS, sections, 6, 3, "trades", Delays(0, 0, 0), stage=stages.append)
+    # pass 1 keeps the edge; pass 2 starts from it and keeps nothing, so no pass 3; then all of them, near what it has
+    assert [(k, e) for k, e, _ in asked] == [(("rest_edge_cents",), 1), (("worst_hedge_cents",), 3), (("rest_edge_cents",), 3),
+                                              (("worst_hedge_cents",), 3), (("rest_edge_cents", "worst_hedge_cents"), 3)]
+    assert asked[-1][2] == {"football": {"rest_edge_cents": [2, 3, 4], "worst_hedge_cents": [1, 2, 3]}}
+    assert [s["name"] for s in stages] == ["Edge", "Hedge", "Edge", "Hedge", "All sections, near what it has",
+                                           "Your settings against the result, on the recordings set aside"]
+    assert [e["groups"]["football"]["kept"] for e in log["stages"]] == [{"football": {"rest_edge_cents": 3}}, {}, {}, {}, {}]
+    assert log["kept_units"] == 2 and log["searched_units"] == 8
+    football = found["football"]
+    assert football["best"]["values"] == {"rest_edge_cents": 3} and football["current"]["values"] == {}
+    assert football["test_units"] == 2 and football["best"]["test"] is not None  # judged on the recordings set aside
+
+
+def test_a_groups_mega_change_clears_its_sub_groups_own_for_the_same_setting() -> None:
+    options = replace(OPTIONS, group_options={"football.nfl": {"rest_edge_cents": 5, "worst_hedge_cents": 1}})
+    after = backtest.take_on(options, "football", {"rest_edge_cents": 2}, ["football.nfl"])
+    assert after.group_options == {"football": {"rest_edge_cents": 2}, "football.nfl": {"worst_hedge_cents": 1}}
+    assert options.group_options["football.nfl"]["rest_edge_cents"] == 5  # yours: untouched
+    assert backtest.changes(options, after, "football") == {"rest_edge_cents": 2}
+    assert backtest.near(after, "football", ["rest_hold_cents"]) == {"rest_hold_cents": [None, 1]}  # yours (off) and a step up
+
+
+def test_a_mega_search_runs_as_a_job_on_the_workers_and_keeps_its_stages(tmp_path, monkeypatch) -> None:
+    import dataclasses
+    import pickle
+    import time as _time
+
+    from trading import backtest_job
+    monkeypatch.setattr(backtest_job, "JOBS_DIR", tmp_path)
+    units = [replace(unit([(0, K, P), trade(1, 0.50, 5, "sell")]), key=str(i), start=T0 + i) for i in range(6)]
+    units_path = tmp_path / "host.units"
+    units_path.write_bytes(pickle.dumps(units))
+    loaded = backtest_job.Loaded({1}, units, _time.time(), units_path)
+    sections = [{"name": "Edge", "keys": ["rest_edge_cents"]}, {"name": "Hedge", "keys": ["worst_hedge_cents"]}]
+    body = {"id": "20261214-2000-mega", "state": "starting", "started": 1, "quantity": 3, "options": dataclasses.asdict(OPTIONS),
+            "params": {"families": ["football"], "keys": ["rest_edge_cents", "worst_hedge_cents"], "count": 3, "workers": 1,
+                       "skip_in_progress": False, "delays": {"place": 0, "cancel": 0, "hedge": 0},
+                       "mega": {"sections": sections, "passes": 1}}}
+    path = backtest_job.path_of(body["id"])
+    try:
+        ok, loaded = backtest_job.run(path, body, loaded)
+    finally:
+        if loaded.pool is not None:
+            loaded.pool.shutdown()
+    done = backtest_job.read(body["id"])
+    assert ok, done.get("error")
+    assert [s["name"] for s in done["mega"]["stages"]] == ["Edge", "Hedge", "All sections, near what it has"]
+    assert done["results"]["football"]["current"]["values"] == {} and done["results"]["football"]["test_units"] == 1
+    assert done["stage"]["name"].startswith("Your settings against the result")

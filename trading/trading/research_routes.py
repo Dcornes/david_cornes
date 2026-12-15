@@ -449,6 +449,8 @@ class BacktestRequest(BaseModel):
     note: str = ""  # a description, shown in the list of searches
     # a robustness check instead of a search: {family, sub (or None), values (over the current settings), source (the search's id)}
     check: dict | None = None
+    # a mega search instead: {sections: [{name, keys}], passes}: section by section, each from the last's (backtest.mega)
+    mega: dict | None = None
 
 
 @router.get("/trading/backtest")
@@ -491,6 +493,24 @@ async def start_backtest(request: BacktestRequest) -> dict:
         request.check = {"family": check["family"], "sub": check.get("sub") or None, "values": values,
                          "source": str(check.get("source") or "") or None}
         request.families = [check["family"]]
+    if request.mega is not None:
+        if request.check is not None:
+            raise HTTPException(422, "a mega search can't also be a check")
+        sections = request.mega.get("sections")
+        if not isinstance(sections, list) or not sections:
+            raise HTTPException(422, "a mega search needs its sections")
+        kept = []
+        for sec in sections:
+            keys = [k for k in (sec.get("keys") or []) if k in backtest.SPACE] if isinstance(sec, dict) else []
+            if keys:
+                kept.append({"name": str(sec.get("name") or "Settings")[:60], "keys": keys})
+        if not kept:
+            raise HTTPException(422, "a mega search's sections need settings the search tries")
+        passes = int(request.mega.get("passes") or backtest.MEGA_PASSES)
+        if not 1 <= passes <= 5:
+            raise HTTPException(422, "a mega search's passes must be 1 to 5")
+        request.mega = {"sections": kept, "passes": passes}
+        request.keys = sorted({k for sec in kept for k in sec["keys"]})
     params = request.model_dump(exclude={"note"}) | {"delays": {k: float(delays[k]) for k in ("place", "cancel", "hedge") if k in delays},
                                      "count": max(1, min(request.count, 500))}
     trader = bc.broadcaster

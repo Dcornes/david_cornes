@@ -76,7 +76,12 @@ export interface Job {
   finished?: number;
   done: number;
   total: number | null;
-  params: { families: string[] | null; keys: string[] | null; count: number; fill_model: string; delays: Record<string, number>; workers?: number | null; check?: CheckAsk | null };
+  params: { families: string[] | null; keys: string[] | null; count: number; fill_model: string; delays: Record<string, number>; workers?: number | null; check?: CheckAsk | null;
+    mega?: { sections: { name: string; keys: string[] }[]; passes: number } | null };
+  /** A mega search's stage going: n of up to `of`, its section, its pass (none: the last ones). */
+  stage?: { n: number; of: number; name: string; pass: number | null };
+  /** A mega search's stages, as run (with its results). */
+  mega?: MegaLog;
   error?: string;
   results?: Record<string, FamilyResult>;
   units?: { key: string; label: string; family: string; sub: string | null; ticks: number; trades: number }[];
@@ -89,6 +94,15 @@ export interface Job {
   note?: string;
   /** A robustness check's result in brief (the list). */
   check?: { net: number | null; fills: number | null; passed: number; judged: number } | null;
+}
+
+/** A mega search's log (backtest.mega): each stage's search and what it kept, by group. */
+export interface MegaLog {
+  stages: { n: number; name: string; pass: number | null; keys: string[];
+    groups: Record<string, { before: number | null; after: number | null; kept: Record<string, Record<string, number | null>>; tried: Record<string, number | null>; fills: number }> }[];
+  searched_units: number;
+  kept_units: number;
+  passes: number;
 }
 
 /** A group's result in brief: the current settings' and the suggestion's net and fills where searched. */
@@ -257,6 +271,12 @@ function storedWorkers(): number | null {
             <button type="button" class="start" [disabled]="busy() || !families().size" (click)="start()"
                     [title]="'Starts once its workers are free (' + freeWorkers() + ' of ' + cap() + ' free now); until then it waits its turn'">
               {{ startLabel() }}</button>
+            <span class="mega-box">
+              <button type="button" class="mega" [disabled]="busy() || !families().size || !searched().size" (click)="startMega()"
+                      [title]="megaHelp">Mega search</button>
+              <label title="Times through every section; it stops early once a pass changes nothing">passes
+                <input type="number" min="1" max="5" class="passes" [value]="passes()" (change)="setPasses($any($event.target).value)" /></label>
+            </span>
           </div>
           <p class="muted small">Order times start at the slow end of live orders (the slow ones are those picked off)@if (ov.measured_delays; as m) {@if (m.place != null || m.cancel != null || m.hedge != null) {; live orders' medians on the latency tab now: {{ msOf(m.place) }} / {{ msOf(m.cancel) }} / {{ msOf(m.hedge) }} ms}}. Trades are recorded from Dec 14 on: older recordings only have books, which find far fewer fills.</p>
           @if (error()) { <p class="error" role="alert">{{ error() }}</p> }
@@ -284,7 +304,7 @@ function storedWorkers(): number | null {
                       }
                     </td>
                     <td>{{ groupsOf(j) }}</td>
-                    <td>{{ j.params.check ? '–' : j.params.count }}</td>
+                    <td>{{ j.params.check ? '–' : j.params.mega ? j.params.count + ' a stage' : j.params.count }}</td>
                     <td>{{ j.params.workers ?? ov.max_workers }}</td>
                     <td>{{ took(j) }}</td>
                     <td [class.neg]="j.state === 'failed'" [title]="j.error ?? ''">{{ j.state === 'running' && j.total ? 'running, ' + (j.done / j.total * 100 | number: '1.0-0') + '%' : j.state === 'queued' ? 'queued, ' + queuePlace(j) : j.state }}@if (j.state === 'failed' && j.error) {<span class="muted small">: {{ j.error.length > 60 ? j.error.slice(0, 60) + '…' : j.error }}</span>}</td>
@@ -325,6 +345,7 @@ function storedWorkers(): number | null {
         <div class="progress" role="status">
           <strong>{{ groupsOf(j) }}</strong> ·
           {{ j.state === 'queued' ? 'Waiting for ' + workersOf(j) + ' workers (' + queuePlace(j) + ')' : j.state === 'running' ? (j.params.check ? 'Checking' : 'Searching') : j.state === 'loading' ? 'Loading the recordings' : 'Starting' }}
+          @if (j.stage; as st) { · <span class="stage">Stage {{ st.n }} of up to {{ st.of }}: {{ st.name }}@if (st.pass) { (pass {{ st.pass }})}</span> }
           @if (j.state === 'running' && j.total) {
             · {{ j.done }} of {{ j.total }} runs <progress [value]="j.done" [max]="j.total"></progress>
             <span class="muted" title="At the pace so far; the last runs (the best settings again, for their fills) can take a little longer">{{ timeLeft(j) }}</span>
@@ -532,6 +553,33 @@ function storedWorkers(): number | null {
               <button type="button" class="robust" [disabled]="busy()" (click)="startCheck({ family: r.family, sub: null, values: res.best.values, source: r.id })"
                       [title]="checkHelp">Robustness check of your settings</button>
             }
+            @if (r.mega; as mg) {
+              <details class="mega-log" open>
+                <summary>Mega search, stage by stage</summary>
+                <p class="muted small">Each stage searched one section starting from what the stages before it kept, on the older
+                  {{ mg.searched_units }} recordings. A change was kept only if it beat what it had on those held back by $0.25 or 5%.
+                  @if (mg.kept_units) { "Held back" in the tables above is instead the newest {{ mg.kept_units }} recordings, which no stage saw: the honest test. }
+                  @else { None were set aside for an honest test at the end: a group needs 4 or more recordings for that, so "held back" above is blank. }</p>
+                <table class="sheet stages">
+                  <thead><tr><th scope="col">Stage</th><th scope="col">Pass</th><th scope="col">Section</th>
+                    <th scope="col" title="Score on its recordings held back, before this stage">Before</th>
+                    <th scope="col" title="The stage's best, on the same">Best found</th><th scope="col">Kept</th></tr></thead>
+                  <tbody>
+                    @for (e of mg.stages; track e.n) {
+                      @let g = e.groups[r.family];
+                      <tr [class.kept]="g && keptText(g.kept) !== ''">
+                        <td>{{ e.n }}</td><td>{{ e.pass ?? 'last' }}</td><td>{{ e.name }}</td>
+                        @if (g) {
+                          <td>{{ g.before == null ? '–' : (g.before | number: '1.2-2') }}</td>
+                          <td [class]="tone((g.after ?? 0) - (g.before ?? 0))">{{ g.after == null ? '–' : (g.after | number: '1.2-2') }}</td>
+                          <td>{{ keptText(g.kept) || 'nothing' }}</td>
+                        } @else { <td colspan="3" class="muted">not in this stage</td> }
+                      </tr>
+                    }
+                  </tbody>
+                </table>
+              </details>
+            }
             <details class="more">
               <summary>Details: searched on and held back, with the score</summary>
               <table class="sheet compare">
@@ -634,6 +682,12 @@ function storedWorkers(): number | null {
     .pill { display: inline-block; margin: 0 0.3rem 0.2rem 0; padding: 0 0.4rem; border-radius: 3px; background: color-mix(in srgb, #257de0 18%, transparent); }
     .league { margin: 0.2rem 0; }
     .apply { font-weight: 700; margin-right: 0.5rem; }
+    .mega-box { display: inline-flex; gap: 0.4rem; align-items: center; }
+    .mega { font-weight: 700; }
+    .passes { width: 3rem; }
+    table.sheet.stages { width: auto; }
+    table.sheet.stages td:nth-child(3), table.sheet.stages td:last-child { text-align: left; }
+    .stages tr.kept td { font-weight: 600; }
     .apply-sub { margin-left: 0.4rem; font-size: 0.8rem; }
     .robust { margin-left: 0.5rem; }
     .robust-sub { margin-left: 0.4rem; font-size: 0.8rem; }
@@ -719,7 +773,7 @@ export class BacktestView implements OnInit, OnDestroy {
     return families.map((family) => {
       const options = jobs.filter((j) => this.familiesOf(j).includes(family));
       const id = options.some((o) => o.id === this.picked()[family]) ? this.picked()[family] : options[0].id;
-      return { family, options, id, result: this.loaded()[id]?.results?.[family] ?? null };
+      return { family, options, id, result: this.loaded()[id]?.results?.[family] ?? null, mega: this.loaded()[id]?.mega ?? null };
     });
   });
 
@@ -836,7 +890,41 @@ export class BacktestView implements OnInit, OnDestroy {
     return ahead <= 0 ? 'next' : `${ahead} ahead`;
   }
 
-  protected async start(): Promise<void> {
+  /** A mega search's passes through every section. */
+  protected readonly passes = signal(2);
+
+  protected readonly megaHelp = 'Searches one section of the ticked settings at a time, each starting from what the last kept, '
+    + 'keeping a change only if it beats what it has on the recordings held back; then every ticked setting together, near what it has. '
+    + "Each group's newest recordings are kept out of every stage, for the comparison at the end. Your settings aren't changed: "
+    + 'apply the result as usual. Uses the boxes above (settings tried is per stage).';
+
+  protected setPasses(value: string): void {
+    const n = Math.round(Number(value));
+    this.passes.set(Number.isFinite(n) ? Math.max(1, Math.min(5, n)) : 2);
+  }
+
+  /** The ticked settings, by section in the settings tab's order: a mega search's stages. */
+  protected megaSections(): { name: string; keys: string[] }[] {
+    const ov = this.overview();
+    if (!ov) {
+      return [];
+    }
+    return this.sections(ov).map((sec) => ({ name: sec.name, keys: sec.keys.filter((k) => this.searched().has(k)) })).filter((sec) => sec.keys.length);
+  }
+
+  protected startMega(): Promise<void> {
+    return this.start({ sections: this.megaSections(), passes: this.passes() });
+  }
+
+  /** What a mega stage kept, by scope: "All BTC: Edge ¢ 3; BTC 15 minute: Hold ¢ 2" (empty: nothing). */
+  protected keptText(kept: Record<string, Record<string, number | null>>): string {
+    return Object.entries(kept).map(([scope, values]) => {
+      const name = FAMILY_NAMES[scope] ? this.groupName(scope) : this.subName(scope);
+      return `${name}: ` + Object.entries(values).map(([k, v]) => `${this.settingName(k)} ${this.shown(v)}`).join(', ');
+    }).join('; ');
+  }
+
+  protected async start(mega: { sections: { name: string; keys: string[] }[]; passes: number } | null = null): Promise<void> {
     this.busy.set(true);
     this.error.set('');
     try {
@@ -848,7 +936,7 @@ export class BacktestView implements OnInit, OnDestroy {
           workers: this.workers() == null ? null : Math.min(this.workers()!, this.overview()?.max_workers ?? this.workers()!),
           skip_in_progress: this.skipInProgress(),
           note: this.note().trim(),
-          delays: { place: d.place / 1000, cancel: d.cancel / 1000, hedge: d.hedge / 1000 } }),
+          delays: { place: d.place / 1000, cancel: d.cancel / 1000, hedge: d.hedge / 1000 }, ...(mega ? { mega } : {}) }),
       });
       const body = await response.json().catch(() => ({}));
       if (!response.ok) {
@@ -993,7 +1081,7 @@ export class BacktestView implements OnInit, OnDestroy {
       return this.checkName(j) + ' (check)';
     }
     const f = j.params.families;
-    return f && f.length ? f.map((x) => this.familyName(x)).join(', ') : 'All';
+    return (f && f.length ? f.map((x) => this.familyName(x)).join(', ') : 'All') + (j.params.mega ? ' (mega)' : '');
   }
 
   protected headlines(j: Job): { family: string; h: Headline }[] {

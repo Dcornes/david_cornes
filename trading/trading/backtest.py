@@ -680,16 +680,17 @@ def with_values(options: auto_trader.Options, values: dict) -> auto_trader.Optio
     return replace(options, **values)
 
 
-def candidates(base: dict, keys: list[str], count: int, seed: int = 1) -> list[dict]:
+def candidates(base: dict, keys: list[str], count: int, seed: int = 1, space: dict | None = None) -> list[dict]:
     """The settings tried: the current ones first, then `count` random changes of the chosen keys
-    (each value from SPACE), no repeats."""
+    (each value from `space`, else SPACE), no repeats."""
+    space = space or SPACE
     rng = random.Random(seed)
     seen = {tuple(sorted(base.items(), key=lambda kv: kv[0]))}
     found = [dict(base)]
     tries = 0
     while len(found) < count + 1 and tries < count * 50:
         tries += 1
-        values = dict(base) | {k: rng.choice(SPACE[k]) for k in keys}
+        values = dict(base) | {k: rng.choice(space[k]) for k in keys}
         key = tuple(sorted(values.items(), key=lambda kv: kv[0]))
         if key not in seen:
             seen.add(key)
@@ -863,16 +864,18 @@ def scope_result(units: list[Unit], tries: list[dict], results: dict) -> dict:
 
 
 def search(units: list[Unit], options: auto_trader.Options, keys: list[str], count: int, quantity: int,
-           fill_model: str = "trades", delays: Delays | None = None, progress=None, runner=None) -> dict:
+           fill_model: str = "trades", delays: Delays | None = None, progress=None, runner=None,
+           spaces: dict[str, dict] | None = None) -> dict:
     """The search (see the module's docstring): each family's settings tried (the current ones first) on
     each of its units, every step at once (`runner`: the job's processes); a family's best, picked on its
     newest units held back; a league's own best from the same tries on its own units, kept only with
     MIN_LEAGUE_UNITS units and if it beats the family's best on the league's units held back. Then each
-    family's best run again for its fills: findings. progress(done, total) as steps finish."""
+    family's best run again for its fills: findings. progress(done, total) as steps finish.
+    spaces: a family's own values to try, by setting (mega's last stage: near what it has), else SPACE's."""
     delays = delays or Delays()
     runner = runner or local_runner(units, options, quantity, fill_model, delays)
     scopes = by_scope(units)
-    tries = {family: candidates({}, keys, count, seed=1) for family in scopes}
+    tries = {family: candidates({}, keys, count, seed=1, space=(spaces or {}).get(family)) for family in scopes}
     plans = {family: halving_plan(s["*"], len(tries[family])) for family, s in scopes.items()}
     total_steps = (sum(n * len(stage) for plan in plans.values() for stage, n in plan)
                    + sum(len(s["*"]) for s in scopes.values()))
@@ -936,6 +939,193 @@ def search(units: list[Unit], options: auto_trader.Options, keys: list[str], cou
     for family, s in scopes.items():
         whole = found[family]
         out[family] |= {"findings": findings(whole.trades), "best_all": whole.summary(), "trade_prints": sum(u.trades for u in s["*"])}
+    return out
+
+
+# --- a mega search: section by section, each stage starting from the last's ---
+
+MEGA_FINAL_SHARE = 0.15  # each group's newest recordings kept out of every stage: the honest test at the end
+MEGA_MIN_FINAL = 4  # a group with fewer recordings than this keeps none out
+MEGA_MARGIN = 0.25  # a stage's change is kept only if it beats what it has, held back, by this ($ of score) ...
+MEGA_MARGIN_SHARE = 0.05  # ... or this share of it, whichever is more: noise shouldn't move settings
+MEGA_PASSES = 2
+
+
+def set_aside(units: list[Unit], share: float = MEGA_FINAL_SHARE) -> tuple[list[Unit], list[Unit]]:
+    """(searched in the stages, kept out until the end): each group's newest `share` of recordings kept out."""
+    searched, kept = [], []
+    for family, s in by_scope(units).items():
+        group = s["*"]
+        n = round(len(group) * share) if len(group) >= MEGA_MIN_FINAL else 0
+        searched += group[:len(group) - n]
+        kept += group[len(group) - n:]
+    return searched, kept
+
+
+def beats(new: float | None, old: float | None) -> bool:
+    """A stage's change is kept: better held back than what it has, by the margin."""
+    if new is None or old is None:
+        return False
+    return new > old + max(MEGA_MARGIN, MEGA_MARGIN_SHARE * abs(old))
+
+
+def take_on(options: auto_trader.Options, scope: str, values: dict, subs: list[str] = ()) -> auto_trader.Options:
+    """`values` put on a group (or sub group) as the settings tab's Apply does: a group's values clear its sub
+    groups' own for the same settings, so every market in it trades them, as they were tried."""
+    groups = {k: dict(v) for k, v in (options.group_options or {}).items()}
+    groups[scope] = (groups.get(scope) or {}) | values
+    for sub in subs:
+        if sub in groups:
+            groups[sub] = {k: v for k, v in groups[sub].items() if k not in values}
+            if not groups[sub]:
+                del groups[sub]
+    return replace(options, group_options=groups)
+
+
+def own_value(options: auto_trader.Options, scope: str, key: str):
+    """A setting's value for a group as a whole: its own, else everyone's."""
+    found = (options.group_options or {}).get(scope) or {}
+    return found[key] if key in found else getattr(options, key)
+
+
+def near(options: auto_trader.Options, family: str, keys: list[str], steps: int = 1) -> dict:
+    """Each setting's values within `steps` of the group's own (mega's last stage), from SPACE."""
+    out = {}
+    for key in keys:
+        values = SPACE[key]
+        have = own_value(options, family, key)
+        if have in values:
+            i = values.index(have)
+        else:  # not one of SPACE's: the nearest (off counts as the first)
+            numbers = [(abs((v if v is not None else 0) - (have if have is not None else 0)), n) for n, v in enumerate(values)]
+            i = min(numbers)[1]
+        out[key] = values[max(0, i - steps):i + steps + 1]
+    return out
+
+
+def changes(before: auto_trader.Options, after: auto_trader.Options, scope: str) -> dict:
+    """A scope's settings changed between two: what to put on it on the settings tab."""
+    a, b = (before.group_options or {}).get(scope) or {}, (after.group_options or {}).get(scope) or {}
+    out = {}
+    for key in SPACE:
+        if key in b and (key not in a or a[key] != b[key]):
+            out[key] = b[key]
+    return out
+
+
+def mega(units: list[Unit], options: auto_trader.Options, sections: list[dict], count: int, quantity: int,
+         fill_model: str = "trades", delays: Delays | None = None, progress=None, make_runner=None,
+         passes: int = MEGA_PASSES, stage=None) -> tuple[dict, dict]:
+    """A search section by section, each starting from what the last kept, then all of them together near
+    what it has, all on the recordings left after each group's newest are set aside (set_aside), which
+    judge it once, at the end. Your settings are never changed: it keeps its own copy (the candidate).
+
+    A stage is one search (search) of a section's settings, the candidate as "yours". A group's suggestion
+    is kept if it beats the candidate on its recordings held back by the margin (beats); then a sub group's
+    own suggestion, the same way. A pass is every section; passes stop early once one keeps nothing.
+
+    make_runner(options): a search's runner for those settings (default: local). stage(info): told each
+    stage as it starts, {n, name, pass}. Returns (results like search's, by group, for the cards: your
+    settings against the candidate, "held back" being the recordings set aside; the stages, as a log)."""
+    delays = delays or Delays()
+    make_runner = make_runner or (lambda o: local_runner(units, o, quantity, fill_model, delays))
+    searched, kept = set_aside(units)
+    scopes = by_scope(searched)
+    candidate = options
+    log: list[dict] = []
+    plan = [(p, sec["name"], [k for k in sec["keys"] if k in SPACE]) for p in range(passes) for sec in sections]
+    every = sorted({k for sec in sections for k in sec["keys"] if k in SPACE})
+    n = 0
+
+    def one(name: str, keys: list[str], p: int | None, spaces: dict | None = None) -> bool:
+        nonlocal candidate, n
+        n += 1
+        if stage is not None:
+            stage({"n": n, "name": name, "pass": p})
+        found = search(searched, candidate, keys, count, quantity, fill_model, delays, progress,
+                       make_runner(candidate), spaces)
+        kept_any, entry = False, {"n": n, "name": name, "pass": p, "keys": keys, "groups": {}}
+        for family, r in found.items():
+            subs = [sub for sub in scopes[family] if sub != "*"]
+            before = r["current"]["test_score"] if r["current"]["test_score"] is not None else r["current"]["train_score"]
+            after = r["best"]["test_score"] if r["best"]["test_score"] is not None else r["best"]["train_score"]
+            took = {}
+            if r["best"]["values"] and beats(after, before):
+                candidate = take_on(candidate, family, r["best"]["values"], subs)
+                took[family] = r["best"]["values"]
+            for sub, l in r["leagues"].items():
+                if l.get("own") and l.get("best") and l["best"]["values"]:
+                    if beats(l["best"]["test_score"], l["current"]["test_score"]):
+                        candidate = take_on(candidate, sub, l["best"]["values"])
+                        took[sub] = l["best"]["values"]
+            kept_any = kept_any or bool(took)
+            entry["groups"][family] = {"before": before, "after": after, "kept": took,
+                                       "tried": r["best"]["values"], "fills": r["best"]["train"]["fills"]}
+        log.append(entry)
+        return kept_any
+
+    for p in range(passes):
+        any_kept = False
+        for _, name, keys in [x for x in plan if x[0] == p]:
+            if keys:
+                any_kept = one(name, keys, p + 1) or any_kept
+        if not any_kept:
+            break
+    if every:
+        one("All sections, near what it has", every, None, {family: near(candidate, family, every) for family in scopes})
+    if stage is not None:
+        stage({"n": n + 1, "name": "Your settings against the result, on the recordings set aside", "pass": None})
+    return compare(units, searched, kept, options, candidate, quantity, fill_model, delays, progress, make_runner), {
+        "stages": log, "searched_units": len(searched), "kept_units": len(kept), "passes": passes}
+
+
+def compare(units: list[Unit], searched: list[Unit], kept: list[Unit], options: auto_trader.Options,
+            candidate: auto_trader.Options, quantity: int, fill_model: str, delays: Delays, progress, make_runner) -> dict:
+    """Mega's result per group, shaped like search's for the cards: your settings ("current") against the
+    candidate ("best", its values what changed on the group), where searched and on the recordings set aside;
+    a sub group with its own changes as a league of its own."""
+    in_kept = {u.key for u in kept}
+    steps = [(u.key, {}, False) for u in units]
+    total_steps = 3 * len(units)
+    if progress is not None:
+        progress(0, total_steps)
+    mine = dict(zip([u.key for u in units], make_runner(options)(steps)))
+    if progress is not None:
+        progress(len(units), total_steps)
+    theirs = dict(zip([u.key for u in units], make_runner(candidate)([(k, v, True) for k, v, _ in steps])))
+    if progress is not None:
+        progress(total_steps, total_steps)
+
+    def tried(values: dict, results: dict, group: list[Unit]) -> dict:
+        a, b = Result(), Result()
+        for u in group:
+            (b if u.key in in_kept else a).add(results[u.key])
+        has_b = any(u.key in in_kept for u in group)
+        return Tried(values, a.summary(), b.summary() if has_b else None, score(a),
+                     score(b) if has_b else None).__dict__
+
+    out = {}
+    for family, s in by_scope(units).items():
+        group = s["*"]
+        n_kept = sum(1 for u in group if u.key in in_kept)
+        values = changes(options, candidate, family)
+        whole = Result()
+        for u in group:
+            whole.add(theirs[u.key])
+        leagues = {}
+        for sub, sub_units in s.items():
+            if sub == "*":
+                continue
+            own = changes(options, candidate, sub)
+            k = sum(1 for u in sub_units if u.key in in_kept)
+            leagues[sub] = {"units": len(sub_units), "train_units": len(sub_units) - k, "test_units": k, "min_fills": MIN_FILLS,
+                            "own": bool(own), "current": tried({}, mine, sub_units), "best": tried(own, theirs, sub_units),
+                            "tried": [],
+                            "why": "the mega search kept changes of its own" if own else "no changes of its own kept: takes the group's"}
+        out[family] = {"units": len(group), "train_units": len(group) - n_kept, "test_units": n_kept, "min_fills": MIN_FILLS,
+                       "current": tried({}, mine, group), "best": tried(values, theirs, group), "tried": [],
+                       "leagues": leagues, "dropped_early": 0, "findings": findings(whole.trades), "best_all": whole.summary(),
+                       "trade_prints": sum(u.trades for u in group)}
     return out
 
 

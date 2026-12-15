@@ -122,6 +122,32 @@ describe('BacktestView', () => {
     expect(applied[2]).toEqual({ football: { rest_edge_cents: 2, fast_move_cents: null } }); // the group alone
   });
 
+  it('starts a mega search with the ticked settings by section, and shows its stages', async () => {
+    const fetchMock = serve();
+    const fixture = await render();
+    const el = fixture.nativeElement as HTMLElement;
+    (el.querySelector('.mega') as HTMLButtonElement).click();
+    await fixture.whenStable();
+    const post = JSON.parse(fetchMock.mock.calls.find(([, init]) => init?.method === 'POST')![1]!.body as string);
+    expect(post.mega.passes).toBe(2);
+    expect(post.mega.sections.flatMap((sec: { keys: string[] }) => sec.keys).sort()).toEqual(['fast_move_cents', 'rest_edge_cents']);
+    expect(post.mega.sections.every((sec: { name: string }) => typeof sec.name === 'string' && sec.name)).toBe(true);
+
+    const mega = { ...job, id: 'm1', params: { ...job.params, mega: { sections: post.mega.sections, passes: 2 } },
+      mega: { searched_units: 5, kept_units: 1, passes: 2, stages: [
+        { n: 1, name: 'Edge', pass: 1, keys: ['rest_edge_cents'], groups: { football: { before: 1, after: 3, fills: 20, tried: { rest_edge_cents: 2 },
+          kept: { football: { rest_edge_cents: 2 }, 'football.nfl': { rest_edge_cents: 3 } } } } },
+        { n: 2, name: 'All sections, near what it has', pass: null, keys: ['rest_edge_cents'], groups: { football: { before: 3, after: 3.1, fills: 20, tried: {}, kept: {} } } },
+      ] } } as Job;
+    vi.stubGlobal('fetch', vi.fn((url: string) => Promise.resolve({ ok: true, status: 200,
+      json: () => Promise.resolve(url.endsWith('/backtest') ? { ...overview, jobs: [mega] } : mega) })));
+    const shown = (await render()).nativeElement as HTMLElement;
+    const rows = [...shown.querySelectorAll('.family table.stages tbody tr')].map((r) => [...r.children].map((c) => c.textContent!.trim()));
+    expect(rows).toEqual([['1', '1', 'Edge', '1.00', '3.00', 'All Football: Edge ¢ 2; NFL: Edge ¢ 3'],
+      ['2', 'last', 'All sections, near what it has', '3.00', '3.10', 'nothing']]);
+    expect(shown.querySelector('.runs-table')!.textContent).toContain('Football (mega)');
+  });
+
   it('estimates the time left at the pace so far', () => {
     expect(estimateLeft(0, 1000, 100, 110)).toBe('working out the time left…');
     expect(estimateLeft(5, 1000, 100, 110)).toBe('working out the time left…'); // under 1% and 20 s: too soon
