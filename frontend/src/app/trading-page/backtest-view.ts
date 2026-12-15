@@ -1,4 +1,4 @@
-import { DatePipe, DecimalPipe } from '@angular/common';
+import { DatePipe, DecimalPipe, NgTemplateOutlet } from '@angular/common';
 import { Component, computed, effect, OnDestroy, OnInit, output, signal, untracked } from '@angular/core';
 import { SETTING_SECTIONS } from './settings-view';
 
@@ -41,7 +41,20 @@ interface LeagueResult extends Partial<ScopeResult> {
   group_test_score?: number;
 }
 
+/** A setting that made money on too few fills to suggest (backtest.rare_fills): a lead. */
+export interface RareResult {
+  values: Record<string, number | null>;
+  summary: Summary;
+  ran_on: number;
+  of: number;
+  trades?: { at: number; recording: string; market: string; action: string; price: number; quantity: number; hedged: number;
+    hedge_price: number | null; fee: number; net: number }[];
+}
+
 export interface FamilyResult extends ScopeResult {
+  rare?: RareResult[];
+  /** A mega search's robustness summary of its result (backtest.mega_checks). */
+  check?: Omit<CheckResult, 'values' | 'fill_model' | 'delays' | 'keys'> & { values?: Record<string, number | null> };
   leagues: Record<string, LeagueResult>;
   dropped_early?: number;
   findings: Finding[];
@@ -76,7 +89,7 @@ export interface Job {
   finished?: number;
   done: number;
   total: number | null;
-  params: { families: string[] | null; keys: string[] | null; count: number; fill_model: string; delays: Record<string, number>; workers?: number | null; check?: CheckAsk | null;
+  params: { families: string[] | null; keys: string[] | null; count: number; fill_model: string; delays: Record<string, number>; workers?: number | null; check?: CheckAsk | null; range?: 'wide' | 'normal' | 'fine';
     mega?: { sections: { name: string; keys: string[] }[]; passes: number } | null };
   /** A mega search's stage going: n of up to `of`, its section, its pass (none: the last ones). */
   stage?: { n: number; of: number; name: string; pass: number | null };
@@ -207,7 +220,7 @@ function storedWorkers(): number | null {
  */
 @Component({
   selector: 'app-backtest-view',
-  imports: [DatePipe, DecimalPipe],
+  imports: [DatePipe, DecimalPipe, NgTemplateOutlet],
   styleUrl: './sheet.css',
   template: `
     <div class="backtest">
@@ -255,6 +268,13 @@ function storedWorkers(): number | null {
             <label title="Leaves out games still being recorded, and Bitcoin markets that haven't closed yet: half-recorded ones would land among the newest, held back, and sway the pick">
               <input type="checkbox" [checked]="skipInProgress()" (change)="skipInProgress.set($any($event.target).checked)" /> Skip recordings still in progress
               @if (inProgress()) { <span class="muted small">({{ inProgress() }} now)</span> }
+            </label>
+            <label [title]="rangeHelp">Values tried
+              <select class="range" [value]="range()" (change)="range.set($any($event.target).value)">
+                <option value="wide">Wide: the far ends too</option>
+                <option value="normal">Normal</option>
+                <option value="fine">Fine tune: close to yours</option>
+              </select>
             </label>
             <label title="How a resting order is judged filled">Fills from
               <select [value]="fillModel()" (change)="fillModel.set($any($event.target).value)">
@@ -304,7 +324,7 @@ function storedWorkers(): number | null {
                       }
                     </td>
                     <td>{{ groupsOf(j) }}</td>
-                    <td>{{ j.params.check ? '–' : j.params.mega ? j.params.count + ' a stage' : j.params.count }}</td>
+                    <td>{{ j.params.check ? '–' : j.params.mega ? j.params.count + ' a stage' : j.params.count }}@if (!j.params.check && j.params.range && j.params.range !== 'normal') { <span class="muted small">· {{ j.params.range === 'wide' ? 'wide' : 'fine tune' }}</span> }</td>
                     <td>{{ j.params.workers ?? ov.max_workers }}</td>
                     <td>{{ took(j) }}</td>
                     <td [class.neg]="j.state === 'failed'" [title]="j.error ?? ''">{{ j.state === 'running' && j.total ? 'running, ' + (j.done / j.total * 100 | number: '1.0-0') + '%' : j.state === 'queued' ? 'queued, ' + queuePlace(j) : j.state }}@if (j.state === 'failed' && j.error) {<span class="muted small">: {{ j.error.length > 60 ? j.error.slice(0, 60) + '…' : j.error }}</span>}</td>
@@ -367,62 +387,7 @@ function storedWorkers(): number | null {
               @for (c of changed(cr.values); track c.key) { <span class="pill">{{ settingName(c.key) }} {{ shown(c.value) }}</span> }
               @empty { <span class="muted">Your settings as they were when the check started.</span> }
             </p>
-            <ul class="checks">
-              @for (c of cr.checks; track c.name) {
-                <li [class]="c.ok === true ? 'ok' : c.ok === false ? 'bad' : 'none'">
-                  <span class="mark" aria-hidden="true">{{ c.ok === true ? '✓' : c.ok === false ? '✗' : '–' }}</span>
-                  <strong>{{ c.name }}</strong> <span class="sr-only">{{ c.ok === true ? '(passed)' : c.ok === false ? '(failed)' : '(not judged)' }}</span>: {{ c.text }}
-                </li>
-              }
-            </ul>
-            <h4>Under harder conditions</h4>
-            <table class="sheet stress">
-              <thead><tr><th scope="col" class="name"></th><th scope="col">Net $</th><th scope="col">Fills</th><th scope="col">Left unhedged</th><th scope="col">Worst drawdown $</th><th scope="col">Score</th></tr></thead>
-              <tbody>
-                @for (s of cr.stress; track s.name) {
-                  <tr [class.best]="s.name === 'checked'">
-                    <th scope="row" class="name">{{ stressName(s.name) }}</th>
-                    <td [class]="tone(s.summary.net)">{{ s.summary.net | number: '1.2-2' }}</td><td>{{ s.summary.fills }}</td>
-                    <td>{{ s.summary.unhedged | number: '1.0-0' }}</td><td>{{ s.summary.max_drawdown | number: '1.2-2' }}</td><td>{{ s.summary.score | number: '1.2-2' }}</td>
-                  </tr>
-                }
-              </tbody>
-            </table>
-            @if (cr.steps.length) {
-              <h4>Each setting a step either side <span class="muted small">(the others as checked)</span></h4>
-              <table class="sheet steps">
-                <thead><tr><th scope="col" class="name">Setting</th><th scope="col">Checked at</th><th scope="col">A step below: net $ (fills)</th><th scope="col">A step above: net $ (fills)</th><th scope="col">Verdict</th></tr></thead>
-                <tbody>
-                  @for (st of cr.steps; track st.key) {
-                    <tr>
-                      <th scope="row" class="name">{{ settingName(st.key) }}</th>
-                      <td>{{ shown(st.value) }}</td>
-                      <td>@if (st.below; as b) { {{ shown(b.value) }}: <span [class]="tone(b.net)">{{ money(b.net) }}</span><span class="muted">&nbsp;({{ b.fills }})</span> } @else { <span class="muted">–</span> }</td>
-                      <td>@if (st.above; as a) { {{ shown(a.value) }}: <span [class]="tone(a.net)">{{ money(a.net) }}</span><span class="muted">&nbsp;({{ a.fills }})</span> } @else { <span class="muted">–</span> }</td>
-                      <td [class]="st.verdict === 'fragile' ? 'neg' : st.verdict === 'steady' ? 'pos' : ''" [title]="verdictHelp(st.verdict)">{{ st.verdict ?? '–' }}</td>
-                    </tr>
-                  }
-                </tbody>
-              </table>
-            }
-            <details class="more">
-              <summary>Market by market ({{ cr.markets.length }}), best first</summary>
-              <table class="sheet markets">
-                <thead><tr><th scope="col" class="name">Recording</th><th scope="col">Net $</th><th scope="col">Fills</th><th scope="col">Left unhedged</th>
-                  @if (changed(cr.values).length) { <th scope="col">Yours, net $</th> }
-                  <th scope="col" title="Whether the search that suggested these settings had this recording">Searched</th></tr></thead>
-                <tbody>
-                  @for (m of cr.markets; track m.key) {
-                    <tr>
-                      <th scope="row" class="name">{{ m.label }}</th>
-                      <td [class]="tone(m.net)">{{ m.net | number: '1.2-2' }}</td><td>{{ m.fills }}</td><td>{{ m.unhedged | number: '1.0-0' }}</td>
-                      @if (changed(cr.values).length) { <td [class]="tone(m.yours)">{{ m.yours == null ? '–' : (m.yours | number: '1.2-2') }}</td> }
-                      <td>{{ m.seen ? 'yes' : 'new' }}</td>
-                    </tr>
-                  }
-                </tbody>
-              </table>
-            </details>
+            <ng-container *ngTemplateOutlet="robustBody; context: { $implicit: cr }" />
           } @else if (sc.job.state === 'failed') {
             <p class="error">It failed: {{ sc.job.error }}</p>
           } @else {
@@ -553,6 +518,44 @@ function storedWorkers(): number | null {
               <button type="button" class="robust" [disabled]="busy()" (click)="startCheck({ family: r.family, sub: null, values: res.best.values, source: r.id })"
                       [title]="checkHelp">Robustness check of your settings</button>
             }
+            @if (res.rare?.length) {
+              <details class="rare" open>
+                <summary>Rare fills: {{ res.rare!.length }} settings made money on fewer than {{ res.min_fills }} fills</summary>
+                <p class="muted small">Too few fills to suggest (one lucky fill looks like a pattern), but each could be a lead for a strategy.
+                  Net where it ran: a setting dropped partway through the search ran on fewer recordings.</p>
+                <table class="sheet rare-list">
+                  <thead><tr><th scope="col">Settings</th><th scope="col">Fills</th><th scope="col">Net $</th><th scope="col">Left unhedged</th>
+                    <th scope="col">Ran on</th><th scope="col"></th></tr></thead>
+                  @for (x of res.rare!; track $index) {
+                    <tbody>
+                      <tr>
+                        <td class="values">@for (c of changed(x.values); track c.key) { <span class="pill">{{ settingName(c.key) }} {{ shown(c.value) }}</span> }</td>
+                        <td>{{ x.summary.fills }}</td><td [class]="tone(x.summary.net)">{{ x.summary.net | number: '1.2-2' }}</td>
+                        <td>{{ x.summary.unhedged | number: '1.0-0' }}</td><td>{{ x.ran_on }} of {{ x.of }}</td>
+                        <td><button type="button" class="apply-rare" (click)="applyGroup(r.family, x.values)"
+                                    [title]="'Puts these on ' + groupName(r.family) + ' on the settings tab, unsaved'">Apply to {{ groupName(r.family) }}</button></td>
+                      </tr>
+                      @if (x.trades?.length) {
+                        <tr class="fills-row"><td colspan="6">
+                          <table class="sheet fills">
+                            <thead><tr><th scope="col">When</th><th scope="col">Recording</th><th scope="col">Market</th><th scope="col">Polymarket</th>
+                              <th scope="col">Hedged on Kalshi</th><th scope="col">Fees $</th><th scope="col">Net $</th></tr></thead>
+                            <tbody>
+                              @for (t of x.trades; track $index) {
+                                <tr><td>{{ t.at * 1000 | date: 'MMM d, h:mm:ss a' }}</td><td>{{ t.recording }}</td><td>{{ t.market }}</td>
+                                  <td>{{ t.action }} {{ t.quantity }} at {{ t.price * 100 | number: '1.0-1' }}¢</td>
+                                  <td>{{ t.hedged }}@if (t.hedge_price != null) { at {{ t.hedge_price * 100 | number: '1.0-1' }}¢ }</td>
+                                  <td>{{ t.fee | number: '1.2-2' }}</td><td [class]="tone(t.net)">{{ t.net | number: '1.2-2' }}</td></tr>
+                              }
+                            </tbody>
+                          </table>
+                        </td></tr>
+                      }
+                    </tbody>
+                  }
+                </table>
+              </details>
+            }
             @if (r.mega; as mg) {
               <details class="mega-log" open>
                 <summary>Mega search, stage by stage</summary>
@@ -578,6 +581,14 @@ function storedWorkers(): number | null {
                     }
                   </tbody>
                 </table>
+              </details>
+            }
+            @if (res.check; as cr) {
+              <details class="mega-check" open>
+                <summary>Robustness of the result: {{ passedOf(cr) }}</summary>
+                <p class="muted small">The result on every recording: from the comparison's own runs, plus slower orders, harder fills and
+                  each setting it changed a step either side. "Recordings the search never saw" are the ones set aside.</p>
+                <ng-container *ngTemplateOutlet="robustBody; context: { $implicit: cr }" />
               </details>
             }
             <details class="more">
@@ -627,6 +638,64 @@ function storedWorkers(): number | null {
             }
           </section>
         }
+      <ng-template #robustBody let-cr>
+            <ul class="checks">
+              @for (c of cr.checks; track c.name) {
+                <li [class]="c.ok === true ? 'ok' : c.ok === false ? 'bad' : 'none'">
+                  <span class="mark" aria-hidden="true">{{ c.ok === true ? '✓' : c.ok === false ? '✗' : '–' }}</span>
+                  <strong>{{ c.name }}</strong> <span class="sr-only">{{ c.ok === true ? '(passed)' : c.ok === false ? '(failed)' : '(not judged)' }}</span>: {{ c.text }}
+                </li>
+              }
+            </ul>
+            <h4>Under harder conditions</h4>
+            <table class="sheet stress">
+              <thead><tr><th scope="col" class="name"></th><th scope="col">Net $</th><th scope="col">Fills</th><th scope="col">Left unhedged</th><th scope="col">Worst drawdown $</th><th scope="col">Score</th></tr></thead>
+              <tbody>
+                @for (s of cr.stress; track s.name) {
+                  <tr [class.best]="s.name === 'checked'">
+                    <th scope="row" class="name">{{ stressName(s.name) }}</th>
+                    <td [class]="tone(s.summary.net)">{{ s.summary.net | number: '1.2-2' }}</td><td>{{ s.summary.fills }}</td>
+                    <td>{{ s.summary.unhedged | number: '1.0-0' }}</td><td>{{ s.summary.max_drawdown | number: '1.2-2' }}</td><td>{{ s.summary.score | number: '1.2-2' }}</td>
+                  </tr>
+                }
+              </tbody>
+            </table>
+            @if (cr.steps.length) {
+              <h4>Each setting a step either side <span class="muted small">(the others as checked)</span></h4>
+              <table class="sheet steps">
+                <thead><tr><th scope="col" class="name">Setting</th><th scope="col">Checked at</th><th scope="col">A step below: net $ (fills)</th><th scope="col">A step above: net $ (fills)</th><th scope="col">Verdict</th></tr></thead>
+                <tbody>
+                  @for (st of cr.steps; track st.key) {
+                    <tr>
+                      <th scope="row" class="name">{{ settingName(st.key) }}</th>
+                      <td>{{ shown(st.value) }}</td>
+                      <td>@if (st.below; as b) { {{ shown(b.value) }}: <span [class]="tone(b.net)">{{ money(b.net) }}</span><span class="muted">&nbsp;({{ b.fills }})</span> } @else { <span class="muted">–</span> }</td>
+                      <td>@if (st.above; as a) { {{ shown(a.value) }}: <span [class]="tone(a.net)">{{ money(a.net) }}</span><span class="muted">&nbsp;({{ a.fills }})</span> } @else { <span class="muted">–</span> }</td>
+                      <td [class]="st.verdict === 'fragile' ? 'neg' : st.verdict === 'steady' ? 'pos' : ''" [title]="verdictHelp(st.verdict)">{{ st.verdict ?? '–' }}</td>
+                    </tr>
+                  }
+                </tbody>
+              </table>
+            }
+            <details class="more">
+              <summary>Market by market ({{ cr.markets.length }}), best first</summary>
+              <table class="sheet markets">
+                <thead><tr><th scope="col" class="name">Recording</th><th scope="col">Net $</th><th scope="col">Fills</th><th scope="col">Left unhedged</th>
+                  @if (cr.values == null || changed(cr.values).length) { <th scope="col">Yours, net $</th> }
+                  <th scope="col" title="Whether the search that suggested these settings had this recording">Searched</th></tr></thead>
+                <tbody>
+                  @for (m of cr.markets; track m.key) {
+                    <tr>
+                      <th scope="row" class="name">{{ m.label }}</th>
+                      <td [class]="tone(m.net)">{{ m.net | number: '1.2-2' }}</td><td>{{ m.fills }}</td><td>{{ m.unhedged | number: '1.0-0' }}</td>
+                      @if (cr.values == null || changed(cr.values).length) { <td [class]="tone(m.yours)">{{ m.yours == null ? '–' : (m.yours | number: '1.2-2') }}</td> }
+                      <td>{{ m.seen ? 'yes' : 'new' }}</td>
+                    </tr>
+                  }
+                </tbody>
+              </table>
+            </details>
+      </ng-template>
     </div>
   `,
   styles: `
@@ -683,6 +752,12 @@ function storedWorkers(): number | null {
     .league { margin: 0.2rem 0; }
     .apply { font-weight: 700; margin-right: 0.5rem; }
     .mega-box { display: inline-flex; gap: 0.4rem; align-items: center; }
+    .rare { margin: 0.4rem 0; }
+    .rare summary { cursor: pointer; font-weight: 600; }
+    table.sheet.rare-list, table.sheet.fills { width: auto; }
+    table.sheet.rare-list td.values, table.sheet.fills td { text-align: left; }
+    table.sheet.fills { margin: 0.1rem 0 0.4rem 1.2rem; }
+    .apply-rare { font-size: 0.8rem; white-space: nowrap; }
     .mega { font-weight: 700; }
     .passes { width: 3rem; }
     table.sheet.stages { width: auto; }
@@ -728,6 +803,11 @@ export class BacktestView implements OnInit, OnDestroy {
   /** Processes a search runs on (null: the most); kept in the browser. */
   protected readonly workers = signal<number | null>(storedWorkers());
   protected readonly fillModel = signal('trades');
+  /** The values a search tries: wide (the far ends too), normal, or fine (close to each group's settings now). */
+  protected readonly range = signal<'wide' | 'normal' | 'fine'>('normal');
+  protected readonly rangeHelp = 'Wide: each setting from far below to far above where it usually sits (edge 0.5 to 40¢, least rest 0 to 60 s, ...), '
+    + 'to find roughly where it works. Normal: the usual values. Fine tune: two steps either side of what each group has now, '
+    + 'in finer steps, to polish settings that already work. A good order: wide, apply, then fine tune.';
   protected readonly skipInProgress = signal(true);
   /** The description for the next search started. */
   protected readonly note = signal('');
@@ -916,6 +996,12 @@ export class BacktestView implements OnInit, OnDestroy {
     return this.start({ sections: this.megaSections(), passes: this.passes() });
   }
 
+  /** "4 of 7 checks passed". */
+  protected passedOf(cr: { checks: { ok: boolean | null }[] }): string {
+    const judged = cr.checks.filter((c) => c.ok !== null);
+    return `${judged.filter((c) => c.ok).length} of ${judged.length} checks passed`;
+  }
+
   /** What a mega stage kept, by scope: "All BTC: Edge ¢ 3; BTC 15 minute: Hold ¢ 2" (empty: nothing). */
   protected keptText(kept: Record<string, Record<string, number | null>>): string {
     return Object.entries(kept).map(([scope, values]) => {
@@ -932,7 +1018,7 @@ export class BacktestView implements OnInit, OnDestroy {
       const response = await fetch('/api/predictions/trading/backtest', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ families: [...this.families()], keys: [...this.searched()], count: this.count(), fill_model: this.fillModel(),
+        body: JSON.stringify({ families: [...this.families()], keys: [...this.searched()], count: this.count(), fill_model: this.fillModel(), range: this.range(),
           workers: this.workers() == null ? null : Math.min(this.workers()!, this.overview()?.max_workers ?? this.workers()!),
           skip_in_progress: this.skipInProgress(),
           note: this.note().trim(),

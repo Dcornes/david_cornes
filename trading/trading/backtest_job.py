@@ -523,20 +523,21 @@ def run(path: Path, body: dict, loaded: "Loaded | None") -> tuple[bool, "Loaded 
         extra: dict = {}
         if mega:
             def stage(info: dict) -> None:
-                body.update(stage=info | {"of": len(mega["sections"]) * int(mega.get("passes") or backtest.MEGA_PASSES) + 2},
+                body.update(stage=info | {"of": len(mega["sections"]) * int(mega.get("passes") or backtest.MEGA_PASSES) + 3},
                             done=0, total=None, running_at=time.time())  # each stage counts, and times, its own
                 write(path, body)
 
             results, log = backtest.mega(
                 units, options, mega["sections"], count, quantity, fill_model, delays, progress,
                 lambda o: (lambda steps: runner(steps, (o, quantity, fill_model, delays))),
-                int(mega.get("passes") or backtest.MEGA_PASSES), stage)
+                int(mega.get("passes") or backtest.MEGA_PASSES), stage, params.get("range") or "normal")
             extra = {"mega": log}
         elif check:
             results = {"check": backtest.robustness(units, options, check.get("values") or {}, quantity, keys, fill_model, delays,
                                                     progress, runner, seen_by(check.get("source")))}
         else:
-            results = backtest.search(units, options, keys, count, quantity, fill_model, delays, progress, runner)
+            spaces = backtest.spaces_for(params.get("range") or "normal", options, {u.family for u in units}, keys)
+            results = backtest.search(units, options, keys, count, quantity, fill_model, delays, progress, runner, spaces)
         write(path, body | {"state": "done", "finished": time.time(), "results": results, "keys": keys,
                             "delays": dataclasses.asdict(delays)} | extra)
         return True, loaded

@@ -86,7 +86,14 @@ def test_the_search_holds_back_the_newest_and_keeps_the_current_settings_on_a_ti
     football = found["football"]
     assert football["units"] == 5 and football["current"]["values"] == {}
     assert football["best"]["values"] == {}  # 1 fill a unit: too few for any suggestion (MIN_FILLS), so the current settings
-    assert seen[0] == (0, 40) and seen[-1] == (40, 40)  # each unit under 7 settings, then the best again for its fills
+    assert seen[0] == (0, 40) and (40, 40) in seen  # each unit under 7 settings, then the best again for its fills
+    assert seen[-1] == (55, 55)  # then the 3 best that made money on too few fills to suggest, again for theirs: 15
+    rare = football["rare"]  # those: a lead, not a suggestion, best net first; each fill listed for the best 3
+    assert [r["values"] for r in rare] == [{"rest_edge_cents": 8}, {"rest_edge_cents": 4}, {"rest_edge_cents": 2}, {"rest_edge_cents": 1.5}]
+    assert all(0 < r["summary"]["fills"] < backtest.MIN_FILLS and r["summary"]["net"] > 0 and r["ran_on"] == 5 for r in rare)
+    assert [len(r.get("trades", [])) for r in rare] == [5, 5, 5, 0]
+    assert rare[0]["trades"][0] | {"at": 0} == {"at": 0, "recording": "Miami game", "market": "Miami", "action": "buy", "price": 0.5,
+                                               "quantity": 3.0, "hedged": 3.0, "hedge_price": 0.6, "fee": 0.0504, "net": 0.2496}
     assert football["leagues"] == {}  # one league, all the group's: the group's search is the league's
 
 
@@ -146,7 +153,8 @@ def test_the_search_drops_the_worse_half_of_the_settings_as_it_goes() -> None:
     seen = []
     found = backtest.search(units, OPTIONS, ["rest_edge_cents", "worst_hedge_cents"], 20, 3, "trades", Delays(0, 0, 0),
                             progress=lambda d, t: seen.append((d, t)))
-    assert seen[0] == (0, 260) and seen[-1] == (260, 260)  # 21×5 + 11×5 + 8×10, then the best again: 20; all 21 everywhere: 440
+    assert seen[0] == (0, 260) and (260, 260) in seen  # 21×5 + 11×5 + 8×10, then the best again: 20; all 21 everywhere: 440
+    assert seen[-1][0] == seen[-1][1]  # then the rare ones again for their fills
     football = found["football"]
     assert football["dropped_early"] == 13 and football["current"]["values"] == {}  # the current settings always run in full
     assert len(football["tried"]) == 8
@@ -429,11 +437,12 @@ def test_a_mega_search_keeps_a_sections_change_only_if_it_beats_what_it_has_and_
     units = [replace(unit([(0, K, P), trade(1, 0.50, 5, "sell")]), key=str(i), start=T0 + i) for i in range(10)]
     searched, kept = backtest.set_aside(units)
     assert [u.key for u in kept] == ["8", "9"] and len(searched) == 8  # the newest 15%, kept out of every stage
-    asked = []
+    asked, given = [], []
 
     def search(units_, options, keys, count, quantity, fill_model, delays, progress, runner, spaces=None):
         edge = backtest.own_value(options, "football", "rest_edge_cents")
         asked.append((tuple(keys), edge, spaces))
+        given.append([u.key for u in units_])
         tried = lambda values, test: {"values": values, "train": {"fills": 20}, "train_score": test, "test_score": test}
         if keys == ["rest_edge_cents"] and edge != 3:
             best = tried({"rest_edge_cents": 3}, 5.0)  # well ahead of 1: kept
@@ -452,12 +461,26 @@ def test_a_mega_search_keeps_a_sections_change_only_if_it_beats_what_it_has_and_
                                               (("worst_hedge_cents",), 3), (("rest_edge_cents", "worst_hedge_cents"), 3)]
     assert asked[-1][2] == {"football": {"rest_edge_cents": [2, 3, 4], "worst_hedge_cents": [1, 2, 3]}}
     assert [s["name"] for s in stages] == ["Edge", "Hedge", "Edge", "Hedge", "All sections, near what it has",
-                                           "Your settings against the result, on the recordings set aside"]
+                                           "Your settings against the result, on the recordings set aside",
+                                           "Robustness: slower orders, harder fills, each changed setting a step either side"]
     assert [e["groups"]["football"]["kept"] for e in log["stages"]] == [{"football": {"rest_edge_cents": 3}}, {}, {}, {}, {}]
     assert log["kept_units"] == 2 and log["searched_units"] == 8
+    # every stage on the very same recordings, in the same order (so the same ones held back): nothing new mid-run
+    assert all(g == [str(i) for i in range(8)] for g in given) and len(given) == 5
     football = found["football"]
     assert football["best"]["values"] == {"rest_edge_cents": 3} and football["current"]["values"] == {}
     assert football["test_units"] == 2 and football["best"]["test"] is not None  # judged on the recordings set aside
+    # a robustness summary of the result, from those runs plus slower orders, harder fills and its change a step either side
+    check = football["check"]
+    assert [x["name"] for x in check["stress"]] == ["yours", "checked", "slow_2", "slow_3", "through"]
+    assert [(x["key"], x["value"], x["below"]["value"], x["above"]["value"]) for x in check["steps"]] == [("rest_edge_cents", 3, 2, 4)]
+    assert check["unseen"]["units"] == 2  # the recordings set aside: no stage saw them
+    assert check["summary"]["fills"] == football["best"]["train"]["fills"] + football["best"]["test"]["fills"]  # every recording
+    names = {c["name"]: c for c in check["checks"]}
+    assert {"Fills", "Recordings the search never saw", "Settled"} <= set(names)
+    assert names["Settled"]["ok"] is True and "Pass 2 changed nothing" in names["Settled"]["text"]
+    assert backtest.settled([{"name": "Edge", "pass": 1, "groups": {"football": {"kept": {"football": {"rest_edge_cents": 3}}}}}],
+                            "football")["ok"] is False  # still moving on its last pass
 
 
 def test_a_groups_mega_change_clears_its_sub_groups_own_for_the_same_setting() -> None:
@@ -495,4 +518,21 @@ def test_a_mega_search_runs_as_a_job_on_the_workers_and_keeps_its_stages(tmp_pat
     assert ok, done.get("error")
     assert [s["name"] for s in done["mega"]["stages"]] == ["Edge", "Hedge", "All sections, near what it has"]
     assert done["results"]["football"]["current"]["values"] == {} and done["results"]["football"]["test_units"] == 1
-    assert done["stage"]["name"].startswith("Your settings against the result")
+    assert done["stage"]["name"].startswith("Robustness")
+    assert "checks" in done["results"]["football"]["check"]
+
+
+def test_a_search_can_try_wide_values_or_fine_tune_near_each_groups_own() -> None:
+    options = replace(OPTIONS, rest_edge_cents=3, group_options={"btc": {"rest_edge_cents": 8}})
+    assert backtest.spaces_for("normal", options, ["football"], ["rest_edge_cents"]) is None  # SPACE's
+    wide = backtest.spaces_for("wide", options, ["football"], ["rest_edge_cents"])["football"]["rest_edge_cents"]
+    assert wide[-1] == 40 and wide[0] == 0.5
+    fine = backtest.spaces_for("fine", options, ["football", "btc"], ["rest_edge_cents"])
+    assert fine == {"football": {"rest_edge_cents": [1.5, 2, 3, 4, 5]}, "btc": {"rest_edge_cents": [5, 6, 8, 10, 12]}}  # 2 steps of every value
+    for key, values in backtest.SPACE_WIDE.items():  # each a value the settings tab would take
+        for value in values:
+            auto_trader.check_options(False, 0, None, **{key: value})
+    units = [replace(unit([(0, K, P), trade(1, 0.50, 5, "sell")]), key=str(i), start=T0 + i) for i in range(3)]
+    found = backtest.search(units, OPTIONS, ["rest_edge_cents"], 20, 3, "trades", Delays(0, 0, 0),
+                            spaces={"football": {"rest_edge_cents": [25, 30]}})
+    assert {t["values"].get("rest_edge_cents") for t in found["football"]["tried"]} == {None, 25, 30}  # yours, then only those

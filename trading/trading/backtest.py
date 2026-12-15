@@ -653,7 +653,7 @@ def run(units: list[Unit], options: auto_trader.Options, quantity: float, fill_m
 
 # What the search tries, by setting: each a list of values (None: off).
 SPACE: dict[str, list] = {
-    "rest_edge_cents": [1, 1.5, 2, 3, 4, 5, 6, 8],
+    "rest_edge_cents": [1, 1.5, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20],  # fills seen live at 10-12¢
     "worst_hedge_cents": [0, 1, 2, 3, 5],
     "rest_hold_cents": [None, 1, 2, 3],
     "min_rest_ms": [250, 500, 1000, 2000, 5000],
@@ -674,6 +674,50 @@ SPACE: dict[str, list] = {
     "fill_cooldown_seconds": [None, 5, 15, 30, 60],
     "market_loss_limit": [None, 1, 3, 10],
 }
+
+
+# A wide search's values: the far ends too, to find roughly where a setting works (each within what the
+# settings tab accepts: auto_trader.check_options). Then a normal or fine-tuning search to narrow it down.
+SPACE_WIDE: dict[str, list] = {
+    "rest_edge_cents": [0.5, 1, 2, 3, 5, 8, 12, 15, 20, 25, 30, 40],
+    "worst_hedge_cents": [0, 1, 2, 3, 5, 8, 12, 20],
+    "rest_hold_cents": [None, 1, 2, 3, 5, 8, 12],
+    "min_rest_ms": [0, 100, 250, 500, 1000, 2000, 5000, 10000, 30000, 60000],
+    "fast_move_cents": [None, 1, 2, 3, 5, 8, 12, 20, 30],
+    "fast_seconds": [0.5, 1, 2, 3, 5, 7, 10],
+    "fast_pause_seconds": [0, 5, 15, 30, 60, 120, 300, 600],
+    "rest_min_depth": [None, 0.5, 1, 2, 5, 10, 20, 50],
+    "min_bid_cents": [None, 1, 3, 5, 10, 15, 20, 30],
+    "max_ask_cents": [None, 70, 80, 85, 90, 95, 97, 99],
+    "inplay_edge_cents": [None, 1, 2, 3, 5, 8, 12, 20],
+    "inplay_quantity": [None, 0, 1, 2, 3, 5],
+    "edge_per_move": [None, 0.1, 0.25, 0.5, 1, 2, 3],
+    "edge_per_spread": [None, 0.1, 0.25, 0.5, 1, 2, 3],
+    "late_edge_cents": [None, 1, 2, 4, 8, 15],
+    "late_seconds": [30, 60, 120, 300, 600, 1200, 1800],
+    "depth_share": [None, 0.05, 0.1, 0.25, 0.5, 0.75, 1],
+    "max_imbalance": [None, 1.5, 2, 3, 5, 10, 20, 50],
+    "fill_cooldown_seconds": [None, 1, 5, 15, 30, 60, 120, 300],
+    "market_loss_limit": [None, 0.5, 1, 3, 10, 25, 50],
+}
+# Every value either list has, in order (off first): a fine-tuning search's steps
+SPACE_ALL: dict[str, list] = {
+    key: ([None] if None in SPACE[key] + SPACE_WIDE[key] else [])
+    + sorted({v for v in SPACE[key] + SPACE_WIDE[key] if v is not None})
+    for key in SPACE
+}
+# The value lists a search can use: normal (SPACE), wide (SPACE_WIDE), or fine (near each group's own, SPACE_ALL)
+RANGES = ("normal", "wide", "fine")
+FINE_STEPS = 2
+
+
+def spaces_for(range_: str, options: auto_trader.Options, families, keys: list[str]) -> dict[str, dict] | None:
+    """Each group's values to try (search's spaces) for a range; None: SPACE's."""
+    if range_ == "wide":
+        return {family: {k: SPACE_WIDE[k] for k in keys} for family in families}
+    if range_ == "fine":
+        return {family: near(options, family, keys, FINE_STEPS, SPACE_ALL) for family in families}
+    return None
 
 
 def with_values(options: auto_trader.Options, values: dict) -> auto_trader.Options:
@@ -739,6 +783,8 @@ HALVING_STAGES = 3
 MIN_HALVING_UNITS = 6  # a group with fewer training units runs every setting on all of them
 MIN_SURVIVORS = 8  # never fewer left than this (pick's finalists come from them)
 MIN_FILLS = 10  # settings are suggested only with this many fills where searched: trading (almost) nothing scores 0, not a finding
+RARE_SHOWN = 5  # settings that made money on fewer fills than that, shown anyway (rare_fills): a lead, not a suggestion
+RARE_TRADES = 3  # of those, the best this many run again for their fills, each listed
 
 
 def findings(trades: list[Fill], buckets: int = 4) -> list[dict]:
@@ -906,6 +952,7 @@ def search(units: list[Unit], options: auto_trader.Options, keys: list[str], cou
                 ranked = rank_so_far(results, seen[family], alive[family], share)
                 dropped[family] += len(alive[family]) - keep
                 alive[family] = ranked[:keep]
+    every_try = tries  # all the settings tried, the dropped ones too (rare_fills)
     tries = {family: alive[family] for family in scopes}  # what ran on every unit
     out = {}
     bests = {}
@@ -939,7 +986,48 @@ def search(units: list[Unit], options: auto_trader.Options, keys: list[str], cou
     for family, s in scopes.items():
         whole = found[family]
         out[family] |= {"findings": findings(whole.trades), "best_all": whole.summary(), "trade_prints": sum(u.trades for u in s["*"])}
+    rare = {family: rare_fills(s["*"], every_try[family], results) for family, s in scopes.items()}
+    again = [(u.key, r["values"], True) for family in scopes for r in rare[family][:RARE_TRADES] for u in r.pop("units")]
+    for family in scopes:
+        for r in rare[family][RARE_TRADES:]:
+            r.pop("units")
+    by_key = {u.key: u for u in units}
+    listed: dict[tuple, list] = defaultdict(list)
+    if again and progress is not None:
+        progress(done, done + len(again))
+    for n, ((key, values, _), result) in enumerate(zip(again, runner(again))):
+        listed[frozen(values)] += [fill_row(f, by_key[key]) for f in result.trades]
+        if progress is not None:
+            progress(done + n + 1, done + len(again))
+    for family in scopes:
+        for r in rare[family][:RARE_TRADES]:
+            r["trades"] = sorted(listed[frozen(r["values"])], key=lambda t: t["at"])
+        out[family]["rare"] = rare[family]
     return out
+
+
+def rare_fills(units: list[Unit], tries: list[dict], results: dict) -> list[dict]:
+    """Settings that made money on too few fills to suggest (1 to MIN_FILLS - 1), on every recording each
+    ran on (one dropped partway ran on fewer): a lead for a strategy, not a finding. Best net first."""
+    found = []
+    for values in tries[1:]:  # not yours
+        ran = [u for u in units if (u.key, frozen(values)) in results]
+        whole = Result()
+        for u in ran:
+            whole.add(results[(u.key, frozen(values))])
+        fills = whole.summary()["fills"]
+        if 1 <= fills < MIN_FILLS and whole.net > 0:
+            found.append({"values": values, "summary": whole.summary(), "ran_on": len(ran), "of": len(units), "units": ran})
+    found.sort(key=lambda r: (-r["summary"]["net"], r["summary"]["fills"]))
+    return found[:RARE_SHOWN]
+
+
+def fill_row(f: Fill, unit: Unit) -> dict:
+    """A fill as listed: when, which market, what was done, and what it made."""
+    market = unit.markets.get(f.symbol) or next((m for m in unit.markets.values() if m.symbol == f.symbol), None)
+    return {"at": f.at, "recording": unit.label, "market": (market.title or market.symbol) if market else f.symbol, "action": f.action,
+            "price": round(f.price, 4), "quantity": f.quantity, "hedged": f.hedged,
+            "hedge_price": None if f.hedge_price is None else round(f.hedge_price, 4), "fee": round(f.fee, 4), "net": round(f.pnl, 4)}
 
 
 # --- a mega search: section by section, each stage starting from the last's ---
@@ -988,11 +1076,12 @@ def own_value(options: auto_trader.Options, scope: str, key: str):
     return found[key] if key in found else getattr(options, key)
 
 
-def near(options: auto_trader.Options, family: str, keys: list[str], steps: int = 1) -> dict:
-    """Each setting's values within `steps` of the group's own (mega's last stage), from SPACE."""
+def near(options: auto_trader.Options, family: str, keys: list[str], steps: int = 1, space: dict | None = None) -> dict:
+    """Each setting's values within `steps` of the group's own (mega's last stage; a fine-tuning search),
+    from `space` (else SPACE)."""
     out = {}
     for key in keys:
-        values = SPACE[key]
+        values = (space or SPACE)[key]
         have = own_value(options, family, key)
         if have in values:
             i = values.index(have)
@@ -1015,7 +1104,7 @@ def changes(before: auto_trader.Options, after: auto_trader.Options, scope: str)
 
 def mega(units: list[Unit], options: auto_trader.Options, sections: list[dict], count: int, quantity: int,
          fill_model: str = "trades", delays: Delays | None = None, progress=None, make_runner=None,
-         passes: int = MEGA_PASSES, stage=None) -> tuple[dict, dict]:
+         passes: int = MEGA_PASSES, stage=None, range_: str = "normal") -> tuple[dict, dict]:
     """A search section by section, each starting from what the last kept, then all of them together near
     what it has, all on the recordings left after each group's newest are set aside (set_aside), which
     judge it once, at the end. Your settings are never changed: it keeps its own copy (the candidate).
@@ -1025,7 +1114,8 @@ def mega(units: list[Unit], options: auto_trader.Options, sections: list[dict], 
     own suggestion, the same way. A pass is every section; passes stop early once one keeps nothing.
 
     make_runner(options): a search's runner for those settings (default: local). stage(info): told each
-    stage as it starts, {n, name, pass}. Returns (results like search's, by group, for the cards: your
+    stage as it starts, {n, name, pass}. range_: the stages' values (spaces_for); the last stage's are
+    always every value a step either side (SPACE_ALL). Returns (results like search's, by group, for the cards: your
     settings against the candidate, "held back" being the recordings set aside; the stages, as a log)."""
     delays = delays or Delays()
     make_runner = make_runner or (lambda o: local_runner(units, o, quantity, fill_model, delays))
@@ -1068,15 +1158,20 @@ def mega(units: list[Unit], options: auto_trader.Options, sections: list[dict], 
         any_kept = False
         for _, name, keys in [x for x in plan if x[0] == p]:
             if keys:
-                any_kept = one(name, keys, p + 1) or any_kept
+                any_kept = one(name, keys, p + 1, spaces_for(range_, candidate, scopes, keys)) or any_kept
         if not any_kept:
             break
     if every:
-        one("All sections, near what it has", every, None, {family: near(candidate, family, every) for family in scopes})
+        one("All sections, near what it has", every, None, {family: near(candidate, family, every, 1, SPACE_ALL) for family in scopes})
     if stage is not None:
         stage({"n": n + 1, "name": "Your settings against the result, on the recordings set aside", "pass": None})
-    return compare(units, searched, kept, options, candidate, quantity, fill_model, delays, progress, make_runner), {
-        "stages": log, "searched_units": len(searched), "kept_units": len(kept), "passes": passes}
+    out, mine, theirs = compare(units, searched, kept, options, candidate, quantity, fill_model, delays, progress, make_runner)
+    if stage is not None:
+        stage({"n": n + 2, "name": "Robustness: slower orders, harder fills, each changed setting a step either side", "pass": None})
+    checks = mega_checks(units, kept, options, candidate, mine, theirs, log, fill_model, progress, make_runner)
+    for family, check in checks.items():
+        out[family]["check"] = check
+    return out, {"stages": log, "searched_units": len(searched), "kept_units": len(kept), "passes": passes, "range": range_}
 
 
 def compare(units: list[Unit], searched: list[Unit], kept: list[Unit], options: auto_trader.Options,
@@ -1126,7 +1221,97 @@ def compare(units: list[Unit], searched: list[Unit], kept: list[Unit], options: 
                        "current": tried({}, mine, group), "best": tried(values, theirs, group), "tried": [],
                        "leagues": leagues, "dropped_early": 0, "findings": findings(whole.trades), "best_all": whole.summary(),
                        "trade_prints": sum(u.trades for u in group)}
+    return out, mine, theirs
+
+
+def mega_checks(units: list[Unit], kept: list[Unit], options: auto_trader.Options, candidate: auto_trader.Options,
+                mine: dict, theirs: dict, log: list[dict], fill_model: str, progress, make_runner) -> dict:
+    """A robustness check of mega's result per group, shaped like robustness's, without another search: your
+    settings and the result come from compare's runs; added only the result with orders SLOWER and fills a cent
+    past the price, and each setting it changed (on the group or a sub group) a step either side, put on every
+    unit of the group. The recordings set aside are the ones no stage saw; and a check that its stages settled."""
+    scopes = by_scope(units)
+    seen = {u.key for u in units} - {u.key for u in kept}
+    plan: dict[str, dict] = {}
+    steps: list[tuple] = []
+    for family, s in scopes.items():
+        group = s["*"]
+        changed = sorted(set(changes(options, candidate, family))
+                         | {k for sub in s if sub != "*" for k in changes(options, candidate, sub)})
+        variants: list[tuple[str, dict, dict | None]] = [(f"slow_{x}", {}, {"slow": x}) for x in SLOWER]
+        if fill_model != "through":
+            variants.append(("through", {}, {"fill_model": "through"}))
+        beside: dict[str, list] = {}
+        for key in changed:
+            beside[key] = steps_beside(key, own_value(candidate, family, key))
+            variants += [(f"{key}:{side}", {key: value}, None) for side, value in beside[key]]
+        plan[family] = {"variants": variants, "beside": beside, "changed": changed}
+        steps += [(family, name, (u.key, v, False, how) if how else (u.key, v, False)) for name, v, how in variants for u in group]
+    if progress is not None:
+        progress(0, len(steps))
+    per: dict[tuple[str, str], dict[str, Result]] = defaultdict(dict)
+    for done, ((family, name, step), result) in enumerate(zip(steps, make_runner(candidate)([x[2] for x in steps])), start=1):
+        per[(family, name)][step[0]] = result
+        if progress is not None:
+            progress(done, len(steps))
+
+    def whole(results: dict, among: list[Unit]) -> Result:
+        found = Result()
+        for u in among:
+            found.add(results[u.key])
+        return found
+
+    def brief(result: Result) -> dict:
+        return result.summary() | {"score": score(result)}
+
+    out = {}
+    for family, s in scopes.items():
+        group = s["*"]
+        checked = whole(theirs, group)
+        names = [n for n, _, _ in plan[family]["variants"] if ":" not in n]
+        stress = [{"name": "yours", "summary": brief(whole(mine, group))}, {"name": "checked", "summary": brief(checked)}] + \
+                 [{"name": n, "summary": brief(whole(per[(family, n)], group))} for n in names]
+        markets = sorted(({"key": u.key, "label": u.label, "sub": u.sub, "start": u.start, "seen": u.key in seen,
+                           "net": round(theirs[u.key].net, 4), "fills": theirs[u.key].fills, "unhedged": round(theirs[u.key].unhedged, 2),
+                           "yours": round(mine[u.key].net, 4)} for u in group), key=lambda m: -m["net"])
+        steps_out = []
+        for key in plan[family]["changed"]:
+            found = {}
+            for side, value in plan[family]["beside"][key]:
+                r = whole(per[(family, f"{key}:{side}")], group)
+                found[side] = {"value": value, "net": round(r.net, 4), "fills": r.fills, "score": score(r)}
+            nets = [x["net"] for x in found.values()]
+            if checked.net <= 1e-9 or not nets:
+                verdict = None
+            elif any(x < -1e-9 for x in nets):
+                verdict = "fragile"
+            elif all(x >= STEADY_SHARE * checked.net for x in nets):
+                verdict = "steady"
+            else:
+                verdict = "sensitive"
+            steps_out.append({"key": key, "value": own_value(candidate, family, key), "below": found.get("below"),
+                              "above": found.get("above"), "verdict": verdict})
+        unseen = [u for u in group if u.key not in seen]
+        checks = robust_checks(checked, markets, markets[0]["net"] if markets else 0.0, {x["name"]: x["summary"] for x in stress},
+                               steps_out, brief(whole(theirs, unseen)) if unseen else None, len(unseen), True)
+        checks.append(settled(log, family))
+        out[family] = {"units": len(group), "summary": brief(checked), "stress": stress, "markets": markets, "steps": steps_out,
+                       "checks": checks, "unseen": {"units": len(unseen), "summary": brief(whole(theirs, unseen)) if unseen else None,
+                                                    "yours": brief(whole(mine, unseen)) if unseen else None}}
     return out
+
+
+def settled(log: list[dict], family: str) -> dict:
+    """Did mega's sections settle for a group: its last pass through them kept nothing?"""
+    passes = [e for e in log if e["pass"] is not None and family in e["groups"]]
+    if not passes:
+        return {"name": "Settled", "ok": None, "text": "No sections were searched."}
+    last = max(e["pass"] for e in passes)
+    moved = [e["name"] for e in passes if e["pass"] == last and e["groups"][family]["kept"]]
+    if not moved:
+        return {"name": "Settled", "ok": True, "text": f"Pass {last} changed nothing: each section settled where it was."}
+    return {"name": "Settled", "ok": False,
+            "text": f"Pass {last}, the last, still changed {', '.join(moved)}: another pass might move it further, so there may be no clear best."}
 
 
 # --- a robustness check: one set of settings, tried harder ---

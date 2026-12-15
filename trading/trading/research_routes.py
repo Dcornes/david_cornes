@@ -451,6 +451,7 @@ class BacktestRequest(BaseModel):
     check: dict | None = None
     # a mega search instead: {sections: [{name, keys}], passes}: section by section, each from the last's (backtest.mega)
     mega: dict | None = None
+    range: str = "normal"  # the values tried: normal, wide (the far ends too) or fine (close to the current settings) (backtest.RANGES)
 
 
 @router.get("/trading/backtest")
@@ -464,7 +465,7 @@ async def backtests() -> dict:
         raise HTTPException(503, f"Couldn't read the recordings ({describe(error)})") from error
     if await asyncio.to_thread(backtest_job.queued):
         keep_pumping()  # after a restart, the queue's waiting with nothing to start it
-    return {"recordings": found, "space": backtest.SPACE, "fill_models": backtest.FILL_MODELS,
+    return {"recordings": found, "space": backtest.SPACE, "space_wide": backtest.SPACE_WIDE, "fill_models": backtest.FILL_MODELS,
             "delays": vars(backtest.Delays()), "measured_delays": backtest.Delays.medians(), "min_league_units": backtest.MIN_LEAGUE_UNITS,
             "max_workers": backtest_job.workers(), "total_workers": await asyncio.to_thread(backtest_job.total_workers),
             "families": [auto_trader.BTC_FAMILY if g in auto_trader.BTC_GROUP_IDS else g for g in auto_trader.INSTRUMENT_GROUPS
@@ -476,6 +477,8 @@ async def backtests() -> dict:
 async def start_backtest(request: BacktestRequest) -> dict:
     """Start a search (a process of its own, at low priority) with the settings as they are now; or, with
     check, a robustness check of one set of settings (backtest.robustness)."""
+    if request.range not in backtest.RANGES:
+        raise HTTPException(422, f"the range must be one of {', '.join(backtest.RANGES)}")
     if request.fill_model not in backtest.FILL_MODELS:
         raise HTTPException(422, f"the fill model must be one of {', '.join(backtest.FILL_MODELS)}")
     delays = request.delays or vars(backtest.Delays())

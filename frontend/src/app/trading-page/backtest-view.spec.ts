@@ -79,7 +79,7 @@ describe('BacktestView', () => {
     await fixture.whenStable();
     const post = fetchMock.mock.calls.find(([, init]) => init?.method === 'POST')!;
     expect(JSON.parse(post[1]!.body as string)).toEqual({ families: ['football', 'btc'], keys: ['rest_edge_cents', 'fast_move_cents'], count: 60,
-      fill_model: 'trades', delays: { place: 0.15, cancel: 0.11, hedge: 0.3 }, workers: null, skip_in_progress: true, note: '' }); // null: the most
+      fill_model: 'trades', range: 'normal', delays: { place: 0.15, cancel: 0.11, hedge: 0.3 }, workers: null, skip_in_progress: true, note: '' }); // null: the most
   });
 
   it('runs a search on the workers picked, and remembers them', async () => {
@@ -130,10 +130,19 @@ describe('BacktestView', () => {
     await fixture.whenStable();
     const post = JSON.parse(fetchMock.mock.calls.find(([, init]) => init?.method === 'POST')![1]!.body as string);
     expect(post.mega.passes).toBe(2);
+    expect(post.range).toBe('normal');
     expect(post.mega.sections.flatMap((sec: { keys: string[] }) => sec.keys).sort()).toEqual(['fast_move_cents', 'rest_edge_cents']);
     expect(post.mega.sections.every((sec: { name: string }) => typeof sec.name === 'string' && sec.name)).toBe(true);
 
-    const mega = { ...job, id: 'm1', params: { ...job.params, mega: { sections: post.mega.sections, passes: 2 } },
+    const check = { units: 6, summary: { ...summary(1.5), score: 1.4 },
+      stress: [{ name: 'yours', summary: { ...summary(0.5), score: 0.4 } }, { name: 'checked', summary: { ...summary(1.5), score: 1.4 } },
+        { name: 'slow_2', summary: { ...summary(-0.2), score: -0.3 } }],
+      markets: [{ key: 'u1', label: 'Bills at Packers', sub: 'football.nfl', start: 0, seen: false, net: 1.5, fills: 4, unhedged: 0, yours: 0.5 }],
+      steps: [{ key: 'rest_edge_cents', value: 2, below: { value: 1.5, net: 1, fills: 5, score: 1 }, above: { value: 3, net: 1.2, fills: 3, score: 1.2 }, verdict: 'steady' }],
+      checks: [{ name: 'Fills', ok: false, text: '4 fills' }, { name: 'Orders 2x slower', ok: false, text: '-$0.20' },
+        { name: 'Settled', ok: true, text: 'Pass 2 changed nothing' }],
+      unseen: { units: 1, summary: null, yours: null } };
+    const mega = { ...job, id: 'm1', results: { football: { ...football, check } }, params: { ...job.params, mega: { sections: post.mega.sections, passes: 2 } },
       mega: { searched_units: 5, kept_units: 1, passes: 2, stages: [
         { n: 1, name: 'Edge', pass: 1, keys: ['rest_edge_cents'], groups: { football: { before: 1, after: 3, fills: 20, tried: { rest_edge_cents: 2 },
           kept: { football: { rest_edge_cents: 2 }, 'football.nfl': { rest_edge_cents: 3 } } } } },
@@ -146,6 +155,33 @@ describe('BacktestView', () => {
     expect(rows).toEqual([['1', '1', 'Edge', '1.00', '3.00', 'All Football: Edge ¢ 2; NFL: Edge ¢ 3'],
       ['2', 'last', 'All sections, near what it has', '3.00', '3.10', 'nothing']]);
     expect(shown.querySelector('.runs-table')!.textContent).toContain('Football (mega)');
+    const robust = shown.querySelector('.family .mega-check')!;
+    expect(robust.querySelector('summary')!.textContent).toContain('1 of 3 checks passed');
+    expect([...robust.querySelectorAll('.checks li strong')].map((x) => x.textContent)).toEqual(['Fills', 'Orders 2x slower', 'Settled']);
+    expect(robust.querySelector('.steps td:last-child')!.textContent!.trim()).toBe('steady');
+  });
+
+  it('lists the settings that made money on too few fills to suggest, with their fills, and applies one', async () => {
+    const rare = { ...football, rare: [
+      { values: { rest_edge_cents: 20 }, summary: { ...summary(0.9), fills: 1 }, ran_on: 6, of: 6, trades: [
+        { at: 1_797_200_000, recording: 'Bills at Packers', market: 'Bills win', action: 'buy', price: 0.41, quantity: 3, hedged: 3,
+          hedge_price: 0.62, fee: 0.05, net: 0.9 }] },
+      { values: { rest_edge_cents: 15 }, summary: { ...summary(0.2), fills: 2 }, ran_on: 2, of: 6 },
+    ] };
+    const withRare = { ...job, results: { football: rare } };
+    vi.stubGlobal('fetch', vi.fn((url: string) => Promise.resolve({ ok: true, status: 200,
+      json: () => Promise.resolve(url.endsWith('/backtest') ? { ...overview, jobs: [withRare] } : withRare) })));
+    const fixture = await render();
+    const el = fixture.nativeElement as HTMLElement;
+    expect(el.querySelector('.rare summary')!.textContent).toContain('2 settings made money on fewer than 10 fills');
+    const rows = [...el.querySelectorAll('.rare-list > tbody > tr:not(.fills-row)')].map((r) => [...r.children].slice(0, 5).map((c) => c.textContent!.trim()));
+    expect(rows).toEqual([['Edge ¢ 20', '1', '0.90', '0', '6 of 6'], ['Edge ¢ 15', '2', '0.20', '0', '2 of 6']]);
+    const fill = [...el.querySelectorAll('.fills tbody td')].map((c) => c.textContent!.trim());
+    expect(fill.slice(1)).toEqual(['Bills at Packers', 'Bills win', 'buy 3 at 41¢', '3 at 62¢', '0.05', '0.90']);
+    const applied: Suggestion[] = [];
+    fixture.componentInstance.apply.subscribe((x) => applied.push(x));
+    (el.querySelector('.apply-rare') as HTMLButtonElement).click();
+    expect(applied).toEqual([{ football: { rest_edge_cents: 20 } }]);
   });
 
   it('estimates the time left at the pace so far', () => {
