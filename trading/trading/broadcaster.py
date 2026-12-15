@@ -31,7 +31,7 @@ from prediction_markets import compare, extras, kalshi
 
 from app.streaming import price_changed, QuoteBroadcaster, sse
 
-from trading import auto_trader, book_history, book_tape, game_scores, latency, paper_trading, recorder, rest_log, resting, spot_history, trade_volume  # noqa: F401 (spot_history: hooks itself to the recorder)
+from trading import auto_trader, book_history, book_tape, game_history, game_scores, latency, paper_trading, recorder, rest_log, resting, spot_history, trade_volume  # noqa: F401 (spot_history, game_history: hook themselves to the recorder)
 from trading.auto_execution import AutoExecution
 from trading.common import describe, GAMES, PLATFORMS, SEARCH_RETRY_SECONDS
 from trading.listings import Listings

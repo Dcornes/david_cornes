@@ -60,7 +60,7 @@ class Spot:
         self.lock = threading.Lock()
 
     def wanted(self, market: dict) -> None:
-        """A market's books were queued (book_history's on_book): a Bitcoin one keeps the spot recording."""
+        """A market's books were queued (book_history's listeners): a Bitcoin one keeps the spot recording."""
         if not is_bitcoin(market) or not self.enabled():
             return
         self.wanted_at = self.clock()
@@ -110,4 +110,4 @@ class Spot:
 
 
 SPOT = Spot()
-book_history.HISTORY.on_book = SPOT.wanted
+book_history.HISTORY.listeners.append(SPOT.wanted)

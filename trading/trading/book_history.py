@@ -49,6 +49,14 @@ INSERT_TRADE = "INSERT INTO trade_history (kalshi_ticker, platform, at, price, q
 PRUNE_TRADES = "DELETE FROM trade_history WHERE at < now() - make_interval(days => %s)"
 INSERT_SPOT = "INSERT INTO spot_history (source, symbol, at, exchange_at, price, bid, ask) VALUES (%s, %s, %s, %s, %s, %s, %s)"
 PRUNE_SPOT = "DELETE FROM spot_history WHERE at < now() - make_interval(days => %s)"
+INSERT_GAME = ("INSERT INTO game_history (milestone_id, sport, at, exchange_at, status, period, clock, away_points, home_points, "
+               "possession, down, distance, yardline, ball_on, goal_to_go, red_zone, last_play, details) "
+               "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)")
+UPSERT_GAME_EVENT = ("INSERT INTO game_history_events (event_ticker, milestone_id, sport, game_event_ticker) VALUES (%s, %s, %s, %s) "
+                     "ON CONFLICT (event_ticker) DO UPDATE SET milestone_id = EXCLUDED.milestone_id, sport = EXCLUDED.sport, "
+                     "game_event_ticker = EXCLUDED.game_event_ticker")
+PRUNE_GAMES = "DELETE FROM game_history WHERE at < now() - make_interval(days => %s)"
+INSERT_OTHER = {"spot": INSERT_SPOT, "game": INSERT_GAME, "game_event": UPSERT_GAME_EVENT}  # the rows besides books, by kind
 
 
 def exchange_time(book) -> datetime | None:
@@ -82,8 +90,10 @@ class History:
         self.waiting: queue.SimpleQueue = queue.SimpleQueue()  # ("market" | "book", row)
         self._thread: threading.Thread | None = None
         self.broken = False  # the tables aren't there (the migration hasn't run): stop trying
-        self.spots: list = []  # the spot prices take() found waiting, for the write that follows
-        self.on_book = None  # told of each market whose books are queued (spot_history: Bitcoin's spot while they're kept)
+        self.extras: dict[str, list] = {}  # the other rows take() found waiting (spot, game...), for the write that follows
+        # told of each market whose books are queued: Bitcoin's spot (spot_history) and games' live data
+        # (game_history) are recorded while their markets are
+        self.listeners: list = []
 
     def due(self, ticker: str | None, top: dict) -> bool:
         """Worth building a market's books to look at? Yes when a best price moved (from `top`, each
@@ -128,8 +138,11 @@ class History:
         self._put("book", (ticker, datetime.fromtimestamp(now, timezone.utc),
                            side(depth.get("Kalshi")), side(depth.get("Polymarket")), market.get("recording_id"),
                            exchange_time(books.get("Kalshi")), exchange_time(books.get("Polymarket"))))
-        if self.on_book is not None:
-            self.on_book(market)
+        for listener in self.listeners:
+            try:
+                listener(market)
+            except Exception:
+                log.exception("A book_history listener failed")
 
     def record_trade(self, market: dict, platform: str, price: float, quantity: float, taker: str | None) -> None:
         """A trade in a recorded market (its price and taker's side, buy or sell, in the market's terms): queue it."""
@@ -146,16 +159,16 @@ class History:
             self._thread.start()
 
     def take(self) -> tuple[list, list, list]:
-        found: dict[str, list] = {"market": [], "book": [], "trade": [], "spot": []}
+        found: dict[str, list] = {"market": [], "book": [], "trade": []}
         while True:
             try:
                 kind, row = self.waiting.get_nowait()
             except queue.Empty:
-                self.spots = found["spot"]
+                self.extras = {k: v for k, v in found.items() if k not in ("market", "book", "trade")}
                 return found["market"], found["book"], found["trade"]
-            found[kind].append(row)
+            found.setdefault(kind, []).append(row)
 
-    def write(self, markets: list, books: list, trades: list | None = None, spots: list | None = None) -> None:
+    def write(self, markets: list, books: list, trades: list | None = None, extras: dict[str, list] | None = None) -> None:
         with db.pooled_connection() as connection:
             with connection.cursor() as cursor:
                 if markets:
@@ -164,15 +177,16 @@ class History:
                     cursor.executemany(INSERT, books)
                 if trades:
                     cursor.executemany(INSERT_TRADE, trades)
-                if spots:
-                    cursor.executemany(INSERT_SPOT, spots)
+                for kind, rows in (extras or {}).items():
+                    if rows:
+                        cursor.executemany(INSERT_OTHER[kind], rows)
 
     def _write_loop(self) -> None:
         pruned = 0.0
         while True:
             time.sleep(FLUSH_SECONDS)
             markets, books, trades = self.take()
-            spots = self.spots
+            extras = self.extras
             try:
                 if time.monotonic() - pruned > PRUNE_SECONDS:
                     pruned = time.monotonic()
@@ -180,10 +194,11 @@ class History:
                         connection.execute(PRUNE, (KEEP_DAYS,))
                         connection.execute(PRUNE_TRADES, (KEEP_DAYS,))
                         connection.execute(PRUNE_SPOT, (KEEP_DAYS,))
-                if markets or books or trades or spots:
-                    self.write(markets, books, trades, spots)
+                        connection.execute(PRUNE_GAMES, (KEEP_DAYS,))
+                if markets or books or trades or any(extras.values()):
+                    self.write(markets, books, trades, extras)
             except Exception as error:
-                if "book_history" in str(error) or "spot_history" in str(error) or "kalshi_at" in str(error):
+                if any(name in str(error) for name in ("book_history", "spot_history", "kalshi_at", "game_history")):
                     self.broken = True
                     log.error("book_history isn't in the database (restart the server to run its migration): %s", error)
                     return

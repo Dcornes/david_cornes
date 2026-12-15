@@ -186,3 +186,54 @@ def test_bitcoins_spot_is_recorded_while_its_markets_are_and_each_price_move_kep
     assert rows[0][:2] == ("coinbase", "BTC-USD") and rows[0][3].microsecond == 123456
     clock[0] += spot_history.IDLE_SECONDS + 1
     assert spot.idle()  # no Bitcoin book recorded in a minute: it stops
+
+
+def test_recorded_games_keep_each_change_of_their_live_data_with_the_red_zone():
+    from datetime import datetime, timezone
+
+    from trading import game_history
+    clock, rows = [1_000.0], []
+    games = game_history.Games(put=lambda kind, row: rows.append((kind, row)), clock=lambda: clock[0], enabled=lambda: True)
+    games._thread = type("Alive", (), {"is_alive": lambda self: True})()  # no reading thread in a test
+    games.wanted({"kalshi_ticker": "KXBTC15M-26DEC141830-30"})  # not a game
+    games.wanted({"kalshi_ticker": "KXNFLSPREAD-26DEC14PITJAC-PIT7"})
+    games.wanted({"kalshi_ticker": "KXNFLGAME-26DEC14PITJAC-PIT"})
+    assert games.current() == ["KXNFLSPREAD-26DEC14PITJAC", "KXNFLGAME-26DEC14PITJAC"]
+    milestone = {"id": "m1", "type": "football_game", "details": {"away_team_id": "pit", "home_team_id": "jac"}}
+
+    def football(yardline, side, points=0):
+        return {"milestone_id": "m1", "details": {
+            "status": "inprogress", "quarter": 2, "clock": "4:12", "away_points": points, "home_points": 3,
+            "last_updated_ts": 1_797_295_043, "last_play": {"description": "Pass complete"},
+            "situation": {"down": 2, "yfd": 6, "yardline": yardline, "side_team_id": side, "possession_team_id": "pit",
+                          "goal_to_go": False}}}
+    games.keep({"m1": milestone}, [football(35, "pit")])  # PIT ball on its own 35
+    games.keep({"m1": milestone}, [football(35, "pit")])  # nothing changed: not kept
+    games.keep({"m1": milestone}, [football(18, "jac")])  # at JAC's 18: the red zone
+    games.keep({"m1": milestone}, [football(25, "jac", 7)])  # PIT scored (and the ball's elsewhere)
+    kept = [row for kind, row in rows if kind == "game"]
+    assert len(kept) == 3 and games.live
+    columns = dict(zip(("milestone_id", "sport", "at", "exchange_at", *game_history.COLUMNS), kept[0]))
+    assert columns["sport"] == "football" and columns["possession"] == "away" and columns["ball_on"] == "away"
+    assert columns["down"] == 2 and columns["distance"] == 6 and columns["red_zone"] is False
+    assert columns["exchange_at"] == datetime.fromtimestamp(1_797_295_043, timezone.utc)
+    assert kept[1][4 + game_history.COLUMNS.index("red_zone")] is True
+    assert kept[2][4 + game_history.COLUMNS.index("away_points")] == 7
+    clock[0] += game_history.FORGET_SECONDS + 1
+    assert games.current() == []  # none of their markets recorded in 5 minutes: dropped
+
+
+def test_each_sports_live_data_becomes_the_same_columns():
+    from trading import game_history
+    teams = {"a": "away", "h": "home"}
+    hoops = game_history.state("basketball", {"status": "inprogress", "period": 1, "period_remaining_time": "1:14",
+                                              "away_points": 20, "home_points": 26, "possession": "home",
+                                              "last_play": "BKN turnover."}, teams)
+    assert (hoops["period"], hoops["clock"], hoops["possession"], hoops["red_zone"]) == ("1", "1:14", "home", None)
+    soccer = game_history.state("soccer", {"status": "inprogress", "half": "2H", "time": "67'", "home_same_game_score": 2,
+                                           "away_same_game_score": 1, "genius_message_ts": "2026-12-14T22:00:33.712Z",
+                                           "last_play": {"description": "Goal"}}, teams)
+    assert (soccer["period"], soccer["clock"], soccer["home_points"], soccer["away_points"]) == ("2H", "67'", 2, 1)
+    assert soccer["exchange_at"].microsecond == 712000 and soccer["last_play"] == "Goal"
+    assert game_history.red_zone("away", "home", 20) is True and game_history.red_zone("away", "home", 21) is False
+    assert game_history.red_zone("away", "away", 5) is False and game_history.red_zone(None, "home", 5) is None
