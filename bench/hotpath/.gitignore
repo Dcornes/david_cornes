@@ -1,0 +1,10 @@
+data/
+build/
+bin/
+obj/
+*.exe
+*.obj
+*.class
+results/raw/
+target/
+*.log
