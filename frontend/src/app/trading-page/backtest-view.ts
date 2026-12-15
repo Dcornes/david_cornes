@@ -156,6 +156,7 @@ const FEATURE_NAMES: Record<string, string> = {
   kalshi_move_2s_cents: 'Kalshi move, last 2 s ¢', kalshi_move_10s_cents: 'Kalshi move, last 10 s ¢', polymarket_move_10s_cents: 'Polymarket move, last 10 s ¢',
   kalshi_hedge_depth: 'Kalshi depth to hedge on', polymarket_top_size: 'Polymarket size at the touch', rested_seconds: 'Rested before filling, s',
   edge_vs_kalshi_mid_cents: "Edge vs Kalshi's mid ¢", minutes_in: 'Minutes into the recording', minutes_to_settle: 'Minutes to settlement',
+  fair_cents: "Bitcoin's fair value ¢", edge_vs_fair_cents: 'Edge vs fair value ¢',
 };
 /** Suggested settings to put on the settings tab: scope (group, Bitcoin's family, league) -> setting -> value (null: off). */
 export type Suggestion = Record<string, Record<string, number | null>>;

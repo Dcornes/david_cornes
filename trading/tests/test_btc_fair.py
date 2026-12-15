@@ -43,3 +43,27 @@ def test_kalshi_tickers_give_the_close_and_strike():
     assert btc_fair.window_start(close) == datetime(2026, 12, 14, 18, 15, tzinfo=btc_fair.EASTERN)
     assert btc_fair.contract("KXBTCD-26DEC1420-B41750") is None and btc_fair.contract("KXNFLGAME-26DEC14PITJAC-PIT") is None
     assert btc_fair.mid({"bids": [[0.40, 5]], "asks": [[0.44, 3]]}) == pytest.approx(0.42) and btc_fair.mid({"bids": [], "asks": []}) is None
+
+
+def test_backtest_fills_carry_bitcoins_fair_value_and_the_edge_against_it():
+    from types import SimpleNamespace
+
+    from trading import backtest
+    close = datetime(2026, 12, 14, 20, 0, tzinfo=btc_fair.EASTERN).timestamp()
+    times = [close - 1500 + i for i in range(1500)]
+    prices = [90_000 * math.exp(0.0002 * (1 if i % 2 else -1) * (i % 3 > 0)) for i in range(1500)]
+    spot = (times, prices)
+    market = backtest.Market("KXBTCD-26DEC1420-T90000.00", "BTC above 90k", "btc_hourly", "btc_hourly", None, close)
+    now = close - 300
+    fair = backtest.fair_value(market, spot, now)
+    assert 0.3 < fair < 0.7  # spot sits at the strike
+    book = {"bids": [[0.45, 10]], "asks": [[0.47, 10]]}
+    buy = SimpleNamespace(price=fair - 0.03, action="buy", placed_at=now - 1)
+    found = backtest.features(market, buy, book, book, backtest.auto_trader.Moves(), now, close - 3600, spot)
+    assert found["fair_cents"] == round(fair * 100, 1) and found["edge_vs_fair_cents"] == 3.0  # bought 3c under fair
+    sell = SimpleNamespace(price=fair - 0.03, action="sell", placed_at=now - 1)
+    assert backtest.features(market, sell, book, book, backtest.auto_trader.Moves(), now, close - 3600, spot)["edge_vs_fair_cents"] == -3.0
+    assert backtest.fair_value(market, ((), ()), now) is None  # no spot recorded: left out
+    assert backtest.features(market, buy, book, book, backtest.auto_trader.Moves(), now, close - 3600)["fair_cents"] is None
+    fifteen = backtest.Market("KXBTC15M-26DEC142000-00", "BTC up 15m", "btc_15m", "btc_15m", None, close)
+    assert backtest.fair_value(fifteen, spot, now) is not None  # its strike: spot at 7:45

@@ -39,7 +39,7 @@ from datetime import datetime
 from pathlib import Path
 
 from app import db
-from trading import auto_trader, paper_trading, resting
+from trading import auto_trader, btc_fair, paper_trading, resting
 
 log = logging.getLogger(__name__)
 
@@ -59,6 +59,13 @@ LOAD_TRADES = """
     SELECT kalshi_ticker, extract(epoch from at), platform, price, quantity, taker FROM trade_history
     WHERE recording_id = %s ORDER BY at
 """
+# Bitcoin's spot, the last price each second, over a stretch (epoch seconds)
+LOAD_SPOT = """
+    SELECT floor(extract(epoch FROM at))::float8 AS second, (array_agg(price ORDER BY at DESC))[1]::float8
+    FROM spot_history WHERE symbol = 'BTC-USD' AND at >= to_timestamp(%s) AND at <= to_timestamp(%s)
+    GROUP BY 1 ORDER BY 1
+"""
+SPOT_BEFORE = btc_fair.VOL_SECONDS + btc_fair.WINDOW_MINUTES * 60  # spot kept from this long before a market's first book
 LIST = """
     SELECT r.id, r.kind, r.kalshi_id, r.label, min(b.at), max(b.at), count(*), (r.stopped_at IS NULL AND r.ended_at IS NULL)
     FROM recordings r JOIN book_history b ON b.recording_id = r.id GROUP BY r.id ORDER BY r.id
@@ -99,6 +106,9 @@ class Unit:
     markets: dict[str, Market]
     ticks: list[tuple]  # (at, ticker, kalshi book, polymarket book), in order; a trade: (at, ticker, None, Print)
     trades: int = 0  # Polymarket trades recorded
+    # a Bitcoin market's spot prices (spot_history, the last each second) from before its window to its close:
+    # (epoch seconds), (prices), for its fair value (trading/btc_fair.py). Empty without spot recorded.
+    spot: tuple[list, list] = ((), ())
 
 
 def family_of(group: str | None) -> str | None:
@@ -289,7 +299,54 @@ def load(recording_ids: list[int], stamps: dict[int, str] | None = None) -> list
         unit.ticks.sort(key=lambda t: (t[0], t[2] is None))  # a trade after the books of the same moment
         for market in unit.markets.values():
             market.final = final_mid(unit.ticks, market.ticker)
+    add_spot([u for u in units.values() if u.family == "btc" and u.ticks])
     return sorted(units.values(), key=lambda u: u.start)
+
+
+def add_spot(units: list[Unit]) -> None:
+    """Give each Bitcoin unit its stretch of recorded spot (one read for them all). None recorded: left empty."""
+    if not units:
+        return
+    begin = min(u.start for u in units) - SPOT_BEFORE
+    end = max(u.ticks[-1][0] for u in units)
+    try:
+        with db.pooled_connection() as connection:
+            rows = connection.execute(LOAD_SPOT, (begin, end)).fetchall()
+    except Exception:
+        log.warning("Couldn't read Bitcoin's spot (spot_history): fair value left out", exc_info=True)
+        return
+    if not rows:
+        return
+    times, prices = [r[0] for r in rows], [r[1] for r in rows]
+    for unit in units:
+        lo = bisect.bisect_left(times, unit.start - SPOT_BEFORE)
+        hi = bisect.bisect_right(times, unit.ticks[-1][0])
+        unit.spot = (times[lo:hi], prices[lo:hi])
+
+
+def fair_value(market: Market, spot: tuple[list, list], now: float) -> float | None:
+    """A Bitcoin market's fair value at `now` (trading/btc_fair.py), from the unit's spot: None without
+    spot then (within 30 s), enough of it for the volatility, or a strike."""
+    times, prices = spot
+    if not times:
+        return None
+    found = btc_fair.contract(market.ticker)
+    if not found:
+        return None
+    close, strike = found
+    i = bisect.bisect_right(times, now) - 1
+    if i < 0 or now - times[i] > 30:
+        return None
+    if strike is None:  # a 15-minute market: up from its window's start
+        j = bisect.bisect_right(times, btc_fair.window_start(close).timestamp()) - 1
+        if j < 0 or btc_fair.window_start(close).timestamp() - times[j] > 30:
+            return None
+        strike = prices[j]
+    lo = bisect.bisect_left(times, now - btc_fair.VOL_SECONDS)
+    sigma = btc_fair.volatility(list(zip(times[lo:i + 1], prices[lo:i + 1])))
+    if sigma is None:
+        return None
+    return btc_fair.fair(prices[i], strike, close.timestamp() - now, sigma)
 
 
 def best(book: dict, side: str) -> tuple[float | None, float | None]:
@@ -389,13 +446,14 @@ def take(book: dict, action: str, quantity: float, limit: float) -> tuple[float,
 
 
 def features(market: Market, quote: resting.Quote, kalshi: dict, polymarket: dict, moves: auto_trader.Moves, now: float,
-             unit_start: float) -> dict:
+             unit_start: float, spot: tuple[list, list] = ((), ())) -> dict:
     """The market as it was when a resting order filled: what a new setting could look at."""
     kb, kbq = best(kalshi, "bids")
     ka, kaq = best(kalshi, "asks")
     pb, pbq = best(polymarket, "bids")
     pa, paq = best(polymarket, "asks")
     k_mid = mid(kalshi)
+    fair = fair_value(market, spot, now) if spot[0] else None
     hedge_side = "bids" if quote.action == "buy" else "asks"
     return {
         "price_cents": round(quote.price * 100, 1),
@@ -410,6 +468,10 @@ def features(market: Market, quote: resting.Quote, kalshi: dict, polymarket: dic
         "edge_vs_kalshi_mid_cents": None if k_mid is None else round((k_mid - quote.price if quote.action == "buy" else quote.price - k_mid) * 100, 1),
         "minutes_in": round((now - unit_start) / 60, 1),
         "minutes_to_settle": None if market.settles is None else round((market.settles - now) / 60, 1),
+        # Bitcoin's: its fair value from spot then, and how far the order's price was on the good side of it
+        # (buying below it, selling above it): negative, the order traded against fair value
+        "fair_cents": None if fair is None else round(fair * 100, 1),
+        "edge_vs_fair_cents": None if fair is None else round((fair - quote.price if quote.action == "buy" else quote.price - fair) * 100, 1),
     }
 
 
@@ -484,7 +546,7 @@ def simulate(unit: Unit, options: auto_trader.Options, quantity: float, fill_mod
         market = by_symbol[quote.symbol]
         kalshi, polymarket = books[market.ticker]
         later(delays.hedge, "hedge", quote, shares, price,
-              features(market, quote, kalshi, polymarket, moves, clock[0], unit.start) if want_trades else {})
+              features(market, quote, kalshi, polymarket, moves, clock[0], unit.start, unit.spot) if want_trades else {})
 
     def stop(reason):
         if not stopped:
