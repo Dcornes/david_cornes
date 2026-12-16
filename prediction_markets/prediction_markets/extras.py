@@ -99,7 +99,8 @@ class Pair:
         """Shaped like a game for the trading screen, with what it's grouped by."""
         return {"id": self.kalshi_ticker, "symbol": self.symbol, "title": self.title, "start": self.start,
                 "teams": [], "links": dict(self.links), "fees": {"Kalshi": self.kalshi_rate, "Polymarket": self.polymarket_rate},
-                "volume": self.volume, "group": self.group, "kind": self.kind, "expired": self.expired}
+                "volume": self.volume, "group": self.group, "kind": self.kind, "expired": self.expired,
+                "polymarket_market": self.polymarket_market, "polymarket_is_yes": self.polymarket_is_yes}
 
 
 def number(value) -> float | None:

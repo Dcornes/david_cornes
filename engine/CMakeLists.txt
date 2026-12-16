@@ -22,17 +22,33 @@ endif()
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SIMDJSON REQUIRED IMPORTED_TARGET simdjson)
+find_package(OpenSSL REQUIRED)
+find_package(Boost 1.83 REQUIRED)
+find_package(Threads REQUIRED)
 
-add_library(engine src/levels.cpp src/kalshi_book_feed.cpp src/polymarket_book_feed.cpp src/decide.cpp)
+add_library(engine src/levels.cpp src/kalshi_book_feed.cpp src/polymarket_book_feed.cpp src/decide.cpp src/signing.cpp src/websocket.cpp src/orders.cpp)
 target_include_directories(engine PUBLIC include)
-target_link_libraries(engine PUBLIC PkgConfig::SIMDJSON)
+target_link_libraries(engine PUBLIC PkgConfig::SIMDJSON OpenSSL::SSL OpenSSL::Crypto Boost::headers Threads::Threads)
 
 enable_testing()
 find_package(GTest REQUIRED)
-add_executable(engine_tests tests/test_fixed.cpp tests/test_levels.cpp tests/test_kalshi_book_feed.cpp tests/test_polymarket_book_feed.cpp tests/test_decide.cpp)
+add_executable(engine_tests tests/test_fixed.cpp tests/test_levels.cpp tests/test_kalshi_book_feed.cpp tests/test_polymarket_book_feed.cpp tests/test_decide.cpp tests/test_signing.cpp)
 target_link_libraries(engine_tests PRIVATE engine GTest::gtest_main)
 include(GoogleTest)
 gtest_discover_tests(engine_tests)
 
 add_executable(replay_decide tools/replay_decide.cpp)
 target_link_libraries(replay_decide PRIVATE engine)
+
+add_executable(live_feed tools/live_feed.cpp)
+target_link_libraries(live_feed PRIVATE engine)
+
+# GCC's -O3 inlining reports a "potential null pointer dereference" inside Boost.Asio's scheduler: a
+# false positive in a system header reached through inlining, so off for this file only.
+set_source_files_properties(src/websocket.cpp PROPERTIES COMPILE_OPTIONS "-Wno-null-dereference")
+
+add_executable(order_bodies tools/order_bodies.cpp)
+target_link_libraries(order_bodies PRIVATE engine)
+
+add_executable(paper_watch tools/paper_watch.cpp)
+target_link_libraries(paper_watch PRIVATE engine)
