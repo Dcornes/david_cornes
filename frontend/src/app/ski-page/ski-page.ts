@@ -92,12 +92,21 @@ export function featuresFor(resort: SkiResort | null): { key: Feature; label: st
   templateUrl: './ski-page.html',
 })
 export class SkiPage {
-  protected readonly resorts = SKI_RESORTS;
+  /** The resorts on show (SKI_RESORTS on the backend, /api/snow/resorts), or null until that's known. */
+  protected readonly shownSlugs = signal<string[] | null>(null);
+  /** Whether some resorts are left out for now (waiting on permission to use their data). */
+  protected readonly morePending = signal(false);
+  protected readonly resorts = computed(() => {
+    const shown = this.shownSlugs();
+    return shown === null ? [] : SKI_RESORTS.filter((r) => shown.includes(r.slug));
+  });
+  /** With a single resort on show, it stands in for "All resorts". */
+  protected readonly onlyResort = computed(() => (this.resorts().length === 1 ? this.resorts()[0] : null));
   private readonly params = toSignal(inject(ActivatedRoute).paramMap.pipe(map((p) => [p.get('resort'), p.get('feature')])), {
     initialValue: [null, null],
   });
   /** The chosen resort, or null for all of them. */
-  protected readonly resort = computed(() => SKI_RESORTS.find((r) => r.slug === this.params()[0]) ?? null);
+  protected readonly resort = computed(() => this.resorts().find((r) => r.slug === this.params()[0]) ?? this.onlyResort());
   protected readonly features = computed(() => featuresFor(this.resort()));
   /** The open tab: the one in the address, if this resort has it, else the first. */
   protected readonly feature = computed<Feature>(() => {
@@ -126,6 +135,21 @@ export class SkiPage {
     return inches != null && inches >= FRESH_SNOW_INCHES ? inches : null;
   }
 
+  private async loadResorts(): Promise<void> {
+    try {
+      const response = await fetch('/api/snow/resorts');
+      if (response.ok) {
+        const shown: { shown: string[]; more_pending: boolean } = await response.json();
+        this.morePending.set(shown.more_pending);
+        this.shownSlugs.set(shown.shown);
+        return;
+      }
+    } catch {
+      // An older backend: every resort.
+    }
+    this.shownSlugs.set(SKI_RESORTS.map((r) => r.slug));
+  }
+
   private async loadNewSnow(): Promise<void> {
     let reported: Record<string, number | null> = {};
     try {
@@ -138,7 +162,7 @@ export class SkiPage {
       // Fall back to the stations for every resort.
     }
     await Promise.all(
-      SKI_RESORTS.map(async (r) => {
+      this.resorts().map(async (r) => {
         if (reported[r.slug] != null) {
           this.newSnow.update((all) => ({ ...all, [r.slug]: reported[r.slug] }));
           return;
@@ -157,7 +181,7 @@ export class SkiPage {
   }
 
   constructor() {
-    void this.loadNewSnow();
+    void this.loadResorts().then(() => this.loadNewSnow());
   }
 
   /** From the map: a resort was picked (or the card closed); stays in the map view. */

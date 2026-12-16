@@ -14,6 +14,7 @@ from datetime import date, timedelta
 from fastapi import APIRouter, HTTPException, Response
 from lift_vertical.heatmap import AWDB_URL, SNOW_STATIONS, STATION_PAGE, season_of
 
+from app import ski_resorts
 from app.db import postgres_days
 from app.http_clients import shared_client
 from app.snow import NAMES, USER_AGENT
@@ -131,7 +132,7 @@ def has_seasons(slug: str) -> bool:
 @router.get("/seasons")
 async def snow_seasons(response: Response, resort: str) -> dict:
     """Daily snow depth (inches) through each of the last 6 seasons at a resort, from SNOTEL."""
-    if not has_seasons(resort):
+    if not has_seasons(resort) or not ski_resorts.shown(resort):
         raise HTTPException(404, f"No season history for {resort}.")
     data = await seasons_for(resort).get()
     if data is None:

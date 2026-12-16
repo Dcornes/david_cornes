@@ -27,6 +27,7 @@ from lift_vertical.routes import RouteCache, run_route_updates
 from lift_vertical.runs import load_snapshot
 from lift_vertical.skied_routes import with_skied_routes
 
+from app import ski_resorts
 from app.db import postgres_days
 from app.http_clients import shared_client
 from app.stored import StoredValue
@@ -62,7 +63,10 @@ async def lift_vertical(response: Response) -> dict:
     if data is None:
         raise HTTPException(503, "Lift data hasn't been fetched yet; try again in a minute.")
     cacheable(response, 3600)
-    return data
+    if not ski_resorts.limited():
+        return data
+    return {**data, "resorts": [r for r in data["resorts"] if ski_resorts.shown_name(r)],
+            "lifts": [l for l in data["lifts"] if ski_resorts.shown_name(l["resort"])]}
 
 
 @router.get("/mine")
@@ -95,7 +99,8 @@ def lift_routes(response: Response) -> dict:
         _routes_with_mine.clear()  # only the latest is needed
         _routes_with_mine[key] = with_skied_routes(routes.latest, days, pistes_snapshot(), heatmap.HEAT_CELL_M, RESORT_CENTERS)
     cacheable(response, DAY)
-    return _routes_with_mine[key]
+    maps = _routes_with_mine[key]
+    return {**maps, "resorts": [r for r in maps["resorts"] if ski_resorts.shown_name(r["resort"])]}
 
 
 snow_history = heatmap.SnowHistory()  # new snow per ski day, kept in the database
@@ -111,12 +116,12 @@ def heatmap_shapes() -> dict[str, list[dict]]:
 def heatmap_runs(response: Response, resort: str = "Big Sky") -> dict:
     """A resort's runs and lift lines for the map (public OpenStreetMap data)."""
     shapes = heatmap_shapes()
-    if resort not in shapes:
+    if resort not in shapes or not ski_resorts.shown_name(resort):
         raise HTTPException(404, f"No run map for {resort}.")
     resort_map = next((r for r in (routes.latest or {}).get("resorts", []) if r["resort"] == resort), None)
     lifts = [{"name": l["name"], "line": l["line"]} for l in resort_map["lifts"]] if resort_map else []
     cacheable(response, DAY)
-    return {"resort": resort, "resorts": sorted(shapes), "center": RESORT_CENTERS[resort], "runs": shapes[resort], "lifts": lifts}
+    return {"resort": resort, "resorts": sorted(r for r in shapes if ski_resorts.shown_name(r)), "center": RESORT_CENTERS[resort], "runs": shapes[resort], "lifts": lifts}
 
 
 _heatmaps: dict[tuple, dict] = {}  # (resort, min_snow, data version) -> response
@@ -126,7 +131,7 @@ _heatmaps: dict[tuple, dict] = {}  # (resort, min_snow, data version) -> respons
 async def powder_heatmap(response: Response, resort: str = "Big Sky", min_snow: float = Query(8, ge=0, le=60)) -> dict:
     """How many times you skied each run on days with at least `min_snow` inches of new snow.
     Counts only: no dates or GPS."""
-    if resort not in heatmap.SNOW_STATIONS:
+    if resort not in heatmap.SNOW_STATIONS or not ski_resorts.shown_name(resort):
         raise HTTPException(404, f"No snow station for {resort}.")
     days = list(my_laps.days.values())
     dates = [d.date for d in days if d.resort == resort and d.date and d.runs is not None]
@@ -169,6 +174,7 @@ async def load_gpx_days(folder: Path | None = None) -> None:
     except Exception:  # noqa: BLE001 - the rest of the ski page still works without them
         log.exception("Couldn't load the GPX ski days")
         return
+    days = {key: day for key, day in days.items() if ski_resorts.shown_name(day.resort)}  # only resorts on show
     my_laps.days = days  # file hash -> day (the endpoints only use the days themselves)
     my_laps.latest = summarize(days, liftblog_index(lift_data.data)) if any(d.rides for d in days.values()) else None
     log.info("Using %d GPX ski days (%d with lift rides)", len(days), sum(1 for d in days.values() if d.rides))

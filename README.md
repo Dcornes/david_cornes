@@ -39,6 +39,7 @@ Each page has its own setting. Anything other than these values (or no setting) 
 | `SKI_PAGE` | `/ski` | `off` or `live` |
 
 - **`simulated`**: the website makes up prices at random in the browser (`frontend/src/app/shared/markets/simulation.ts`), for made-up exchanges, assets, games, platforms and fee rates. Nothing comes from or is based on a real market, and the backend imports none of the page's code. The page says it's simulated in its title, badge, a notice at the top, the crossed markets, the charts, the fee table and the footer. Set it in Render's Environment settings.
+- **`SKI_RESORTS`**: with `SKI_PAGE=live`, which resorts the ski page shows, by id (e.g. `big-sky,jackson-hole,grand-targhee`). The others aren't fetched or served, and the page says more resorts are on the way. Unset: every resort.
 - **`live`**: real data, from the backend (`backend/app/local_pages.py`), locally or on the live site (set it in Render's Environment settings). What each page uses is at the top of `local_pages.py`.
 
 The normal build (`npm run build`, which Render uses) has all three pages; `npm run build:local` (output in `frontend/dist/local`) only adds the live pages' screenshots for the home page. Neither needs rebuilding to change a setting, just restarting the backend. Locally:

@@ -235,3 +235,9 @@ h1 .muted {
 .resorts a.active .fresh {
   color: #9ec5f4;
 }
+
+/* Under the resort list while some resorts wait on permission. */
+.pending {
+  margin: 0.75rem 0 0;
+  font-size: var(--text-sm, 0.875rem);
+}

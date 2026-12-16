@@ -12,6 +12,8 @@ from fastapi import APIRouter, HTTPException, Response
 from lift_vertical.heatmap import recent_snowfall
 from snow_report.resorts import RESORTS, SnowCache, update
 
+from app import ski_resorts
+
 from app.http_clients import shared_client
 from app.stored import StoredValue
 
@@ -25,11 +27,11 @@ async def fetch(previous: dict | None) -> dict | None:
     if previous and not cache.resorts:
         cache.resorts = {r["id"]: r for r in previous["resorts"]}
         cache.fetched_at = previous["fetched_at"]
-    succeeded = await update(cache, shared_client(USER_AGENT, 20), RESORTS)
+    succeeded = await update(cache, shared_client(USER_AGENT, 20), [m for m in RESORTS if ski_resorts.shown(m.ID)])
     return cache.latest if succeeded else None
 
 
-report = StoredValue("snow_report_v3", MAX_AGE, fetch)  # v3: the standard four-stat summary
+report = StoredValue("snow_report_v4", MAX_AGE, fetch)  # v4: Jackson Hole from the Bridger-Teton Avalanche Center, without its webcams
 
 router = APIRouter(prefix="/api/snow", tags=["snow"])
 
@@ -53,7 +55,7 @@ def recent_for(slug: str) -> StoredValue:
 @router.get("/recent")
 async def recent_snow(response: Response, resort: str) -> dict:
     """New snow on each of the last 7 mornings at a resort (by id, e.g. bridger-bowl), at most 3 hours old."""
-    if resort not in NAMES:
+    if resort not in NAMES or not ski_resorts.shown(resort):
         raise HTTPException(404, f"No resort {resort}.")
     data = await recent_for(resort).get()
     if data is None:
@@ -126,7 +128,7 @@ def forecast_for(slug: str) -> StoredValue:
 @router.get("/forecast")
 async def snow_forecast(response: Response, resort: str) -> dict:
     """Expected new snow on each of the next 7 days at a resort (by id), from Open-Meteo, at most an hour old."""
-    if resort not in FORECAST_POINTS:
+    if resort not in FORECAST_POINTS or not ski_resorts.shown(resort):
         raise HTTPException(404, f"No forecast for {resort}.")
     data = await forecast_for(resort).get()
     if data is None:
@@ -138,13 +140,20 @@ async def snow_forecast(response: Response, resort: str) -> dict:
 @router.get("/forecasts")
 async def snow_forecasts(response: Response) -> dict:
     """Every resort's forecast, as /forecast gives it, to compare them. Any that aren't available are left out."""
-    found = await asyncio.gather(*(forecast_for(slug).get() for slug in FORECAST_POINTS))
+    slugs = [slug for slug in FORECAST_POINTS if ski_resorts.shown(slug)]
+    found = await asyncio.gather(*(forecast_for(slug).get() for slug in slugs))
     forecasts = [f for f in found if f is not None]
     if not forecasts:
         raise HTTPException(503, "The snow forecasts aren't available yet; try again shortly.")
     # One that's missing may be back soon, so only a full set is kept for long.
-    response.headers["Cache-Control"] = f"public, max-age={1800 if len(forecasts) == len(FORECAST_POINTS) else 60}"
+    response.headers["Cache-Control"] = f"public, max-age={1800 if len(forecasts) == len(slugs) else 60}"
     return {"forecasts": forecasts}
+
+
+@router.get("/resorts")
+def resorts_shown() -> dict:
+    """The resorts on the ski page (SKI_RESORTS), and whether more are pending (left out for now)."""
+    return {"shown": ski_resorts.shown_ids(), "more_pending": ski_resorts.limited()}
 
 
 @router.get("")
@@ -154,4 +163,5 @@ async def snow_totals(response: Response) -> dict:
     if data is None:
         raise HTTPException(503, "Snow totals haven't been fetched yet; try again in a minute.")
     response.headers["Cache-Control"] = "public, max-age=300"  # browsers reuse it for 5 minutes
-    return data
+    # A resort taken off the page since it was saved isn't shown.
+    return {**data, "resorts": [r for r in data["resorts"] if ski_resorts.shown(r["id"])]}
