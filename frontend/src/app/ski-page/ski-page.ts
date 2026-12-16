@@ -9,6 +9,7 @@ import { SiteNav } from '../site-nav/site-nav';
 import { SnowData, SnowPage, Stat } from '../snow-page/snow-page';
 import { AllHeatmaps } from './all-heatmaps';
 import { PhotoCredit, ResortPhoto } from './photo-credit';
+import { PowderOutlook } from './powder-outlook';
 import { latestSnow, RecentSnow, ResortMap } from './resort-map';
 import { SnowSeasons } from './snow-seasons';
 
@@ -85,7 +86,7 @@ export function featuresFor(resort: SkiResort | null): { key: Feature; label: st
  * own address (/ski/big-sky/map), and only the open tab loads.
  */
 @Component({
-  imports: [AllHeatmaps, HeatmapPage, LiftsPage, PhotoCredit, ResortMap, RouterLink, SiteNav, SnowPage, SnowSeasons],
+  imports: [AllHeatmaps, HeatmapPage, LiftsPage, PhotoCredit, PowderOutlook, ResortMap, RouterLink, SiteNav, SnowPage, SnowSeasons],
   selector: 'app-ski-page',
   styleUrl: './ski-page.css',
   templateUrl: './ski-page.html',

@@ -58,6 +58,9 @@
     <div class="feature">
       @switch (feature()) {
         @case ('snow') {
+          @if (!resort()) {
+            <app-powder-outlook [resorts]="resorts" />
+          }
           <app-snow-page [embedded]="true" [resort]="resort()?.slug ?? null" [part]="resort() ? 'stats' : 'all'" />
           @if (resort(); as res) {
             <app-snow-seasons [resort]="res.slug" />

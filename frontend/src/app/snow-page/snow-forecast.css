@@ -58,3 +58,40 @@ h3 {
   font-size: var(--text-xs, 0.75rem);
   margin: 0;
 }
+
+.muted {
+  color: var(--muted);
+}
+
+h4 {
+  margin: 0.75rem 0 0.2rem;
+  font-size: var(--text-xs, 0.75rem);
+  font-weight: 600;
+}
+
+/* In the same columns as the bars. */
+.values {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 0.4rem;
+  margin: 0 0 0.5rem;
+  padding: 0;
+  list-style: none;
+  font-size: var(--text-xs, 0.75rem);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.above {
+  color: var(--down);
+  font-weight: 600;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}

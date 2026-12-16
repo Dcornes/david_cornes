@@ -6,6 +6,8 @@ restart) and, if it's over an hour old, refreshes it once in the background. So 
 sites are only asked when someone is looking, at most hourly.
 """
 
+import asyncio
+
 from fastapi import APIRouter, HTTPException, Response
 from lift_vertical.heatmap import recent_snowfall
 from snow_report.resorts import RESORTS, SnowCache, update
@@ -79,11 +81,16 @@ forecasts_enabled = False  # turned on by app/local_pages.py
 
 def parse_forecast(slug: str, body: dict) -> dict:
     """The next FORECAST_DAYS days (from tomorrow) of an Open-Meteo daily forecast."""
-    daily = body["daily"]
+    daily, hourly = body["daily"], body["hourly"]
+    freezing: dict[str, float] = {}  # date -> its highest freezing level (feet; some hours can be missing)
+    for hour, feet in zip(hourly["time"], hourly["freezing_level_height"]):
+        if feet is not None:
+            freezing[hour[:10]] = max(feet, freezing.get(hour[:10], feet))
     days = [
-        {"date": date, "inches": round(snow or 0, 1), "high_f": high, "low_f": low}
-        for date, snow, high, low in zip(daily["time"], daily["snowfall_sum"], daily["temperature_2m_max"],
-                                         daily["temperature_2m_min"])
+        {"date": date, "inches": round(snow or 0, 1), "high_f": high, "low_f": low, "gust_mph": gust,
+         "freezing_level_ft": round(freezing[date]) if date in freezing else None}
+        for date, snow, high, low, gust in zip(daily["time"], daily["snowfall_sum"], daily["temperature_2m_max"],
+                                               daily["temperature_2m_min"], daily["wind_gusts_10m_max"])
     ][1:FORECAST_DAYS + 1]  # the first day is today, much of which has passed
     return {
         "resort": slug,
@@ -102,14 +109,16 @@ def forecast_for(slug: str) -> StoredValue:
         async def fetch(previous: dict | None) -> dict:
             params = {
                 "latitude": lat, "longitude": lon, "elevation": elevation, "timezone": timezone,
-                "daily": "snowfall_sum,temperature_2m_max,temperature_2m_min", "forecast_days": FORECAST_DAYS + 1,
-                "precipitation_unit": "inch", "temperature_unit": "fahrenheit",
+                "daily": "snowfall_sum,temperature_2m_max,temperature_2m_min,wind_gusts_10m_max",
+                "hourly": "freezing_level_height", "forecast_days": FORECAST_DAYS + 1,
+                # (Inches for snow also makes heights feet.)
+                "precipitation_unit": "inch", "temperature_unit": "fahrenheit", "wind_speed_unit": "mph",
             }
             response = await shared_client(USER_AGENT, 20).get(OPEN_METEO, params=params)
             response.raise_for_status()
             return parse_forecast(slug, response.json())
 
-        _forecasts[slug] = StoredValue(f"snow_forecast:{slug}", FORECAST_MAX_AGE, fetch)
+        _forecasts[slug] = StoredValue(f"snow_forecast_v2:{slug}", FORECAST_MAX_AGE, fetch)  # v2: wind and freezing level
         _forecasts[slug].enabled = forecasts_enabled
     return _forecasts[slug]
 
@@ -124,6 +133,18 @@ async def snow_forecast(response: Response, resort: str) -> dict:
         raise HTTPException(503, "The snow forecast isn't available yet; try again shortly.")
     response.headers["Cache-Control"] = "public, max-age=1800"
     return data
+
+
+@router.get("/forecasts")
+async def snow_forecasts(response: Response) -> dict:
+    """Every resort's forecast, as /forecast gives it, to compare them. Any that aren't available are left out."""
+    found = await asyncio.gather(*(forecast_for(slug).get() for slug in FORECAST_POINTS))
+    forecasts = [f for f in found if f is not None]
+    if not forecasts:
+        raise HTTPException(503, "The snow forecasts aren't available yet; try again shortly.")
+    # One that's missing may be back soon, so only a full set is kept for long.
+    response.headers["Cache-Control"] = f"public, max-age={1800 if len(forecasts) == len(FORECAST_POINTS) else 60}"
+    return {"forecasts": forecasts}
 
 
 @router.get("")

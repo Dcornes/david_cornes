@@ -7,6 +7,8 @@ export interface ForecastDay {
   inches: number;
   high_f: number | null;
   low_f: number | null;
+  gust_mph: number | null; // the strongest
+  freezing_level_ft: number | null; // the day's highest, above sea level
 }
 
 /** What /api/snow/forecast returns: the next 7 days (from tomorrow) at one resort. */
@@ -22,7 +24,7 @@ export interface SnowForecastData {
 /** Bars this tall or more fill the chart; smaller days scale down from it. */
 const MIN_SCALE_INCHES = 4;
 
-/** Expected new snow on each of the next 7 days at one resort, as bars. */
+/** Expected new snow on each of the next 7 days at one resort, as bars, with wind and freezing level. */
 @Component({
   imports: [DatePipe, DecimalPipe, ForecastCredit],
   selector: 'app-snow-forecast',
@@ -43,8 +45,26 @@ const MIN_SCALE_INCHES = 4;
             </div>
           }
         </div>
+        <h4>Wind gusts <span class="muted">· mph</span></h4>
+        <ul class="values">
+          @for (d of f.days; track d.date) {
+            <li>
+              <span class="visually-hidden">{{ d.date + 'T12:00' | date: 'EEEE' }}: </span>{{ d.gust_mph === null ? '–' : (d.gust_mph | number: '1.0-0') }}
+            </li>
+          }
+        </ul>
+        <h4>Freezing level <span class="muted">· highest, feet</span></h4>
+        <ul class="values">
+          @for (d of f.days; track d.date) {
+            @let above = d.freezing_level_ft !== null && d.freezing_level_ft >= f.elevation_ft;
+            <li [class.above]="above">
+              <span class="visually-hidden">{{ d.date + 'T12:00' | date: 'EEEE' }}: </span>{{ d.freezing_level_ft === null ? '–' : (d.freezing_level_ft | number: '1.0-0') }}{{ above ? '*' : '' }}
+            </li>
+          }
+        </ul>
         <p class="note muted">
-          Forecast at {{ f.elevation_ft | number }} ft.
+          Forecast at {{ f.elevation_ft | number }} ft. * Above that elevation, so it could be above freezing there at
+          some point that day.
         </p>
         <app-forecast-credit />
       </section>

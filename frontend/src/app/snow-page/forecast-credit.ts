@@ -21,7 +21,8 @@ import { Component } from '@angular/core';
   template: `
     <p>
       <a href="https://open-meteo.com/" target="_blank" rel="noopener">Weather data by Open-Meteo.com</a>
-      (<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">CC BY 4.0</a>), changed: numbers are rounded and snow is added up for the 7 days.
+      (<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">CC BY 4.0</a>), changed:
+      numbers are rounded, snow is added up for the 7 days, and the freezing level is each day's highest hourly one.
     </p>
   `,
 })

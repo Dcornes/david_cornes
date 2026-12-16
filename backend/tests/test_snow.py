@@ -50,10 +50,17 @@ def test_forecast_is_the_next_seven_days_from_tomorrow() -> None:
         "snowfall_sum": [9.9, 0.11, 0.551, None, 0, 0, 2.315, 0],
         "temperature_2m_max": [30] * 8,
         "temperature_2m_min": [10] * 8,
+        "wind_gusts_10m_max": [99, 20.5, None, 22, 23, 24, 25, 26],
+    }, "hourly": {
+        "time": ["2026-11-22T23:00", "2026-11-23T00:00", "2026-11-23T14:00", "2026-11-23T15:00", "2026-11-24T00:00", "2026-11-25T00:00"],
+        "freezing_level_height": [12000, 6000.2, 7100.6, None, None, 0],
     }}
     forecast = snow.parse_forecast("big-sky", body)
     assert [d["date"] for d in forecast["days"]] == [f"2026-11-{d}" for d in range(23, 30)]  # today (22nd) left out
     assert [d["inches"] for d in forecast["days"]] == [0.1, 0.6, 0, 0, 0, 2.3, 0]
+    assert [d["gust_mph"] for d in forecast["days"]] == [20.5, None, 22, 23, 24, 25, 26]
+    # Each day's highest; None without any hours. (0 is a real level.)
+    assert [d["freezing_level_ft"] for d in forecast["days"]] == [7101, None, 0, None, None, None, None]
     assert forecast["total_inches"] == 3.0
     assert forecast["elevation_ft"] == 8860  # 2,700 m
     assert forecast["source"] == "Open-Meteo"
@@ -68,3 +75,27 @@ def test_forecast_for_an_unknown_resort_is_404() -> None:
 def test_every_ski_stats_resort_has_a_forecast_point() -> None:
     assert set(snow.FORECAST_POINTS) == {"big-sky", "bridger-bowl", "jackson-hole", "grand-targhee", "revelstoke",
                                          "palisades-tahoe"}
+
+
+def test_all_forecasts_leave_out_any_that_arent_available(monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+
+    class Stored:
+        def __init__(self, slug: str) -> None:
+            self.slug = slug
+
+        async def get(self) -> dict | None:
+            return None if self.slug in missing else {"resort": self.slug}
+
+    monkeypatch.setattr(snow, "forecast_for", Stored)
+    client = TestClient(app)
+    missing: set[str] = set()
+    response = client.get("/api/snow/forecasts")
+    assert [f["resort"] for f in response.json()["forecasts"]] == list(snow.FORECAST_POINTS)
+    assert response.headers["cache-control"] == "public, max-age=1800"
+    missing = {"big-sky"}
+    response = client.get("/api/snow/forecasts")
+    assert "big-sky" not in [f["resort"] for f in response.json()["forecasts"]]
+    assert response.headers["cache-control"] == "public, max-age=60"  # so it's soon tried again
+    missing = set(snow.FORECAST_POINTS)
+    assert client.get("/api/snow/forecasts").status_code == 503
