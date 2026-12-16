@@ -437,6 +437,9 @@ def flip_game(request: WatchRequest) -> dict:
     raise HTTPException(422, "Only a game on show can be flipped")
 
 
+BTC_ALONE = ("btc_15m", "btc_hourly")  # Bitcoin's groups a search can take on alone (the ones recorded)
+
+
 class BacktestRequest(BaseModel):
     recordings: list[int] | None = None  # None: every recording
     families: list[str] | None = None  # football, basketball, ..., btc; None: all
@@ -468,8 +471,8 @@ async def backtests() -> dict:
     return {"recordings": found, "space": backtest.SPACE, "space_wide": backtest.SPACE_WIDE, "fill_models": backtest.FILL_MODELS,
             "delays": vars(backtest.Delays()), "measured_delays": backtest.Delays.medians(), "min_league_units": backtest.MIN_LEAGUE_UNITS,
             "max_workers": backtest_job.workers(), "total_workers": await asyncio.to_thread(backtest_job.total_workers),
-            "families": [auto_trader.BTC_FAMILY if g in auto_trader.BTC_GROUP_IDS else g for g in auto_trader.INSTRUMENT_GROUPS
-                         if g not in auto_trader.BTC_GROUP_IDS[1:]],
+            "families": [f for g in auto_trader.INSTRUMENT_GROUPS if g not in auto_trader.BTC_GROUP_IDS[1:]
+                         for f in ([auto_trader.BTC_FAMILY, *BTC_ALONE] if g in auto_trader.BTC_GROUP_IDS else [g])],
             "jobs": await asyncio.to_thread(backtest_job.jobs)}
 
 
@@ -486,6 +489,8 @@ async def start_backtest(request: BacktestRequest) -> dict:
         raise HTTPException(422, "each order time must be 0 to 10 seconds")
     if request.workers is not None and not 1 <= request.workers <= backtest_job.workers():
         raise HTTPException(422, f"the workers must be 1 to {backtest_job.workers()}")
+    if request.families and auto_trader.BTC_FAMILY in request.families and any(f in BTC_ALONE for f in request.families):
+        raise HTTPException(422, "search all of BTC, or its 15 minute or hourly markets alone, not both")
     if request.check is not None:
         check = request.check
         values = check.get("values") or {}

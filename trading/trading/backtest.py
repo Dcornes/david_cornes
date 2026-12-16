@@ -1124,9 +1124,8 @@ def take_on(options: auto_trader.Options, scope: str, values: dict, subs: list[s
 
 
 def own_value(options: auto_trader.Options, scope: str, key: str):
-    """A setting's value for a group as a whole: its own, else everyone's."""
-    found = (options.group_options or {}).get(scope) or {}
-    return found[key] if key in found else getattr(options, key)
+    """A setting's value for a group as a whole: its own, else (Bitcoin's groups) the family's, else everyone's."""
+    return getattr(auto_trader.for_group(options, scope), key)  # one of Bitcoin's groups: over the family's
 
 
 def near(options: auto_trader.Options, family: str, keys: list[str], steps: int = 1, space: dict | None = None) -> dict:

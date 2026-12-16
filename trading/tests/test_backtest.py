@@ -144,6 +144,24 @@ def test_a_search_loads_only_the_recordings_its_groups_need() -> None:
     assert [r["id"] for r in backtest_job.recordings_for(found, None)] == [1, 2, 3]
 
 
+def test_one_of_bitcoins_groups_is_searched_alone_on_its_own_recordings_and_markets() -> None:
+    from trading import auto_trader, backtest, backtest_job
+    found = [{"id": 1, "kind": "btc", "kalshi_id": "btc_15m"}, {"id": 2, "kind": "btc", "kalshi_id": "btc_hourly"}, {"id": 3, "kind": "game", "kalshi_id": "G"}]
+    assert [r["id"] for r in backtest_job.recordings_for(found, ["btc_15m"])] == [1]
+    assert [r["id"] for r in backtest_job.recordings_for(found, ["btc_hourly", "football"])] == [2, 3]
+    btc = lambda key, sub: Unit(key, key, "btc", sub, sub, T0, {key: Market(key, key, sub, sub, None, T0)}, [])  # noqa: E731
+    units = [btc("a", "btc_15m"), btc("b", "btc_hourly"), replace(unit([]), key="g")]
+    alone = backtest_job.in_families(units, ["btc_15m"])
+    assert [(u.key, u.family) for u in alone] == [("a", "btc_15m")] and units[0].family == "btc"  # a copy: the loaded stay
+    assert [u.key for u in backtest_job.in_families(units, ["btc"])] == ["a", "b"]
+    # the values near what it has (fine tuning, mega's last stage) start from the group's own, else the family's
+    options = replace(auto_trader.Options(), rest_edge_cents=5.0, group_options={"btc": {"rest_edge_cents": 3.0}})
+    assert backtest.own_value(options, "btc_15m", "rest_edge_cents") == 3.0
+    assert backtest.own_value(replace(options, group_options={"btc": {"rest_edge_cents": 3.0}, "btc_15m": {"rest_edge_cents": 2.0}}),
+                              "btc_15m", "rest_edge_cents") == 2.0
+    assert backtest.own_value(options, "football", "rest_edge_cents") == 5.0
+
+
 def test_the_search_drops_the_worse_half_of_the_settings_as_it_goes() -> None:
     units = [replace(unit([(0, K, P), trade(1, 0.50, 5, "sell")]), key=str(i), start=T0 + i) for i in range(20)]
     plan = backtest.halving_plan(units, 21)  # 14 trained on, 6 held back

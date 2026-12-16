@@ -150,7 +150,10 @@ export const SETTING_NAMES: Record<string, string> = {
   late_edge_cents: 'Near-settlement edge ¢', late_seconds: 'Near settlement within s', depth_share: "Share of Kalshi's depth",
   max_imbalance: 'Most book lean ×', fill_cooldown_seconds: 'Cooldown after a fill s', market_loss_limit: 'Market loss limit $',
 };
-const FAMILY_NAMES: Record<string, string> = { football: 'Football', basketball: 'Basketball', hockey: 'Hockey', tennis: 'Tennis', soccer: 'Soccer', btc: 'BTC' };
+const FAMILY_NAMES: Record<string, string> = { football: 'Football', basketball: 'Basketball', hockey: 'Hockey', tennis: 'Tennis', soccer: 'Soccer', btc: 'BTC',
+  btc_15m: 'BTC 15 minute', btc_hourly: 'BTC hourly' };
+/** Bitcoin's groups a search can take on alone: their markets only, their suggestion for them alone (not with all of BTC). */
+const BTC_ALONE = ['btc_15m', 'btc_hourly'];
 const FEATURE_NAMES: Record<string, string> = {
   price_cents: 'Order price ¢', kalshi_spread_cents: 'Kalshi spread ¢', polymarket_spread_cents: 'Polymarket spread ¢',
   kalshi_move_2s_cents: 'Kalshi move, last 2 s ¢', kalshi_move_10s_cents: 'Kalshi move, last 10 s ¢', polymarket_move_10s_cents: 'Polymarket move, last 10 s ¢',
@@ -237,7 +240,7 @@ function storedWorkers(): number | null {
           <div class="row">
             <span class="label">Groups</span>
             @for (f of ov.families; track f) {
-              <label><input type="checkbox" [checked]="families().has(f)" (change)="toggle(families, f)" />
+              <label><input type="checkbox" [checked]="families().has(f)" (change)="toggleFamily(f)" />
                 {{ familyName(f) }} <span class="muted">({{ recorded()[f] ?? 0 }})</span></label>
             }
           </div>
@@ -816,7 +819,8 @@ export class BacktestView implements OnInit, OnDestroy {
   protected readonly editing = signal<string | null>(null);
   /** Recordings still being recorded, of the groups picked. */
   protected readonly inProgress = computed(() => (this.overview()?.recordings ?? [])
-    .filter((r) => r.in_progress && this.families().has(r.kind === 'btc' ? 'btc' : familyOf(r.kalshi_id) ?? '')).length);
+    .filter((r) => r.in_progress && (r.kind === 'btc' ? this.families().has('btc') || this.families().has(r.kalshi_id)
+      : this.families().has(familyOf(r.kalshi_id) ?? ''))).length);
   protected readonly delays = signal({ place: 125, cancel: 300, hedge: 400 });
   private timer?: ReturnType<typeof setTimeout>;
 
@@ -838,6 +842,9 @@ export class BacktestView implements OnInit, OnDestroy {
       const f = r.kind === 'btc' ? 'btc' : familyOf(r.kalshi_id);
       if (f) {
         counts[f] = (counts[f] ?? 0) + 1;
+      }
+      if (r.kind === 'btc' && r.kalshi_id && BTC_ALONE.includes(r.kalshi_id)) {
+        counts[r.kalshi_id] = (counts[r.kalshi_id] ?? 0) + 1;
       }
     }
     return counts;
@@ -924,7 +931,7 @@ export class BacktestView implements OnInit, OnDestroy {
       this.overview.set(body as Overview);
       if (first) {
         const ov = body as Overview;
-        this.families.set(new Set(ov.families.filter((f) => this.recorded()[f])));
+        this.families.set(new Set(ov.families.filter((f) => this.recorded()[f] && !BTC_ALONE.includes(f))));
         this.searched.set(new Set(Object.keys(ov.space)));
         this.delays.set({ place: Math.round(ov.delays.place * 1000), cancel: Math.round(ov.delays.cancel * 1000), hedge: Math.round(ov.delays.hedge * 1000) });
       }
@@ -1230,6 +1237,18 @@ export class BacktestView implements OnInit, OnDestroy {
     await this.load();
   }
 
+  /** A group's box: all of BTC and one of its groups alone don't go together (picking one clears the other). */
+  protected toggleFamily(f: string): void {
+    const next = new Set(this.families());
+    if (!next.delete(f)) {
+      next.add(f);
+      for (const other of f === 'btc' ? BTC_ALONE : BTC_ALONE.includes(f) ? ['btc'] : []) {
+        next.delete(other);
+      }
+    }
+    this.families.set(next);
+  }
+
   protected toggle(set: ReturnType<typeof signal<Set<string>>>, value: string): void {
     const next = new Set(set());
     if (!next.delete(value)) {
@@ -1343,7 +1362,7 @@ export class BacktestView implements OnInit, OnDestroy {
 
   /** "All BTC", "All Football": the group as a whole, every market in it. */
   protected groupName(family: string): string {
-    return `All ${this.familyName(family)}`;
+    return BTC_ALONE.includes(family) ? this.familyName(family) : `All ${this.familyName(family)}`;
   }
 
   /**

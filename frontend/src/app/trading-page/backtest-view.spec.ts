@@ -255,6 +255,43 @@ describe('BacktestView', () => {
     expect(el.querySelectorAll('.robust-sub').length).toBe(1); // only BTC hourly has its own to check
   });
 
+  it("searches one of Bitcoin's groups alone, not with all of BTC, and applies its suggestion to it alone", async () => {
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      const ov = { ...overview, families: ['football', 'btc', 'btc_15m', 'btc_hourly'] };
+      const body = init?.method === 'POST' ? { ...job, id: 'j2', state: 'running' } : url.endsWith('/backtest') ? ov : job;
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const fixture = await render();
+    const el = fixture.nativeElement as HTMLElement;
+    const boxes = () => Object.fromEntries([...el.querySelector('.setup .row')!.querySelectorAll('label')]
+      .map((l) => [l.textContent!.trim().split(' (')[0], l.querySelector('input')!]));
+    expect(Object.keys(boxes())).toEqual(['Football', 'BTC', 'BTC 15 minute', 'BTC hourly']);
+    expect(boxes()['BTC'].checked).toBe(true);
+    expect(boxes()['BTC 15 minute'].checked).toBe(false); // not picked at first: all of BTC is
+    expect(el.querySelector('.setup .row')!.textContent).toContain('BTC 15 minute (1)');
+    boxes()['BTC 15 minute'].click();
+    fixture.detectChanges();
+    expect(boxes()['BTC'].checked).toBe(false); // the two don't go together
+    (el.querySelector('.start') as HTMLButtonElement).click();
+    await fixture.whenStable();
+    const post = fetchMock.mock.calls.find(([, init]) => init?.method === 'POST')!;
+    expect(JSON.parse(post[1]!.body as string).families).toEqual(['football', 'btc_15m']);
+
+    const alone = { ...job, params: { ...job.params, families: ['btc_15m'] }, results: { btc_15m: { ...football, leagues: {} } } };
+    vi.stubGlobal('fetch', vi.fn((url: string) => Promise.resolve({ ok: true, status: 200,
+      json: () => Promise.resolve(url.endsWith('/backtest') ? { ...overview, jobs: [alone] } : alone) })));
+    const shown = await render();
+    const applied: unknown[] = [];
+    shown.componentInstance.apply.subscribe((x) => applied.push(x));
+    const card = shown.nativeElement as HTMLElement;
+    expect(card.querySelector('.family h3')!.textContent).toBe('BTC 15 minute');
+    const button = card.querySelector('.apply-group') as HTMLButtonElement;
+    expect(button.textContent!.trim()).toBe('Apply to BTC 15 minute');
+    button.click();
+    expect(applied).toEqual([{ btc_15m: football.best.values }]);
+  });
+
   it('shows each search going: one running, one queued for its workers, and queues the next', async () => {
     const run: Job = { ...job, id: 'r1', state: 'running', done: 30, total: 100, running_at: Date.now() / 1000 - 60, results: undefined,
       params: { ...job.params, families: ['btc'], workers: 6 } };

@@ -324,8 +324,9 @@ def recordings_for(found: list[dict], families: list[str] | None, skip_in_progre
         return found
 
     btc = auto_trader.BTC_FAMILY in families
-    games = any(f != auto_trader.BTC_FAMILY for f in families)
-    return [r for r in found if (btc if r["kind"] == "btc" else games)]
+    subs = {f for f in families if f in auto_trader.BTC_GROUP_IDS}  # one of Bitcoin's groups alone: its recordings only
+    games = any(f != auto_trader.BTC_FAMILY and f not in subs for f in families)
+    return [r for r in found if ((btc or r.get("kalshi_id") in subs) if r["kind"] == "btc" else games)]
 
 
 def finished_units(units: list, now: float) -> list:
@@ -386,11 +387,25 @@ def units_for(params: dict, loaded: "Loaded") -> list:
     if params.get("skip_in_progress", True):
         units = finished_units(units, loaded.at)
     if params.get("families"):
-        units = [u for u in units if u.family in params["families"]]
+        units = in_families(units, params["families"])
     check = params.get("check")
     if check and check.get("sub"):
         units = [u for u in units if u.sub == check["sub"]]
     return units
+
+
+def in_families(units: list, families: list[str]) -> list:
+    """The units of `families`. One of Bitcoin's groups (btc_15m, ...) is a family of its own: its markets,
+    searched and judged alone, its suggestion for it alone (the units are copies, renamed: the loaded stay)."""
+    from trading import auto_trader
+
+    out = []
+    for u in units:
+        if u.family in families:
+            out.append(u)
+        elif u.family == auto_trader.BTC_FAMILY and u.sub in families:
+            out.append(dataclasses.replace(u, family=u.sub))
+    return out
 
 
 def needs(params: dict, listed: list[dict]) -> set:
