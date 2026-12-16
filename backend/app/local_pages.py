@@ -53,7 +53,7 @@ def start(pages: list[str]) -> list[asyncio.Task]:
     if "ski" in pages:
         from app import lifts, snow, snow_seasons
 
-        snow.report.enabled = snow.forecasts_enabled = snow_seasons.enabled = os.environ.get("SNOW_ENABLED", "1") != "0"
+        snow.report.enabled = snow.forecasts.enabled = snow_seasons.enabled = os.environ.get("SNOW_ENABLED", "1") != "0"
         jobs.append(lifts.load_gpx_days())  # my ski days, from GPX files recorded with Slopes
         jobs.append(lifts.run_routes())  # the lift and run maps: the shipped snapshot, refreshed monthly
     return [asyncio.create_task(job) for job in jobs]

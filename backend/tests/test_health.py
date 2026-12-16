@@ -104,7 +104,7 @@ def test_the_live_ski_page_fetches_its_sources(monkeypatch) -> None:
         monkeypatch.setattr(module, name, job(name))
     # Put back afterwards.
     monkeypatch.setattr(snow.report, "enabled", False)
-    monkeypatch.setattr(snow, "forecasts_enabled", False)
+    monkeypatch.setattr(snow.forecasts, "enabled", False)
     monkeypatch.delenv("SNOW_ENABLED", raising=False)
     monkeypatch.delenv("MARKET_DATA_ENABLED", raising=False)
 
@@ -113,5 +113,5 @@ def test_the_live_ski_page_fetches_its_sources(monkeypatch) -> None:
 
     asyncio.run(main())
     assert sorted(started) == ["keep_orders", "load_gpx_days", "markets", "predictions", "run_routes"]
-    assert snow.report.enabled and lifts.lift_data.enabled and snow.forecasts_enabled
+    assert snow.report.enabled and lifts.lift_data.enabled and snow.forecasts.enabled
     assert lifts.snow_history.fetching  # SNOTEL and Bridger Bowl's reports for the heatmap

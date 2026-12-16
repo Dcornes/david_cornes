@@ -18,7 +18,8 @@ from app.db import postgres_days
 log = logging.getLogger(__name__)
 
 FIRST_FETCH_WAIT = 30  # seconds a first visitor waits for data before getting "try again"
-RETRY_SECONDS = 5 * 60  # after a failed refresh
+RETRY_SECONDS = 5 * 60  # after a failed refresh; doubled after each failure in a row, up to
+MAX_RETRY_SECONDS = 60 * 60  # (a source turning requests away, e.g. 429, isn't asked every 5 minutes)
 
 
 class StoredValue:
@@ -32,6 +33,7 @@ class StoredValue:
         self.enabled = True  # False: never fetch (tests, or a fetcher turned off)
         self._loaded = False
         self._last_try = 0.0
+        self._failures = 0  # failed refreshes in a row
         self._task: asyncio.Task | None = None
 
     def store(self) -> PostgresDays | None:
@@ -42,7 +44,7 @@ class StoredValue:
             self._loaded = True
             await self._load()
         stale = time.time() - self.saved_at > self.max_age
-        if self.enabled and stale and self._task is None and time.time() - self._last_try > RETRY_SECONDS:
+        if self.enabled and stale and self._task is None and time.time() - self._last_try > self.retry_wait():
             self._task = asyncio.create_task(self._refresh())
         if self.data is None and self._task is not None:
             try:
@@ -50,6 +52,10 @@ class StoredValue:
             except TimeoutError:
                 pass
         return self.data
+
+    def retry_wait(self) -> float:
+        """How long after a failed refresh to try again: longer after each failure in a row."""
+        return 0 if not self._failures else min(RETRY_SECONDS * 2 ** (self._failures - 1), MAX_RETRY_SECONDS)
 
     async def _load(self) -> None:
         store = self.store()
@@ -68,12 +74,14 @@ class StoredValue:
         self._last_try = time.time()
         try:
             fresh = await self.fetch(self.data)
+            self._failures = 0 if fresh is not None else self._failures + 1
             if fresh is not None:
                 self.data, self.saved_at = fresh, time.time()
                 store = self.store()
                 if store is not None:
                     await asyncio.to_thread(store.save_entry, self.key, fresh)
         except Exception:
-            log.exception("Couldn't refresh %s", self.key)
+            self._failures += 1
+            log.exception("Couldn't refresh %s (trying again in %d minutes)", self.key, self.retry_wait() // 60)
         finally:
             self._task = None

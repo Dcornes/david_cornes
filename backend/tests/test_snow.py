@@ -80,22 +80,75 @@ def test_every_ski_stats_resort_has_a_forecast_point() -> None:
 def test_all_forecasts_leave_out_any_that_arent_available(monkeypatch) -> None:
     from fastapi.testclient import TestClient
 
+    found: dict[str, dict] = {}
+
     class Stored:
-        def __init__(self, slug: str) -> None:
-            self.slug = slug
-
         async def get(self) -> dict | None:
-            return None if self.slug in missing else {"resort": self.slug}
+            return {"forecasts": found} if found else None
 
-    monkeypatch.setattr(snow, "forecast_for", Stored)
+    monkeypatch.delenv("SKI_RESORTS", raising=False)
+    monkeypatch.setattr(snow, "forecasts", Stored())
     client = TestClient(app)
-    missing: set[str] = set()
+    found.update({slug: {"resort": slug} for slug in snow.FORECAST_POINTS})
     response = client.get("/api/snow/forecasts")
     assert [f["resort"] for f in response.json()["forecasts"]] == list(snow.FORECAST_POINTS)
     assert response.headers["cache-control"] == "public, max-age=1800"
-    missing = {"big-sky"}
+    assert client.get("/api/snow/forecast?resort=revelstoke").json() == {"resort": "revelstoke"}
+    del found["big-sky"]
     response = client.get("/api/snow/forecasts")
     assert "big-sky" not in [f["resort"] for f in response.json()["forecasts"]]
     assert response.headers["cache-control"] == "public, max-age=60"  # so it's soon tried again
-    missing = set(snow.FORECAST_POINTS)
+    assert client.get("/api/snow/forecast?resort=big-sky").status_code == 503
+    found.clear()
     assert client.get("/api/snow/forecasts").status_code == 503
+
+
+def test_every_shown_resort_is_forecast_in_one_request(monkeypatch) -> None:
+    import asyncio
+
+    import httpx
+
+    monkeypatch.setenv("SKI_RESORTS", "big-sky,revelstoke")
+    asked = []
+
+    def place(day_inches: float) -> dict:
+        days = ["2026-12-16", "2026-12-17"]
+        return {"daily": {"time": days, "snowfall_sum": [0, day_inches], "temperature_2m_max": [20, 21],
+                          "temperature_2m_min": [5, 6], "wind_gusts_10m_max": [30, 31]},
+                "hourly": {"time": ["2026-12-17T12:00"], "freezing_level_height": [5000]}}
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        asked.append(dict(request.url.params))
+        return httpx.Response(200, json=[place(3), place(7)])
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(answer))
+    monkeypatch.setattr(snow, "shared_client", lambda *args: client)
+    data = asyncio.run(snow.fetch_forecasts(None))
+    assert len(asked) == 1
+    assert asked[0]["latitude"] == "45.2836,50.9583" and asked[0]["timezone"] == "America/Denver,America/Vancouver"
+    assert {slug: f["total_inches"] for slug, f in data["forecasts"].items()} == {"big-sky": 3, "revelstoke": 7}
+
+
+def test_failed_refreshes_wait_longer_each_time(monkeypatch) -> None:
+    import asyncio
+
+    from app import stored
+
+    async def fail(previous):
+        raise RuntimeError("429")
+
+    value = stored.StoredValue("test", 60, fail)
+    value._loaded = True
+    waits = []
+    for _ in range(6):
+        asyncio.run(value._refresh())
+        waits.append(value.retry_wait() // 60)
+    assert waits == [5, 10, 20, 40, 60, 60]
+
+    async def succeed(previous):
+        return {"ok": True}
+
+    value.fetch = succeed
+    monkeypatch.setattr(value, "store", lambda: None)
+    asyncio.run(value._refresh())
+    assert value.retry_wait() == 0 and value.data == {"ok": True}

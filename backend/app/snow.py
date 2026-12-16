@@ -6,8 +6,6 @@ restart) and, if it's over an hour old, refreshes it once in the background. So 
 sites are only asked when someone is looking, at most hourly.
 """
 
-import asyncio
-
 from fastapi import APIRouter, HTTPException, Response
 from lift_vertical.heatmap import recent_snowfall
 from snow_report.resorts import RESORTS, SnowCache, update
@@ -64,7 +62,9 @@ async def recent_snow(response: Response, resort: str) -> dict:
     return data
 
 
-FORECAST_MAX_AGE = 60 * 60  # Open-Meteo is asked at most hourly per resort
+# Open-Meteo is asked for every resort on show in one request, at most every 3 hours: its free limits
+# are per IP address, and the live site's (on Render) is shared, so few requests get through.
+FORECAST_MAX_AGE = 3 * 60 * 60
 FORECAST_DAYS = 7
 # Where each resort's forecast is for: the base area, at mid-mountain elevation (metres), since snow
 # changes a lot with height. In the resort's own time zone, so days are the resort's days.
@@ -77,8 +77,7 @@ FORECAST_POINTS = {
     "palisades-tahoe": (39.1969, -120.2358, 2300, "America/Los_Angeles"),
 }
 OPEN_METEO = "https://api.open-meteo.com/v1/forecast"
-_forecasts: dict[str, StoredValue] = {}
-forecasts_enabled = False  # turned on by app/local_pages.py
+
 
 
 def parse_forecast(slug: str, body: dict) -> dict:
@@ -104,25 +103,33 @@ def parse_forecast(slug: str, body: dict) -> dict:
     }
 
 
-def forecast_for(slug: str) -> StoredValue:
-    if slug not in _forecasts:
-        lat, lon, elevation, timezone = FORECAST_POINTS[slug]
+async def fetch_forecasts(previous: dict | None) -> dict:
+    """Every shown resort's forecast, from one Open-Meteo request (a list of places, in order)."""
+    slugs = [slug for slug in FORECAST_POINTS if ski_resorts.shown(slug)]
+    points = [FORECAST_POINTS[slug] for slug in slugs]
+    params = {
+        **{name: ",".join(str(p[i]) for p in points) for i, name in enumerate(("latitude", "longitude", "elevation", "timezone"))},
+        "daily": "snowfall_sum,temperature_2m_max,temperature_2m_min,wind_gusts_10m_max",
+        "hourly": "freezing_level_height", "forecast_days": FORECAST_DAYS + 1,
+        # (Inches for snow also makes heights feet.)
+        "precipitation_unit": "inch", "temperature_unit": "fahrenheit", "wind_speed_unit": "mph",
+    }
+    response = await shared_client(USER_AGENT, 20).get(OPEN_METEO, params=params)
+    response.raise_for_status()
+    body = response.json()
+    places = body if isinstance(body, list) else [body]  # one place comes back on its own
+    return {"forecasts": {slug: parse_forecast(slug, place) for slug, place in zip(slugs, places, strict=True)}}
 
-        async def fetch(previous: dict | None) -> dict:
-            params = {
-                "latitude": lat, "longitude": lon, "elevation": elevation, "timezone": timezone,
-                "daily": "snowfall_sum,temperature_2m_max,temperature_2m_min,wind_gusts_10m_max",
-                "hourly": "freezing_level_height", "forecast_days": FORECAST_DAYS + 1,
-                # (Inches for snow also makes heights feet.)
-                "precipitation_unit": "inch", "temperature_unit": "fahrenheit", "wind_speed_unit": "mph",
-            }
-            response = await shared_client(USER_AGENT, 20).get(OPEN_METEO, params=params)
-            response.raise_for_status()
-            return parse_forecast(slug, response.json())
 
-        _forecasts[slug] = StoredValue(f"snow_forecast_v2:{slug}", FORECAST_MAX_AGE, fetch)  # v2: wind and freezing level
-        _forecasts[slug].enabled = forecasts_enabled
-    return _forecasts[slug]
+# v3: every resort in one entry (v2 had one per resort)
+forecasts = StoredValue("snow_forecasts_v3", FORECAST_MAX_AGE, fetch_forecasts)
+forecasts.enabled = False  # turned on by app/local_pages.py
+
+
+async def shown_forecasts() -> dict[str, dict]:
+    """slug -> forecast, for the resorts on show that have one."""
+    data = await forecasts.get()
+    return {slug: f for slug, f in (data or {}).get("forecasts", {}).items() if ski_resorts.shown(slug)}
 
 
 @router.get("/forecast")
@@ -130,7 +137,7 @@ async def snow_forecast(response: Response, resort: str) -> dict:
     """Expected new snow on each of the next 7 days at a resort (by id), from Open-Meteo, at most an hour old."""
     if resort not in FORECAST_POINTS or not ski_resorts.shown(resort):
         raise HTTPException(404, f"No forecast for {resort}.")
-    data = await forecast_for(resort).get()
+    data = (await shown_forecasts()).get(resort)
     if data is None:
         raise HTTPException(503, "The snow forecast isn't available yet; try again shortly.")
     response.headers["Cache-Control"] = "public, max-age=1800"
@@ -141,13 +148,12 @@ async def snow_forecast(response: Response, resort: str) -> dict:
 async def snow_forecasts(response: Response) -> dict:
     """Every resort's forecast, as /forecast gives it, to compare them. Any that aren't available are left out."""
     slugs = [slug for slug in FORECAST_POINTS if ski_resorts.shown(slug)]
-    found = await asyncio.gather(*(forecast_for(slug).get() for slug in slugs))
-    forecasts = [f for f in found if f is not None]
-    if not forecasts:
+    found = await shown_forecasts()
+    if not found:
         raise HTTPException(503, "The snow forecasts aren't available yet; try again shortly.")
     # One that's missing may be back soon, so only a full set is kept for long.
-    response.headers["Cache-Control"] = f"public, max-age={1800 if len(forecasts) == len(slugs) else 60}"
-    return {"forecasts": forecasts}
+    response.headers["Cache-Control"] = f"public, max-age={1800 if len(found) == len(slugs) else 60}"
+    return {"forecasts": [found[slug] for slug in slugs if slug in found]}
 
 
 @router.get("/resorts")
