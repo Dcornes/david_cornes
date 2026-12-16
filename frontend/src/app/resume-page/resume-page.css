@@ -127,6 +127,18 @@ a:hover {
   background: #2f6f45;
 }
 
+/* The credit a map screenshot needs, beside it. */
+.map-credit {
+  margin-top: 0.15rem;
+  color: var(--muted);
+  font-size: 0.6875rem;
+}
+
+.map-credit a {
+  color: inherit;
+  text-decoration: underline;
+}
+
 /* What each project is built with: small tags under its description. */
 .project-tags {
   display: flex;
@@ -402,4 +414,9 @@ h3 {
   .row {
     break-inside: avoid;
   }
+}
+
+/* Under a linked card's image rather than in its text. */
+.linked-credit {
+  margin: 0.25rem 0 0;
 }

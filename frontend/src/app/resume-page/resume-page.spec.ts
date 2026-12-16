@@ -108,18 +108,34 @@ describe('ResumePage', () => {
     expect(cards(render())).toEqual([
       { href: '/markets', image: '/projects/live/markets.jpg', badge: 'Live', title: 'Live markets Live' },
       { href: '/predictions', image: '/projects/simulated/predictions.jpg', badge: 'Simulated data', title: 'Prediction markets Simulated data' },
-    ]); // and no card for Ski Stats
+      { href: '/ski', image: '/projects/upcoming/ski.jpg', badge: 'Live', title: 'Ski data Live' },
+    ]);
   });
 
-  it('always shows Ski data as under construction, with a drawing and no link', async () => {
-    const settings: Record<string, string>[] = [{}, { markets: 'simulated', predictions: 'simulated' }, { ski: 'live' }];
+  it('links Ski data as live while its page is on, with the map credit beside the card, not in its link', async () => {
+    await pagesAre({ ski: 'live' });
+    const page = render();
+    const card = page.querySelector('a.project[href="/ski"]')!;
+    expect(card.querySelectorAll('a').length).toBe(0);
+    const credit = card.parentElement!.querySelector('.map-credit')!;
+    expect(credit.textContent?.replace(/\s+/g, ' ').trim()).toBe('Map © Mapbox © OpenStreetMap contributors');
+    expect([...page.querySelectorAll('.project.upcoming')].map((c) => c.textContent)).not.toContain(expect.stringContaining('Ski data'));
+    expect(page.querySelectorAll('.project.upcoming').length).toBe(0);
+  });
+
+  it('shows Ski data as under construction while its page is off, with its map screenshot, a map credit and no card link', async () => {
+    const settings: Record<string, string>[] = [{}, { markets: 'simulated', predictions: 'simulated' }];
     for (const modes of settings) {
       await pagesAre(modes);
       const card = render().querySelector('.project.upcoming')!;
       expect(card.tagName).toBe('DIV');
       expect(card.closest('a')).toBeNull();
-      expect(card.querySelector('a')).toBeNull();
-      expect(card.querySelector('img')?.getAttribute('src')).toBe('/projects/upcoming/ski.svg');
+      expect(card.querySelector('img')?.getAttribute('src')).toBe('/projects/upcoming/ski.jpg');
+      expect([...card.querySelectorAll('a')].map((a) => a.getAttribute('href'))).toEqual([
+        'https://www.mapbox.com/about/maps',
+        'https://www.openstreetmap.org/copyright',
+      ]); // only the map credit's links: the card itself goes nowhere
+      expect(card.querySelector('.map-credit')?.textContent?.replace(/\s+/g, ' ').trim()).toBe('Map © Mapbox © OpenStreetMap contributors');
       expect(card.querySelector('.live')?.textContent?.trim()).toBe('Under construction');
       expect(card.querySelector('.project-title')?.textContent).toContain('Ski data');
       expect([...card.querySelectorAll('.tag')].map((t) => t.textContent?.trim())).toEqual(['Angular', 'TypeScript', 'Python', 'FastAPI', 'PostgreSQL', 'Mapbox GL']);
@@ -128,11 +144,11 @@ describe('ResumePage', () => {
     }
   });
 
-  it("shows Ski data's dark drawing in dark mode", async () => {
+  it("shows Ski data's screenshot in dark mode too (the map looks the same)", async () => {
     localStorage.setItem('theme', 'dark');
     try {
       await pagesAre({});
-      expect(render().querySelector('.upcoming img')?.getAttribute('src')).toBe('/projects/upcoming/ski-dark.svg');
+      expect(render().querySelector('.upcoming img')?.getAttribute('src')).toBe('/projects/upcoming/ski.jpg');
     } finally {
       localStorage.removeItem('theme');
       delete document.documentElement.dataset['theme'];
@@ -144,7 +160,7 @@ describe('ResumePage', () => {
     const page = render();
     expect(page.querySelectorAll('a.project').length).toBe(0);
     expect(page.querySelector('.menu-button')).toBeNull();
-    expect(page.querySelectorAll('img').length).toBe(1); // just Ski data's drawing
+    expect(page.querySelectorAll('img').length).toBe(1); // just Ski data's screenshot
     const links = [...page.querySelectorAll('a')].map((link) => link.getAttribute('href') ?? '');
     expect(links.filter((href) => /markets|predictions|ski/.test(href))).toEqual([]);
   });

@@ -35,6 +35,14 @@
               </span>
             </span>
           </a>
+          @if (project.mapCredit) {
+            <!-- Outside the card's link, since the credit has links of its own. -->
+            <p class="map-credit linked-credit">
+              Map © <a href="https://www.mapbox.com/about/maps" target="_blank" rel="noopener">Mapbox</a>
+              © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>
+              <span> contributors</span>
+            </p>
+          }
         </li>
       }
       <!-- Under construction: not a link, so nothing to click through to yet. -->
@@ -53,6 +61,13 @@
                   <span class="tag" aria-hidden="true">{{ tag }}</span>
                 }
               </span>
+              @if (project.mapCredit) {
+                <span class="map-credit">
+                  Map © <a href="https://www.mapbox.com/about/maps" target="_blank" rel="noopener">Mapbox</a>
+                  © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>
+                  <span> contributors</span>
+                </span>
+              }
             </span>
           </div>
         </li>
