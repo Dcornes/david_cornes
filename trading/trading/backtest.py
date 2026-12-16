@@ -39,7 +39,7 @@ from datetime import datetime
 from pathlib import Path
 
 from app import db
-from trading import auto_trader, btc_fair, paper_trading, resting
+from trading import auto_trader, btc_fair, paper_trading, recording_stats, resting
 
 log = logging.getLogger(__name__)
 
@@ -66,12 +66,6 @@ LOAD_SPOT = """
     GROUP BY 1 ORDER BY 1
 """
 SPOT_BEFORE = btc_fair.VOL_SECONDS + btc_fair.WINDOW_MINUTES * 60  # spot kept from this long before a market's first book
-LIST = """
-    SELECT r.id, r.kind, r.kalshi_id, r.label, min(b.at), max(b.at), count(*), (r.stopped_at IS NULL AND r.ended_at IS NULL)
-    FROM recordings r JOIN book_history b ON b.recording_id = r.id GROUP BY r.id ORDER BY r.id
-"""
-
-
 @dataclass
 class Market:
     ticker: str
@@ -131,10 +125,7 @@ def describe(ticker: str, symbol: str, market_group: str | None, kind: str | Non
 
 def recordings() -> list[dict]:
     """The recordings with data: {id, kind, kalshi_id, label, first, last, rows, in_progress (still recording)}."""
-    with db.pooled_connection() as connection:
-        rows = connection.execute(LIST).fetchall()
-    return [{"id": r[0], "kind": r[1], "kalshi_id": r[2], "label": r[3], "first": r[4].isoformat(), "last": r[5].isoformat(), "rows": r[6], "in_progress": bool(r[7])}
-            for r in rows]
+    return [dict(r, first=r["first"].isoformat(), last=r["last"].isoformat()) for r in recording_stats.listed()]
 
 
 class Shared:

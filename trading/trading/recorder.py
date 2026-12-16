@@ -24,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 from prediction_markets import compare, extras
 
 from app import db
-from trading import auto_trader
+from trading import auto_trader, recording_stats
 
 log = logging.getLogger(__name__)
 
@@ -37,7 +37,6 @@ INSERT = """
 STOP = "UPDATE recordings SET stopped_at = now() WHERE id = %s AND stopped_at IS NULL AND ended_at IS NULL"
 END = "UPDATE recordings SET ended_at = %s WHERE id = %s AND ended_at IS NULL"
 SET_START = "UPDATE recordings SET start_at = %s WHERE id = %s AND start_at IS NULL"
-COUNTS = "SELECT recording_id, count(*), max(at) FROM book_history WHERE recording_id = ANY(%s) GROUP BY recording_id"
 LOAD_AUTO = "SELECT group_name FROM recording_auto"
 AUTO_ON = "INSERT INTO recording_auto (group_name) VALUES (%s) ON CONFLICT DO NOTHING"
 AUTO_OFF = "DELETE FROM recording_auto WHERE group_name = %s"
@@ -393,11 +392,9 @@ class Recorder:
         return shown
 
     def counts(self) -> dict[int, tuple]:
-        ids = [r.id for r in list(self.recordings.values())]
-        if not ids or not self.enabled():
+        if not self.recordings or not self.enabled():
             return {}
-        with db.pooled_connection() as connection:
-            return {row[0]: (row[1], row[2]) for row in connection.execute(COUNTS, (ids,)).fetchall()}
+        return {r["id"]: (r["rows"], r["last"]) for r in recording_stats.listed()}
 
 
 RECORDER = Recorder()
