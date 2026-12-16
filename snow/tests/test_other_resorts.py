@@ -57,46 +57,76 @@ def test_big_sky_summary_spans_online_stations() -> None:
     assert resort.featured_webcam == 0
 
 
-# --- Jackson Hole: trimmed snow.json and web-cams.json ---
+# --- Jackson Hole: trimmed Bridger-Teton Avalanche Center station rows ---
 
-def inch(v):
-    return {"unit": "INCH", "unitSymbol": '"', "value": v}
-
-
-JH_SNOW = {
-    "lastModified": "2026-11-18T08:30:00.000-07:00",
-    "snow": {
-        "detail": "October 27, 2026 — Winter is here.\n",
-        "midMountain": {"name": "Mid-Mountain", "seasonTotalSnow": inch("6"), "newSnowLast24H": inch("2"), "newSnowLast7D": {}, "totalSnowDepth": inch("1")},
-        "tramSummit": {"name": "Tram Summit", "seasonTotalSnow": inch("23"), "newSnowLast24H": inch("4"), "newSnowSince6am": inch("0"), "totalSnowDepth": inch("9")},
-        "base": {},
-    },
-    "weather": {
-        "tramSummit": {"name": "Tram Summit (Current)", "temperature": {"value": "12"}, "wind": {"value": "6"}},
-        "base": {"name": "Base (Current)", "temperature": {"value": "30"}, "wind": {}},
-    },
-}
-JH_CAMS = {"webcams": [
-    {"isPanoCam": True, "thumbUrl": "https://backend.roundshot.com/cams/a/medium", "url": "https://backend.roundshot.com/cams/b/default", "liveStreamUrl": "", "youtubeId": "", "caption": "Summit - Pano Cam"},
-    {"isPanoCam": False, "thumbUrl": "https://cams.jacksonhole.com/webcam/thumbnails/codybowl.jpg", "url": "https://cams.jacksonhole.com/webcam/codybowl.jpg", "liveStreamUrl": "", "youtubeId": "", "caption": "Cody Bowl"},
-]}
+def btac(sid, **values):
+    return {"station_id": sid, "created_at": "2026-12-16 05:05:10.760247-07", **values}
 
 
-def test_jackson_hole_summary_tables_and_webcams() -> None:
-    resort = jackson_hole.build(JH_SNOW, JH_CAMS)
+JH_TODAY = [
+    btac("1", curtemp="4", maxtemp="18", mintemp="4", avewindspd="25", avewinddir="290", maxgust="58"),
+    btac("2", curtemp="6", maxtemp="22", mintemp="6", newsnow="4.0", swe="0.35", density="8.8", depth="47", ttlsnowfall="116"),
+    btac("5", newsnow="2.0", depth="38", ttlsnowfall="84"),
+    btac("13", newsnow="9.0"),  # another range's station, not shown
+]
+
+
+def jh_days(*new_snow):
+    """Today's rows, then one morning per earlier day with Rendezvous Bowl's new snow."""
+    return [JH_TODAY, *([btac("2", newsnow=n)] for n in new_snow)]
+
+
+def test_jackson_hole_from_bridger_teton_stations() -> None:
+    resort = jackson_hole.build(jh_days("1", "0", "3.5", "0", "0", "2"))
     assert [(s.label, s.value, s.detail) for s in resort.summary] == [
-        ("Last 24 hours", "4″", "Summit"), ("Last 7 days", "–", "Not reported"),
-        ("Snow depth", "9″", "Summit"), ("Season total", "23″", "Summit"),
+        ("Last 24 hours", "4″", "Rendezvous Bowl"), ("Last 7 days", "10.5″", "Rendezvous Bowl"),
+        ("Snow depth", "47″", "Rendezvous Bowl"), ("Season total", "116″", "Rendezvous Bowl"),
     ]
     snow, weather = resort.tables
-    assert [row[0] for row in snow.rows] == ["Summit", "Mid-mountain"]  # no base readings
-    assert snow.rows[0][:4] == ["Summit", "0″", "–", "4″"]
-    assert weather.rows == [["Tram Summit", "12°F", "6 mph"], ["Base", "30°F", "–"]]
-    # Pano cams use their still thumbnail; the featured camera is Cody Bowl.
-    assert [w.src for w in resort.webcams] == ["https://backend.roundshot.com/cams/a/medium", "https://cams.jacksonhole.com/webcam/codybowl.jpg"]
-    assert resort.featured_webcam == 1
-    assert resort.message == "October 27, 2026 — Winter is here."
-    assert resort.updated == "2026-11-18T08:30:00-07:00"
+    assert snow.rows == [
+        ["Rendezvous Bowl (9,580 ft)", "4″", "10.5″", "0.35″", "8.8%", "47″", "116″"],
+        ["Mid-mountain (8,180 ft)", "2″", "–", "–", "–", "38″", "84″"],  # no earlier mornings for it
+    ]
+    assert weather.rows[0] == ["Summit (10,450 ft)", "4°F", "18°F", "4°F", "25 mph", "W (290°)", "58 mph"]
+    assert [row[0] for row in weather.rows] == ["Summit (10,450 ft)", "Rendezvous Bowl (9,580 ft)", "Mid-mountain (8,180 ft)"]
+    assert resort.webcams == [] and resort.featured_webcam is None  # Jackson Hole's webcams aren't used
+    assert resort.source == "Bridger-Teton Avalanche Center"
+    assert resort.updated == "2026-12-16T05:05:10-07:00"
+
+
+def test_jackson_hole_week_needs_every_morning() -> None:
+    resort = jackson_hole.build(jh_days("1", "0", "3.5"))  # only 4 mornings
+    assert resort.summary[1].value == "–"
+    with pytest.raises(RuntimeError, match="No Bridger-Teton"):
+        jackson_hole.build([[]])
+
+
+def test_jackson_hole_fetches_past_mornings_once() -> None:
+    import asyncio
+    from datetime import date
+
+    import httpx
+
+    asked = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        day = request.url.params["day"]
+        asked.append(day)
+        if day == "2026-12-16":
+            return httpx.Response(200, json={"data": []})  # not posted yet this morning
+        return httpx.Response(200, json={"data": JH_TODAY if day == "2026-12-15" else [btac("2", newsnow="1")]})
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as client:
+            jackson_hole._past.clear()
+            first = await jackson_hole.fetch(client, date(2026, 12, 16))
+            count = len(asked)
+            await jackson_hole.fetch(client, date(2026, 12, 16))
+            return first, count
+
+    first, count = asyncio.run(run())
+    assert first.summary[1].value == "10″"  # 4 + six mornings of 1
+    assert count == 8 and len(asked) == 10  # the second fetch asks only for the latest mornings again
 
 
 # --- Grand Targhee: trimmed SNOTEL response ---
