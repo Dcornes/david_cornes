@@ -26,7 +26,7 @@ find_package(OpenSSL REQUIRED)
 find_package(Boost 1.83 REQUIRED)
 find_package(Threads REQUIRED)
 
-add_library(engine src/levels.cpp src/kalshi_book_feed.cpp src/polymarket_book_feed.cpp src/decide.cpp src/signing.cpp src/websocket.cpp src/orders.cpp src/http_client.cpp)
+add_library(engine src/levels.cpp src/kalshi_book_feed.cpp src/polymarket_book_feed.cpp src/decide.cpp src/signing.cpp src/websocket.cpp src/orders.cpp src/http_client.cpp src/order_answers.cpp)
 target_include_directories(engine PUBLIC include)
 target_link_libraries(engine PUBLIC PkgConfig::SIMDJSON OpenSSL::SSL OpenSSL::Crypto Boost::headers Threads::Threads)
 
@@ -55,3 +55,6 @@ target_link_libraries(paper_watch PRIVATE engine)
 
 add_executable(rest_check tools/rest_check.cpp)
 target_link_libraries(rest_check PRIVATE engine)
+
+add_executable(order_answers tools/order_answers.cpp)
+target_link_libraries(order_answers PRIVATE engine)
